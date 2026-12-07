@@ -2436,6 +2436,8 @@ dependencies = [
  "image",
  "neardesk-capture",
  "neardesk-protocol",
+ "serde",
+ "tracing",
 ]
 
 [[package]]
