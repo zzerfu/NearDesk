@@ -1,0 +1,15 @@
+[package]
+name = "neardesk-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sw-fallback"]
+hw-encode = []
+sw-fallback = ["dep:image"]
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+image = { version = "0.25", optional = true }

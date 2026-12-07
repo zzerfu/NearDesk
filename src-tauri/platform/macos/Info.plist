@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>NearDesk 需要录屏权限以将本机桌面画面实时传输到局域网内的主控设备。</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>NearDesk 需要辅助功能权限以接收并执行来自局域网主控设备的鼠标与键盘操作。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>NearDesk 需要访问本地网络以自动发现并直连局域网内的其他设备。</string>
+</dict>
+</plist>

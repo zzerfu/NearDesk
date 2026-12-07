@@ -1,2 +1,57 @@
 # NearDesk
-Low-latency cross-platform LAN remote desktop (Windows &lt;-> macOS) built with Rust &amp; Tauri v2.
+
+低延迟、跨平台、零云端中转的局域网双向远程控制工具（Windows ↔ macOS），基于 **Rust + Tauri v2 + WebCodecs** 构建。
+
+## 核心特性
+
+- **100% 局域网直连**：无第三方中转服务器，数据不出内网。
+- **对称架构**：同一套应用既可作为被控端（Host），也可作为主控端（Viewer）。
+- **局域网自动发现**：基于 UDP 广播发现同网段在线设备，免手动查 IP。
+- **低延迟管线**：支持硬件编码（VideoToolbox / AMF / NVENC / QSV）与前端 WebCodecs 硬件解码。
+- **跨平台输入适配**：归一化坐标消除 DPI / Retina 缩放偏移，支持 `Cmd` / `Ctrl` 修饰键智能映射。
+
+## 工程结构
+
+```text
+NearDesk/
+├── crates/                         # Rust 核心引擎 Workspace
+│   ├── neardesk-protocol/          # 通信协议、帧头与统一键码定义
+│   ├── neardesk-capture/           # 屏幕采集层 (DXGI / ScreenCaptureKit)
+│   ├── neardesk-codec/             # H.264 软/硬编解码抽象层
+│   ├── neardesk-input/             # 底层键鼠注入 (SendInput / CGEvent)
+│   ├── neardesk-net/               # 局域网发现、TCP 控制通道、本地 WS 推流
+│   └── neardesk-core/              # Host / Viewer 会话编排核心
+├── src-tauri/                      # Tauri v2 桌面宿主与平台权限清单
+│   └── platform/
+│       ├── macos/                  # Info.plist & entitlements.plist
+│       └── windows/                # PerMonitorV2 DPI app.manifest
+└── src/                            # 前端界面与 WebCodecs 渲染引擎
+```
+
+## 快速开始
+
+### 前置依赖
+- Rust (1.80+)
+- Node.js (20+)
+
+### 本地检查与开发
+
+```bash
+# 1. 检查所有核心 Rust crate 编译
+cargo check --workspace --exclude neardesk-app
+
+# 2. 安装前端依赖（初始化前端模板后）
+npm install
+
+# 3. 启动 Tauri 开发模式
+npm run tauri dev
+```
+
+## 平台权限说明
+
+- **macOS**：运行被控端（Host）时，需在「系统设置 → 隐私与安全性」中授予应用 **录屏与系统录音** 及 **辅助功能** 权限。
+- **Windows**：已通过 `app.manifest` 声明 `PerMonitorV2` DPI 感知，确保高分屏缩放下鼠标坐标精准对齐；首次运行请允许局域网防火墙放行端口 `9527` (TCP) 与 `9528` (UDP)。
+
+## License
+
+MIT

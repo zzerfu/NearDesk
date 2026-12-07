@@ -1,0 +1,11 @@
+[package]
+name = "neardesk-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+enigo = "0.2"
+neardesk-protocol.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "neardesk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+serde.workspace = true
+neardesk-protocol.workspace = true
+neardesk-capture.workspace = true
+neardesk-codec.workspace = true
+neardesk-input.workspace = true
+neardesk-net.workspace = true

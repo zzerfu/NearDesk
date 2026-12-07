@@ -1,0 +1,15 @@
+[package]
+name = "neardesk-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+bincode.workspace = true
+bytes.workspace = true
+tokio-tungstenite = "0.24"
+futures-util = "0.3"
+neardesk-protocol.workspace = true
