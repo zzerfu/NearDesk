@@ -1,0 +1,66 @@
+//! 本地设置持久化：写到系统标准的应用配置目录，退出后仍然生效。
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use tauri::{AppHandle, Manager};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub port: u16,
+    pub fps: u32,
+    pub max_width: u32,
+    pub jpeg_quality: u8,
+    pub token: String,
+    pub swap_cmd_ctrl: bool,
+    pub allow_input: bool,
+    pub display_id: Option<u32>,
+    /// 启动应用后自动开启被控服务。
+    pub auto_start_host: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            port: neardesk_core::protocol::CONTROL_PORT,
+            fps: 30,
+            max_width: 1600,
+            jpeg_quality: 72,
+            token: String::new(),
+            swap_cmd_ctrl: true,
+            allow_input: true,
+            display_id: None,
+            auto_start_host: false,
+        }
+    }
+}
+
+impl Settings {
+    fn path(app: &AppHandle) -> Result<PathBuf, String> {
+        let dir = app
+            .path()
+            .app_config_dir()
+            .map_err(|err| format!("无法定位配置目录：{err}"))?;
+        Ok(dir.join("settings.json"))
+    }
+
+    pub fn load(app: &AppHandle) -> Self {
+        let Ok(path) = Self::path(app) else {
+            return Self::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, app: &AppHandle) -> Result<(), String> {
+        let path = Self::path(app)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败：{err}"))?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|err| format!("序列化设置失败：{err}"))?;
+        std::fs::write(path, json).map_err(|err| format!("写入设置失败：{err}"))
+    }
+}

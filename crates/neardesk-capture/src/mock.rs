@@ -1,0 +1,61 @@
+//! 测试用的假采集源：生成一块会缓慢变化的渐变色画面。
+//!
+//! 只在 `test-util` feature 下编译，用来验证「采集 → 编码 → 推流」管线，
+//! 不依赖任何系统录屏权限，CI 里也能跑。
+
+use crate::{DisplayInfo, FrameSource, RawFrame};
+use anyhow::Result;
+use std::time::Instant;
+
+pub struct MockFrameSource {
+    info: DisplayInfo,
+    started: Instant,
+    tick: u32,
+    width: u32,
+    height: u32,
+}
+
+impl MockFrameSource {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            info: DisplayInfo {
+                id: 1,
+                name: "Mock Display".into(),
+                width,
+                height,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            started: Instant::now(),
+            tick: 0,
+            width,
+            height,
+        }
+    }
+}
+
+impl FrameSource for MockFrameSource {
+    fn display(&self) -> &DisplayInfo {
+        &self.info
+    }
+
+    fn next_frame(&mut self) -> Result<RawFrame> {
+        self.tick = self.tick.wrapping_add(1);
+        let mut rgba = vec![0u8; (self.width * self.height * 4) as usize];
+        // 每帧整体加一，保证指纹一定变化，同时让 JPEG 编码有真实的渐变可压缩。
+        let base = (self.tick % 255) as u8;
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[0] = base;
+            pixel[1] = 128;
+            pixel[2] = 255u8.wrapping_sub(base);
+            pixel[3] = 255;
+        }
+        Ok(RawFrame {
+            width: self.width,
+            height: self.height,
+            rgba,
+            pts_ms: self.started.elapsed().as_millis() as u64,
+            unchanged: false,
+        })
+    }
+}

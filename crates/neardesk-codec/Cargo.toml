@@ -2,14 +2,16 @@
 name = "neardesk-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["sw-fallback"]
+default = []
+# 预留给 VideoToolbox / NVENC / AMF 硬件编码后端
 hw-encode = []
-sw-fallback = ["dep:image"]
 
 [dependencies]
 anyhow.workspace = true
-tracing.workspace = true
-image = { version = "0.25", optional = true }
+image.workspace = true
+neardesk-protocol.workspace = true
+neardesk-capture.workspace = true

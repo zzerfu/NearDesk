@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NearDesk</title>
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">◈</span>
+          <span class="brand-name">NearDesk</span>
+          <span class="brand-sub">局域网直连远程桌面</span>
+        </div>
+        <div class="topbar-actions">
+          <span id="netBadge" class="badge">未启动</span>
+          <button id="btnSettings" class="btn ghost" type="button">设置</button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <aside class="sidebar">
+          <section class="panel">
+            <div class="panel-head">
+              <h2>本机被控</h2>
+              <label class="switch">
+                <input id="toggleHost" type="checkbox" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <p id="hostState" class="muted">被控服务已关闭，打开开关即可让同网段设备连接本机。</p>
+            <dl class="kv">
+              <div><dt>本机地址</dt><dd id="hostAddress">—</dd></div>
+              <div><dt>端口</dt><dd id="hostPort">9527</dd></div>
+              <div><dt>连接密码</dt><dd id="hostToken">未设置</dd></div>
+              <div><dt>采集画面</dt><dd id="hostScreen">—</dd></div>
+            </dl>
+            <p id="permissionHint" class="hint hidden">
+              首次被控需要系统授权：<a id="linkScreen" href="#">录屏权限</a> · <a id="linkAccess" href="#">辅助功能</a>
+            </p>
+          </section>
+
+          <section class="panel">
+            <div class="panel-head">
+              <h2>局域网设备</h2>
+              <button id="btnScan" class="btn mini" type="button">刷新</button>
+            </div>
+            <div id="peerList" class="peer-list">
+              <p class="empty">点击「刷新」发现同网段已开启被控的 NearDesk。</p>
+            </div>
+          </section>
+
+          <section class="panel">
+            <h2>通过 IP 直连</h2>
+            <div class="connect-form">
+              <input id="inputAddress" type="text" placeholder="192.168.1.20:9527" autocomplete="off" />
+              <input id="inputToken" type="password" placeholder="连接密码（没有就留空）" autocomplete="off" />
+              <button id="btnConnect" class="btn primary" type="button">连接</button>
+            </div>
+          </section>
+        </aside>
+
+        <section class="stage">
+          <div id="welcome" class="welcome">
+            <div class="welcome-mark">◈</div>
+            <h1>把另一台电脑搬到这个窗口里</h1>
+            <p>
+              NearDesk 只在局域网内直连，没有中转服务器，画面和键鼠数据不出内网。<br />
+              左侧开启「本机被控」，或在设备列表里挑一台在线设备开始控制。
+            </p>
+            <ul class="tips">
+              <li><strong>macOS 被控</strong>：需要「录屏与系统录音」和「辅助功能」权限。</li>
+              <li><strong>Windows 被控</strong>：首次启动请允许防火墙放行 9527（TCP）与 9528（UDP）。</li>
+              <li><strong>主控快捷操作</strong>：连接后按 <kbd>⌘</kbd>/<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd> 切换全屏。</li>
+            </ul>
+          </div>
+
+          <div id="viewer" class="viewer hidden">
+            <canvas id="screen" tabindex="0"></canvas>
+            <div class="hud" id="hud">
+              <span id="hudPeer">—</span>
+              <span class="dot"></span>
+              <span id="hudFps">0 fps</span>
+              <span id="hudKbps">0 kbps</span>
+              <span id="hudLatency">— ms</span>
+              <span id="hudResolution">—</span>
+            </div>
+            <div class="viewer-bar">
+              <button id="btnKeyframe" class="btn mini" type="button">刷新画面</button>
+              <button id="btnFullscreen" class="btn mini" type="button">全屏</button>
+              <input id="inputText" class="text-send" type="text" placeholder="输入文字后回车发送到被控端" />
+              <button id="btnDisconnect" class="btn mini danger" type="button">断开</button>
+            </div>
+            <div id="overlay" class="overlay hidden">
+              <div class="spinner"></div>
+              <p id="overlayText">正在连接…</p>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="settingsDialog" class="dialog">
+      <form id="settingsForm" method="dialog">
+        <h2>被控端设置</h2>
+        <div class="grid-2">
+          <label>帧率上限
+            <input id="setFps" type="number" min="1" max="60" step="1" />
+          </label>
+          <label>画面宽度上限
+            <input id="setWidth" type="number" min="320" max="3840" step="16" />
+          </label>
+          <label>JPEG 质量
+            <input id="setQuality" type="number" min="20" max="95" step="1" />
+          </label>
+          <label>控制端口
+            <input id="setPort" type="number" min="1024" max="65535" step="1" />
+          </label>
+          <label>共享显示器
+            <select id="setDisplay"></select>
+          </label>
+          <label>连接密码
+            <input id="setToken" type="password" placeholder="留空表示免密码" autocomplete="off" />
+          </label>
+        </div>
+        <label class="check"><input id="setSwap" type="checkbox" /> 互换 ⌘ / Ctrl（mac 控制 Windows 时建议开启）</label>
+        <label class="check"><input id="setAllowInput" type="checkbox" /> 允许主控端操作本机键鼠</label>
+        <label class="check"><input id="setAutoStart" type="checkbox" /> 启动 NearDesk 时自动开启被控服务</label>
+        <div class="dialog-actions">
+          <button id="btnSettingsCancel" class="btn ghost" type="button">取消</button>
+          <button id="btnSettingsSave" class="btn primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

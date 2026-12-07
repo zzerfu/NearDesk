@@ -1,0 +1,243 @@
+/**
+ * Tauri 命令桥接层。
+ *
+ * 同一套前端既跑在 Tauri 窗口里，也可以直接用 `npm run dev` 在浏览器里预览界面。
+ * 浏览器环境下所有命令退化为内存 / localStorage 的假实现，不会真的开端口。
+ */
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export interface ScreenInfo {
+  width: number;
+  height: number;
+  scale_factor: number;
+}
+
+export interface AppInfo {
+  name: string;
+  os: string;
+  arch: string;
+  version: string;
+  protocol_version: number;
+  local_ips: string[];
+  hostname: string;
+}
+
+export interface PeerView {
+  name: string;
+  os: string;
+  version: string;
+  address: string;
+  port: number;
+  serving: boolean;
+  requires_token: boolean;
+  screen: ScreenInfo | null;
+}
+
+export interface StreamStats {
+  fps: number;
+  kbps: number;
+  frames: number;
+  dropped: number;
+  screen_width: number;
+  screen_height: number;
+}
+
+export interface HostSnapshot {
+  running: boolean;
+  port: number;
+  address: string | null;
+  connected: boolean;
+  client: string | null;
+  stats: StreamStats;
+  last_error: string | null;
+  name: string;
+  os: string;
+  version: string;
+  requires_token: boolean;
+}
+
+export interface DisplayDto {
+  id: number;
+  name: string;
+  width: number;
+  height: number;
+  scale_factor: number;
+  is_primary: boolean;
+}
+
+export interface Settings {
+  port: number;
+  fps: number;
+  max_width: number;
+  jpeg_quality: number;
+  token: string;
+  swap_cmd_ctrl: boolean;
+  allow_input: boolean;
+  display_id: number | null;
+  auto_start_host: boolean;
+}
+
+export interface HostConfig {
+  port: number;
+  display_id: number | null;
+  fps: number;
+  max_width: number;
+  jpeg_quality: number;
+  token: string;
+  swap_cmd_ctrl: boolean;
+  allow_input: boolean;
+}
+
+export type SessionEvent =
+  | { type: "client_connected"; peer: string; client: string }
+  | { type: "client_disconnected"; reason: string }
+  | { type: "stream_started"; width: number; height: number; format: string }
+  | { type: "stats"; stats: StreamStats }
+  | { type: "clipboard"; text: string }
+  | { type: "error"; message: string };
+
+export const protocolVersion = 1;
+
+export const defaultSettings: Settings = {
+  port: 9527,
+  fps: 30,
+  max_width: 1600,
+  jpeg_quality: 72,
+  token: "",
+  swap_cmd_ctrl: true,
+  allow_input: true,
+  display_id: null,
+  auto_start_host: false,
+};
+
+const SETTINGS_KEY = "neardesk.settings";
+
+function readLocalSettings(): Settings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return { ...defaultSettings };
+    return { ...defaultSettings, ...(JSON.parse(raw) as Partial<Settings>) };
+  } catch {
+    return { ...defaultSettings };
+  }
+}
+
+const emptyStats: StreamStats = {
+  fps: 0,
+  kbps: 0,
+  frames: 0,
+  dropped: 0,
+  screen_width: 0,
+  screen_height: 0,
+};
+
+const mockHost: HostSnapshot = {
+  running: false,
+  port: 9527,
+  address: "127.0.0.1",
+  connected: false,
+  client: null,
+  stats: emptyStats,
+  last_error: null,
+  name: "浏览器预览",
+  os: "web",
+  version: "0.1.0",
+  requires_token: false,
+};
+
+export async function getAppInfo(): Promise<AppInfo> {
+  if (isTauri) return invoke<AppInfo>("get_app_info");
+  return {
+    name: "NearDesk",
+    os: "web",
+    arch: "browser",
+    version: "0.1.0",
+    protocol_version: protocolVersion,
+    local_ips: ["127.0.0.1"],
+    hostname: "浏览器预览",
+  };
+}
+
+export async function localInfo(): Promise<PeerView> {
+  if (isTauri) return invoke<PeerView>("local_info");
+  return {
+    name: "浏览器预览",
+    os: "web",
+    version: "0.1.0",
+    address: "127.0.0.1",
+    port: defaultSettings.port,
+    serving: false,
+    requires_token: false,
+    screen: null,
+  };
+}
+
+export async function scanPeers(timeoutMs = 1200): Promise<PeerView[]> {
+  if (isTauri) return invoke<PeerView[]>("scan_peers", { timeout_ms: timeoutMs });
+  return [];
+}
+
+export async function startHost(config: HostConfig): Promise<HostSnapshot> {
+  if (!isTauri) {
+    throw new Error("浏览器预览模式无法开启被控端，请用 npm run tauri dev 启动桌面应用");
+  }
+  return invoke<HostSnapshot>("start_host", { config });
+}
+
+export async function stopHost(): Promise<HostSnapshot> {
+  if (!isTauri) return { ...mockHost };
+  return invoke<HostSnapshot>("stop_host");
+}
+
+export async function hostStatus(): Promise<HostSnapshot> {
+  if (!isTauri) return { ...mockHost };
+  return invoke<HostSnapshot>("host_status");
+}
+
+export async function listDisplays(): Promise<DisplayDto[]> {
+  if (!isTauri) {
+    return [{ id: 1, name: "预览显示器", width: 1920, height: 1080, scale_factor: 1, is_primary: true }];
+  }
+  return invoke<DisplayDto[]>("list_displays");
+}
+
+export async function loadSettings(): Promise<Settings> {
+  if (!isTauri) return readLocalSettings();
+  const value = await invoke<Settings>("load_settings");
+  return { ...defaultSettings, ...value };
+}
+
+export async function saveSettings(settings: Settings): Promise<void> {
+  if (!isTauri) {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    return;
+  }
+  await invoke("save_settings", { settings });
+}
+
+export async function openSystemSettings(kind: "screen" | "accessibility"): Promise<void> {
+  if (!isTauri) return;
+  await invoke("open_system_settings", { kind });
+}
+
+export async function onSessionEvent(handler: (event: SessionEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<SessionEvent>("neardesk-session", (event) => handler(event.payload));
+}
+
+export function toHostConfig(settings: Settings): HostConfig {
+  return {
+    port: settings.port,
+    display_id: settings.display_id,
+    fps: settings.fps,
+    max_width: settings.max_width,
+    jpeg_quality: settings.jpeg_quality,
+    token: settings.token,
+    swap_cmd_ctrl: settings.swap_cmd_ctrl,
+    allow_input: settings.allow_input,
+  };
+}

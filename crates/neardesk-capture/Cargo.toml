@@ -2,9 +2,14 @@
 name = "neardesk-capture"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-tracing.workspace = true
-xcap = "0.0.14"
+xcap.workspace = true
+
+[features]
+default = []
+# 提供 MockFrameSource，供 net / core 的集成测试在无录屏权限的环境下跑通整条推流管线
+test-util = []

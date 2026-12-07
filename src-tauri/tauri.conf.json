@@ -12,12 +12,15 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "NearDesk",
-        "width": 1080,
-        "height": 720,
-        "minWidth": 800,
-        "minHeight": 540,
-        "resizable": true
+        "width": 1120,
+        "height": 760,
+        "minWidth": 860,
+        "minHeight": 560,
+        "resizable": true,
+        "fullscreen": false,
+        "dragDropEnabled": false
       }
     ],
     "security": {
@@ -27,13 +30,23 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "shortDescription": "局域网直连远程桌面",
+    "longDescription": "NearDesk 是一套零云端中转的局域网双向远程控制工具，数据不出内网。",
     "macOS": {
       "entitlements": "platform/macos/entitlements.plist",
       "minimumSystemVersion": "12.3"
     },
     "windows": {
       "nsis": {
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
       }
     }
   }

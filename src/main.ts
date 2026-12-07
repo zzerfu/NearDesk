@@ -1,0 +1,660 @@
+/**
+ * NearDesk 主界面。
+ *
+ * 布局与文案在 index.html，这里负责状态机：
+ *   本机被控（Rust 引擎） ↔ 设备发现 ↔ 主控会话（WebSocket + Canvas）
+ */
+
+import "./styles.css";
+import {
+  type AppInfo,
+  type DisplayDto,
+  type HostSnapshot,
+  type PeerView,
+  type Settings,
+  defaultSettings,
+  getAppInfo,
+  hostStatus,
+  isTauri,
+  listDisplays,
+  loadSettings,
+  localInfo,
+  onSessionEvent,
+  openSystemSettings,
+  saveSettings,
+  scanPeers,
+  startHost,
+  stopHost,
+  toHostConfig,
+} from "./api";
+import { StreamClient, type WelcomeInfo } from "./stream";
+
+function el<T extends HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`页面缺少元素 #${id}`);
+  return node as T;
+}
+
+const dom = {
+  netBadge: el<HTMLSpanElement>("netBadge"),
+  toggleHost: el<HTMLInputElement>("toggleHost"),
+  hostState: el<HTMLParagraphElement>("hostState"),
+  hostAddress: el<HTMLElement>("hostAddress"),
+  hostPort: el<HTMLElement>("hostPort"),
+  hostToken: el<HTMLElement>("hostToken"),
+  hostScreen: el<HTMLElement>("hostScreen"),
+  permissionHint: el<HTMLParagraphElement>("permissionHint"),
+  linkScreen: el<HTMLAnchorElement>("linkScreen"),
+  linkAccess: el<HTMLAnchorElement>("linkAccess"),
+  peerList: el<HTMLDivElement>("peerList"),
+  btnScan: el<HTMLButtonElement>("btnScan"),
+  inputAddress: el<HTMLInputElement>("inputAddress"),
+  inputToken: el<HTMLInputElement>("inputToken"),
+  btnConnect: el<HTMLButtonElement>("btnConnect"),
+  welcome: el<HTMLDivElement>("welcome"),
+  viewer: el<HTMLDivElement>("viewer"),
+  canvas: el<HTMLCanvasElement>("screen"),
+  hudPeer: el<HTMLSpanElement>("hudPeer"),
+  hudFps: el<HTMLSpanElement>("hudFps"),
+  hudKbps: el<HTMLSpanElement>("hudKbps"),
+  hudLatency: el<HTMLSpanElement>("hudLatency"),
+  hudResolution: el<HTMLSpanElement>("hudResolution"),
+  btnKeyframe: el<HTMLButtonElement>("btnKeyframe"),
+  btnFullscreen: el<HTMLButtonElement>("btnFullscreen"),
+  inputText: el<HTMLInputElement>("inputText"),
+  btnDisconnect: el<HTMLButtonElement>("btnDisconnect"),
+  overlay: el<HTMLDivElement>("overlay"),
+  overlayText: el<HTMLParagraphElement>("overlayText"),
+  dialog: el<HTMLDialogElement>("settingsDialog"),
+  form: el<HTMLFormElement>("settingsForm"),
+  btnSettings: el<HTMLButtonElement>("btnSettings"),
+  btnSettingsCancel: el<HTMLButtonElement>("btnSettingsCancel"),
+  setFps: el<HTMLInputElement>("setFps"),
+  setWidth: el<HTMLInputElement>("setWidth"),
+  setQuality: el<HTMLInputElement>("setQuality"),
+  setPort: el<HTMLInputElement>("setPort"),
+  setDisplay: el<HTMLSelectElement>("setDisplay"),
+  setToken: el<HTMLInputElement>("setToken"),
+  setSwap: el<HTMLInputElement>("setSwap"),
+  setAllowInput: el<HTMLInputElement>("setAllowInput"),
+  setAutoStart: el<HTMLInputElement>("setAutoStart"),
+};
+
+let settings: Settings = { ...defaultSettings };
+let appInfo: AppInfo | null = null;
+let snapshot: HostSnapshot | null = null;
+let peers: PeerView[] = [];
+let stream: StreamClient | null = null;
+let displays: DisplayDto[] = [];
+
+/* ------------------------------------------------------------------ 工具 */
+
+function toast(message: string, kind: "info" | "error" = "info"): void {
+  const node = document.createElement("div");
+  node.className = `toast ${kind}`;
+  node.textContent = message;
+  document.body.appendChild(node);
+  window.setTimeout(() => node.classList.add("show"), 16);
+  window.setTimeout(() => {
+    node.classList.remove("show");
+    window.setTimeout(() => node.remove(), 240);
+  }, kind === "error" ? 5200 : 3000);
+}
+
+function osLabel(os: string): string {
+  switch (os) {
+    case "macos":
+      return "macOS";
+    case "windows":
+      return "Windows";
+    case "linux":
+      return "Linux";
+    default:
+      return os || "未知系统";
+  }
+}
+
+function parseAddress(raw: string): { host: string; port: number } | null {
+  const trimmed = raw.trim().replace(/^wss?:\/\//i, "").replace(/\/+$/, "");
+  if (!trimmed) return null;
+  const [host, portText] = trimmed.split(":");
+  if (!host) return null;
+  const port = portText ? Number(portText) : settings.port;
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return { host, port };
+}
+
+/* -------------------------------------------------------------- 渲染状态 */
+
+function renderHost(): void {
+  const running = snapshot?.running ?? false;
+  dom.toggleHost.checked = running;
+  dom.netBadge.textContent = running ? (snapshot?.connected ? "被控中" : "已开启") : "未启动";
+  dom.netBadge.className = `badge ${running ? (snapshot?.connected ? "busy" : "on") : ""}`;
+
+  if (running) {
+    dom.hostState.textContent = snapshot?.connected
+      ? `正在被 ${snapshot.client ?? "其它设备"} 控制，画面与键鼠事件已接管。`
+      : "被控服务已开启，同网段设备可以搜索到本机并连接。";
+  } else {
+    dom.hostState.textContent = "被控服务已关闭，打开开关即可让同网段设备连接本机。";
+  }
+
+  const address = snapshot?.address ?? "—";
+  dom.hostAddress.textContent = running ? `ws://${address}:${snapshot?.port ?? settings.port}` : "—";
+  dom.hostPort.textContent = String(snapshot?.port ?? settings.port);
+  dom.hostToken.textContent = settings.token ? "已设置" : "未设置";
+  const stats = snapshot?.stats;
+  dom.hostScreen.textContent =
+    running && stats && stats.screen_width > 0 ? `${stats.screen_width} × ${stats.screen_height}` : "—";
+
+  const mac = (appInfo?.os ?? "") === "macos";
+  dom.permissionHint.classList.toggle("hidden", !(mac && running));
+  dom.toggleHost.disabled = !isTauri;
+  if (!isTauri) {
+    dom.hostState.textContent = "当前是浏览器预览模式，被控功能需要在 Tauri 桌面窗口中运行。";
+  }
+}
+
+function renderPeers(): void {
+  dom.peerList.replaceChildren();
+
+  if (peers.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = isTauri
+      ? "没有发现设备。确认对方已开启被控，并与本机在同一网段。"
+      : "浏览器预览模式不支持设备发现，可以直接填 IP 连接测试。";
+    dom.peerList.appendChild(empty);
+    return;
+  }
+
+  for (const peer of peers) {
+    const card = document.createElement("div");
+    card.className = "peer";
+
+    const info = document.createElement("div");
+    info.className = "peer-info";
+
+    const name = document.createElement("div");
+    name.className = "peer-name";
+    name.textContent = peer.name;
+
+    const meta = document.createElement("div");
+    meta.className = "peer-meta";
+    const badges = [`${osLabel(peer.os)}`, `${peer.address}:${peer.port}`];
+    if (!peer.serving) badges.push("未开启被控");
+    if (peer.requires_token) badges.push("需要密码");
+    meta.textContent = badges.join(" · ");
+
+    info.append(name, meta);
+
+    const action = document.createElement("button");
+    action.className = "btn mini primary";
+    action.type = "button";
+    action.textContent = "连接";
+    action.disabled = !peer.serving;
+    action.addEventListener("click", () => {
+      if (peer.requires_token) {
+        showTokenPrompt(card, peer);
+        return;
+      }
+      void connectTo(peer.address, peer.port, "", peer.name);
+    });
+
+    card.append(info, action);
+    dom.peerList.appendChild(card);
+  }
+}
+
+/** 需要密码时在卡片内就地展开输入框，避免依赖 WebView 不支持的原生 prompt。 */
+function showTokenPrompt(card: HTMLElement, peer: PeerView): void {
+  if (card.querySelector(".peer-token")) return;
+  const row = document.createElement("div");
+  row.className = "peer-token";
+
+  const input = document.createElement("input");
+  input.type = "password";
+  input.placeholder = "输入连接密码";
+  input.autocomplete = "off";
+
+  const confirm = document.createElement("button");
+  confirm.className = "btn mini";
+  confirm.type = "button";
+  confirm.textContent = "确认";
+
+  const submit = (): void => {
+    void connectTo(peer.address, peer.port, input.value, peer.name);
+  };
+  confirm.addEventListener("click", submit);
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") submit();
+  });
+
+  row.append(input, confirm);
+  card.appendChild(row);
+  input.focus();
+}
+
+/* ------------------------------------------------------------ 主控会话 */
+
+function showOverlay(text: string): void {
+  dom.overlayText.textContent = text;
+  dom.overlay.classList.remove("hidden");
+}
+
+function hideOverlay(): void {
+  dom.overlay.classList.add("hidden");
+}
+
+function enterViewer(peerName: string): void {
+  dom.welcome.classList.add("hidden");
+  dom.viewer.classList.remove("hidden");
+  dom.hudPeer.textContent = peerName;
+  dom.hudFps.textContent = "0 fps";
+  dom.hudKbps.textContent = "0 kbps";
+  dom.hudLatency.textContent = "— ms";
+  dom.hudResolution.textContent = "—";
+}
+
+function leaveViewer(): void {
+  dom.viewer.classList.add("hidden");
+  dom.welcome.classList.remove("hidden");
+  hideOverlay();
+  const canvas = dom.canvas;
+  const ctx = canvas.getContext("2d");
+  ctx?.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+async function connectTo(address: string, port: number, token: string, name: string): Promise<void> {
+  if (!isTauri) {
+    toast("浏览器预览模式无法发起真实连接，请用 npm run tauri dev 启动桌面应用", "error");
+    return;
+  }
+  stream?.disconnect("切换设备");
+
+  enterViewer(name);
+  showOverlay(`正在连接 ${name}（${address}:${port}）…`);
+
+  const client = new StreamClient({
+    onWelcome: (info: WelcomeInfo) => {
+      hideOverlay();
+      dom.hudPeer.textContent = info.host;
+      dom.hudResolution.textContent = `${info.screen.width} × ${info.screen.height}`;
+      client.requestKeyframe();
+    },
+    onFrame: ({ bitmap, width, height }) => {
+      drawFrame(bitmap, width, height);
+    },
+    onStats: (stats) => {
+      dom.hudFps.textContent = `${Math.round(stats.fps)} fps`;
+      dom.hudKbps.textContent = `${Math.round(stats.kbps)} kbps`;
+    },
+    onLatency: (ms) => {
+      dom.hudLatency.textContent = `${ms} ms`;
+    },
+    onClosed: (reason) => {
+      if (stream !== client) return;
+      stream = null;
+      leaveViewer();
+      toast(reason);
+    },
+  });
+  stream = client;
+
+  try {
+    await client.connect(`ws://${address}:${port}`, token, `NearDesk Viewer · ${appInfo?.hostname ?? ""}`);
+    toast(`已连接到 ${name}`);
+  } catch (error) {
+    if (stream === client) {
+      stream = null;
+    }
+    leaveViewer();
+    toast(error instanceof Error ? error.message : String(error), "error");
+  }
+}
+
+function disconnect(): void {
+  const current = stream;
+  stream = null;
+  current?.disconnect();
+  leaveViewer();
+}
+
+function drawFrame(bitmap: ImageBitmap, width: number, height: number): void {
+  const canvas = dom.canvas;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  const ctx = canvas.getContext("2d");
+  if (ctx) {
+    ctx.drawImage(bitmap, 0, 0, width, height);
+  }
+  bitmap.close();
+}
+
+/** 画面按 contain 铺在 canvas 里，这里把鼠标坐标还原成相对画面的比例。 */
+function toRatio(event: MouseEvent): { x: number; y: number } {
+  const canvas = dom.canvas;
+  const rect = canvas.getBoundingClientRect();
+  const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+  const displayWidth = canvas.width * scale;
+  const displayHeight = canvas.height * scale;
+  const left = rect.left + (rect.width - displayWidth) / 2;
+  const top = rect.top + (rect.height - displayHeight) / 2;
+  return {
+    x: Math.min(1, Math.max(0, (event.clientX - left) / displayWidth)),
+    y: Math.min(1, Math.max(0, (event.clientY - top) / displayHeight)),
+  };
+}
+
+/* ---------------------------------------------------------------- 输入 */
+
+let pendingMove: { x: number; y: number } | null = null;
+let moveScheduled = false;
+
+function flushMove(): void {
+  moveScheduled = false;
+  if (pendingMove && stream) {
+    stream.sendInput({ kind: "mouse_move", x_ratio: pendingMove.x, y_ratio: pendingMove.y });
+  }
+  pendingMove = null;
+}
+
+function bindInputHandlers(): void {
+  const canvas = dom.canvas;
+
+  canvas.addEventListener("mousemove", (event) => {
+    if (!stream) return;
+    pendingMove = toRatio(event);
+    if (!moveScheduled) {
+      moveScheduled = true;
+      window.requestAnimationFrame(flushMove);
+    }
+  });
+
+  canvas.addEventListener("mousedown", (event) => {
+    if (!stream) return;
+    canvas.focus();
+    const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
+    stream.sendInput({ kind: "mouse_button", button, down: true });
+    event.preventDefault();
+  });
+
+  canvas.addEventListener("mouseup", (event) => {
+    if (!stream) return;
+    const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
+    stream.sendInput({ kind: "mouse_button", button, down: false });
+    event.preventDefault();
+  });
+
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+
+  canvas.addEventListener(
+    "wheel",
+    (event) => {
+      if (!stream) return;
+      event.preventDefault();
+      const deltaY = Math.round(-event.deltaY / 50);
+      const deltaX = Math.round(-event.deltaX / 50);
+      if (deltaX !== 0 || deltaY !== 0) {
+        stream.sendInput({ kind: "mouse_wheel", delta_x: deltaX, delta_y: deltaY });
+      }
+    },
+    { passive: false },
+  );
+
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (!stream) return;
+      const target = event.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+
+      if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        void toggleFullscreen();
+        return;
+      }
+      if (event.key === "F5" || event.key === "F12") return;
+
+      stream.sendInput({ kind: "key", code: event.code, key: event.key, down: true });
+      event.preventDefault();
+    },
+    { capture: true },
+  );
+
+  window.addEventListener(
+    "keyup",
+    (event) => {
+      if (!stream) return;
+      const target = event.target as HTMLElement | null;
+      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      stream.sendInput({ kind: "key", code: event.code, key: event.key, down: false });
+    },
+    { capture: true },
+  );
+
+  dom.inputText.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    const value = dom.inputText.value;
+    if (value && stream) {
+      stream.sendText(value);
+      dom.inputText.value = "";
+    }
+  });
+}
+
+async function toggleFullscreen(): Promise<void> {
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+    } else {
+      await dom.viewer.requestFullscreen();
+    }
+  } catch {
+    toast("当前窗口不支持全屏切换", "error");
+  }
+}
+
+/* ------------------------------------------------------------- 被控开关 */
+
+async function toggleHost(enabled: boolean): Promise<void> {
+  dom.toggleHost.disabled = true;
+  try {
+    if (enabled) {
+      snapshot = await startHost(toHostConfig(settings));
+      toast("被控服务已开启");
+    } else {
+      snapshot = await stopHost();
+      toast("被控服务已关闭");
+    }
+  } catch (error) {
+    dom.toggleHost.checked = !enabled;
+    toast(error instanceof Error ? error.message : String(error), "error");
+    snapshot = await hostStatus().catch(() => snapshot);
+  } finally {
+    dom.toggleHost.disabled = !isTauri;
+    renderHost();
+  }
+}
+
+/* ---------------------------------------------------------------- 设置 */
+
+async function openSettings(): Promise<void> {
+  dom.setFps.value = String(settings.fps);
+  dom.setWidth.value = String(settings.max_width);
+  dom.setQuality.value = String(settings.jpeg_quality);
+  dom.setPort.value = String(settings.port);
+  dom.setToken.value = settings.token;
+  dom.setSwap.checked = settings.swap_cmd_ctrl;
+  dom.setAllowInput.checked = settings.allow_input;
+  dom.setAutoStart.checked = settings.auto_start_host;
+
+  dom.setDisplay.replaceChildren();
+  const auto = document.createElement("option");
+  auto.value = "";
+  auto.textContent = "跟随主显示器";
+  dom.setDisplay.appendChild(auto);
+
+  try {
+    displays = await listDisplays();
+  } catch {
+    displays = [];
+  }
+  for (const display of displays) {
+    const option = document.createElement("option");
+    option.value = String(display.id);
+    option.textContent = `${display.name}（${display.width}×${display.height}）`;
+    dom.setDisplay.appendChild(option);
+  }
+  dom.setDisplay.value = settings.display_id === null ? "" : String(settings.display_id);
+
+  dom.dialog.showModal();
+}
+
+function clampNumber(value: string, fallback: number, min: number, max: number): number {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(parsed)));
+}
+
+async function saveSettingsFromForm(): Promise<void> {
+  const wasRunning = snapshot?.running ?? false;
+  settings = {
+    port: clampNumber(dom.setPort.value, settings.port, 1024, 65535),
+    fps: clampNumber(dom.setFps.value, settings.fps, 1, 60),
+    max_width: clampNumber(dom.setWidth.value, settings.max_width, 320, 3840),
+    jpeg_quality: clampNumber(dom.setQuality.value, settings.jpeg_quality, 20, 95),
+    token: dom.setToken.value.trim(),
+    swap_cmd_ctrl: dom.setSwap.checked,
+    allow_input: dom.setAllowInput.checked,
+    display_id: dom.setDisplay.value ? Number(dom.setDisplay.value) : null,
+    auto_start_host: dom.setAutoStart.checked,
+  };
+
+  try {
+    await saveSettings(settings);
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error), "error");
+    return;
+  }
+
+  renderHost();
+  if (wasRunning) {
+    // 端口 / 画质 / 显示器都可能变化，直接重启被控服务让新配置生效。
+    snapshot = await stopHost();
+    snapshot = await startHost(toHostConfig(settings));
+  }
+  toast("设置已保存");
+  dom.dialog.close();
+}
+
+/* -------------------------------------------------------------- 启动 */
+
+async function bootstrap(): Promise<void> {
+  bindInputHandlers();
+
+  dom.btnScan.addEventListener("click", () => void refreshPeers());
+  dom.btnConnect.addEventListener("click", () => {
+    const parsed = parseAddress(dom.inputAddress.value);
+    if (!parsed) {
+      toast("请填写形如 192.168.1.20:9527 的地址", "error");
+      return;
+    }
+    void connectTo(parsed.host, parsed.port, dom.inputToken.value.trim(), parsed.host);
+  });
+  dom.btnDisconnect.addEventListener("click", () => disconnect());
+  dom.btnKeyframe.addEventListener("click", () => stream?.requestKeyframe());
+  dom.btnFullscreen.addEventListener("click", () => void toggleFullscreen());
+  dom.toggleHost.addEventListener("change", () => void toggleHost(dom.toggleHost.checked));
+  dom.btnSettings.addEventListener("click", () => void openSettings());
+  dom.btnSettingsCancel.addEventListener("click", () => dom.dialog.close());
+  dom.form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveSettingsFromForm();
+  });
+  dom.linkScreen.addEventListener("click", (event) => {
+    event.preventDefault();
+    void openSystemSettings("screen");
+  });
+  dom.linkAccess.addEventListener("click", (event) => {
+    event.preventDefault();
+    void openSystemSettings("accessibility");
+  });
+
+  try {
+    const [info, loaded] = await Promise.all([getAppInfo(), loadSettings()]);
+    appInfo = info;
+    settings = loaded;
+  } catch (error) {
+    toast(`读取本机信息失败：${String(error)}`, "error");
+  }
+
+  snapshot = await hostStatus().catch(() => null);
+  renderHost();
+  renderPeers();
+
+  try {
+    const self = await localInfo();
+    dom.inputAddress.placeholder = `例如 ${self.address}:${self.port}`;
+  } catch {
+    /* 忽略：占位符不是关键信息 */
+  }
+
+  await onSessionEvent((event) => {
+    switch (event.type) {
+      case "stats": {
+        if (snapshot) snapshot.stats = event.stats;
+        renderHost();
+        break;
+      }
+      case "client_connected": {
+        if (snapshot) {
+          snapshot.connected = true;
+          snapshot.client = event.peer;
+        }
+        renderHost();
+        toast(`${event.peer} 已连接到本机`);
+        break;
+      }
+      case "client_disconnected": {
+        if (snapshot) {
+          snapshot.connected = false;
+          snapshot.client = null;
+        }
+        renderHost();
+        break;
+      }
+      case "error": {
+        toast(event.message, "error");
+        break;
+      }
+      default:
+        break;
+    }
+  });
+
+  if (settings.auto_start_host && isTauri) {
+    dom.toggleHost.checked = true;
+    void toggleHost(true);
+  }
+}
+
+async function refreshPeers(): Promise<void> {
+  dom.btnScan.disabled = true;
+  dom.btnScan.textContent = "扫描中…";
+  try {
+    peers = await scanPeers(1200);
+    renderPeers();
+    if (peers.length === 0) toast("没有发现设备，可尝试用 IP 直连");
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    dom.btnScan.disabled = false;
+    dom.btnScan.textContent = "刷新";
+  }
+}
+
+void bootstrap();

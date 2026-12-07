@@ -1,35 +1,44 @@
-use anyhow::Result;
-use neardesk_protocol::{PeerInfo, DISCOVERY_MAGIC, DISCOVERY_PORT};
-use std::net::SocketAddr;
-use std::time::Duration;
-use tokio::net::UdpSocket;
+//! 局域网层：设备发现 + 控制/视频会话。
 
-#[derive(Debug, Clone)]
-pub struct DiscoveredPeer {
-    pub addr: SocketAddr,
-    pub info: PeerInfo,
-}
+mod discovery;
+mod session;
 
-/// 扫描局域网内在线的 NearDesk 被控端
-pub async fn scan_peers(timeout: Duration) -> Result<Vec<DiscoveredPeer>> {
-    let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    sock.set_broadcast(true)?;
-    sock.send_to(DISCOVERY_MAGIC, format!("255.255.255.255:{}", DISCOVERY_PORT))
-        .await?;
+pub use discovery::{scan_peers, spawn_responder, DiscoveredPeer, DiscoveryResponder};
+pub use session::{
+    advertise, default_source_factory, HostServer, SessionEvent, SessionOptions, SourceFactory,
+    StreamStats,
+};
 
-    let mut peers = Vec::new();
-    let mut buf = [0u8; 1024];
-    let deadline = tokio::time::Instant::now() + timeout;
+use std::net::UdpSocket;
 
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
-            Ok(Ok((len, addr))) => {
-                if let Ok(info) = bincode::deserialize::<PeerInfo>(&buf[..len]) {
-                    peers.push(DiscoveredPeer { addr, info });
+/// 本机在局域网中的 IPv4 地址（取默认路由出口地址）。
+///
+/// 用「连一个远端地址但不发包」的技巧拿到出口网卡的地址，不需要额外依赖。
+pub fn local_ipv4_addresses() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        // UDP connect 不发包，只用于让内核选出默认出口网卡。
+        if socket.connect("1.1.1.1:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                if !addr.ip().is_loopback() {
+                    out.push(addr.ip().to_string());
                 }
             }
-            _ => break,
         }
     }
-    Ok(peers)
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_ipv4_addresses_are_parseable() {
+        for ip in local_ipv4_addresses() {
+            assert!(ip.parse::<std::net::Ipv4Addr>().is_ok(), "非法地址：{ip}");
+        }
+    }
 }
