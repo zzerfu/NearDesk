@@ -25,6 +25,70 @@ fn init_tracing() {
         .try_init();
 }
 
+/// 构建中文的 macOS 原生菜单。
+///
+/// Tauri 默认菜单由框架硬编码成英文（About NearDesk / Edit / Window…），
+/// 这里用同一批预定义菜单项重建，只替换标题，快捷键与系统行为保持不变。
+#[cfg(target_os = "macos")]
+fn build_macos_menu<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> tauri::Result<tauri::menu::Menu<R>> {
+    use tauri::menu::{AboutMetadataBuilder, MenuBuilder, SubmenuBuilder};
+
+    let about = AboutMetadataBuilder::new()
+        .name(Some("NearDesk"))
+        .credits(Some("局域网直连、零云端中转的双向远程控制工具"))
+        .copyright(Some("© 2026 NearDesk · MIT License"))
+        .build();
+
+    let app_menu = SubmenuBuilder::new(app, "NearDesk")
+        .about_with_text("关于 NearDesk", Some(about))
+        .separator()
+        .services_with_text("服务")
+        .separator()
+        .hide_with_text("隐藏 NearDesk")
+        .hide_others_with_text("隐藏其他")
+        .show_all_with_text("显示全部")
+        .separator()
+        .quit_with_text("退出 NearDesk")
+        .build()?;
+
+    let file_menu = SubmenuBuilder::new(app, "文件")
+        .close_window_with_text("关闭窗口")
+        .build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "编辑")
+        .undo_with_text("撤销")
+        .redo_with_text("重做")
+        .separator()
+        .cut_with_text("剪切")
+        .copy_with_text("复制")
+        .paste_with_text("粘贴")
+        .select_all_with_text("全选")
+        .build()?;
+
+    let view_menu = SubmenuBuilder::new(app, "显示")
+        .fullscreen_with_text("进入全屏")
+        .build()?;
+
+    let window_menu = SubmenuBuilder::new(app, "窗口")
+        .minimize_with_text("最小化")
+        .maximize_with_text("缩放")
+        .separator()
+        .bring_all_to_front_with_text("前置全部窗口")
+        .build()?;
+
+    MenuBuilder::new(app)
+        .items(&[
+            &app_menu,
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &window_menu,
+        ])
+        .build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
@@ -37,6 +101,11 @@ pub fn run() {
             engine: engine.clone(),
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            {
+                let menu = build_macos_menu(app.handle())?;
+                app.set_menu(menu)?;
+            }
             let handle = app.handle().clone();
             let engine = engine.clone();
             // 会话事件泵：把 Rust 侧的连接 / 统计 / 错误推给前端。

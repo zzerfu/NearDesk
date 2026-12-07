@@ -2,6 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>zh_CN</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh_CN</string>
+        <string>en</string>
+    </array>
     <key>NSScreenCaptureUsageDescription</key>
     <string>NearDesk 需要录屏权限以将本机桌面画面实时传输到局域网内的主控设备。</string>
     <key>NSAccessibilityUsageDescription</key>
