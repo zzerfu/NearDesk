@@ -10,6 +10,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+export type VideoCodecPreference = "auto" | "h264" | "jpeg";
+
 export interface ScreenInfo {
   width: number;
   height: number;
@@ -26,6 +28,7 @@ export interface AppInfo {
   protocol_version: number;
   local_ips: string[];
   hostname: string;
+  hw_encoder: string | null;
 }
 
 export interface PeerView {
@@ -78,6 +81,8 @@ export interface Settings {
   fps: number;
   max_width: number;
   jpeg_quality: number;
+  bitrate_kbps: number;
+  codec: VideoCodecPreference;
   token: string;
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
@@ -91,6 +96,8 @@ export interface HostConfig {
   fps: number;
   max_width: number;
   jpeg_quality: number;
+  bitrate_kbps: number;
+  codec: VideoCodecPreference;
   token: string;
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
@@ -99,7 +106,7 @@ export interface HostConfig {
 export type SessionEvent =
   | { type: "client_connected"; peer: string; client: string }
   | { type: "client_disconnected"; reason: string }
-  | { type: "stream_started"; width: number; height: number; format: string }
+  | { type: "stream_started"; width: number; height: number; format: string; encoder?: string }
   | { type: "stats"; stats: StreamStats }
   | { type: "clipboard"; text: string }
   | { type: "error"; message: string };
@@ -111,6 +118,8 @@ export const defaultSettings: Settings = {
   fps: 30,
   max_width: 1600,
   jpeg_quality: 72,
+  bitrate_kbps: 8000,
+  codec: "auto",
   token: "",
   swap_cmd_ctrl: true,
   allow_input: true,
@@ -163,6 +172,7 @@ export async function getAppInfo(): Promise<AppInfo> {
     protocol_version: protocolVersion,
     local_ips: ["127.0.0.1"],
     hostname: "浏览器预览",
+    hw_encoder: null,
   };
 }
 
@@ -251,6 +261,8 @@ export function toHostConfig(settings: Settings): HostConfig {
     fps: settings.fps,
     max_width: settings.max_width,
     jpeg_quality: settings.jpeg_quality,
+    bitrate_kbps: settings.bitrate_kbps,
+    codec: settings.codec,
     token: settings.token,
     swap_cmd_ctrl: settings.swap_cmd_ctrl,
     allow_input: settings.allow_input,

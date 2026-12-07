@@ -3,14 +3,18 @@
  *
  * 协议见 crates/neardesk-protocol：
  * - 文本帧：JSON 控制消息（握手 / 输入 / 心跳 / 统计）
- * - 二进制帧：28 字节头 + JPEG 载荷
+ * - 二进制帧：28 字节头 + H.264 (Annex-B) 或 JPEG 载荷
  *
- * 这个文件只负责收发与解码，UI 与输入采集在 main.ts。
+ * H.264 帧直接交由 WebCodecs `VideoDecoder` 硬解，JPEG 帧走 `createImageBitmap`。
  */
+
+import { H264WebCodecsDecoder, supportsWebCodecsH264 } from "./h264";
 
 const FRAME_MAGIC = 0x4e44;
 const FRAME_HEADER_LEN = 28;
 const PROTOCOL_VERSION = 1;
+const FORMAT_JPEG = 1;
+const FORMAT_H264 = 2;
 const HANDSHAKE_TIMEOUT_MS = 6000;
 const PING_INTERVAL_MS = 3000;
 
@@ -20,6 +24,7 @@ export interface WelcomeInfo {
   screen: { width: number; height: number; scale_factor: number };
   fps: number;
   format: string;
+  encoder: string;
 }
 
 export interface WireStats {
@@ -30,7 +35,7 @@ export interface WireStats {
 }
 
 export interface FrameInfo {
-  bitmap: ImageBitmap;
+  source: ImageBitmap | VideoFrame;
   width: number;
   height: number;
   keyframe: boolean;
@@ -59,8 +64,9 @@ function rejectText(reason: string): string {
 export class StreamClient {
   private socket: WebSocket | null = null;
   private handlers: StreamHandlers;
-  private pendingFrame: ArrayBuffer | null = null;
-  private decoding = false;
+  private pendingJpegFrame: ArrayBuffer | null = null;
+  private decodingJpeg = false;
+  private h264Decoder: H264WebCodecsDecoder | null = null;
   private pingTimer: number | null = null;
   private handshakeTimer: number | null = null;
   private pendingConnect: { resolve: () => void; reject: (error: Error) => void } | null = null;
@@ -71,8 +77,11 @@ export class StreamClient {
   }
 
   /** 建立连接并在收到 Welcome 后 resolve。 */
-  connect(url: string, token: string, clientName: string): Promise<void> {
+  async connect(url: string, token: string, clientName: string): Promise<void> {
     this.closed = false;
+    const canH264 = await supportsWebCodecsH264();
+    const codecs = canH264 ? ["h264", "jpeg"] : ["jpeg"];
+
     return new Promise<void>((resolve, reject) => {
       this.pendingConnect = { resolve, reject };
 
@@ -99,6 +108,7 @@ export class StreamClient {
             version: PROTOCOL_VERSION,
             client: clientName,
             token,
+            codecs,
           }),
         );
       };
@@ -107,7 +117,7 @@ export class StreamClient {
         if (typeof event.data === "string") {
           this.handleText(event.data);
         } else if (event.data instanceof ArrayBuffer) {
-          this.queueFrame(event.data);
+          this.handleBinaryFrame(event.data);
         }
       };
 
@@ -182,6 +192,11 @@ export class StreamClient {
           window.clearTimeout(this.handshakeTimer);
           this.handshakeTimer = null;
         }
+        const format = String(message.format ?? "jpeg");
+        const encoder = String(message.encoder ?? format);
+        if (format === "h264") {
+          this.initH264Decoder();
+        }
         this.pendingConnect?.resolve();
         this.pendingConnect = null;
         this.startPing();
@@ -190,7 +205,8 @@ export class StreamClient {
           os: String(message.os ?? ""),
           screen: message.screen as WelcomeInfo["screen"],
           fps: Number(message.fps ?? 30),
-          format: String(message.format ?? "jpeg"),
+          format,
+          encoder,
         });
         break;
       }
@@ -229,6 +245,23 @@ export class StreamClient {
     }
   }
 
+  private initH264Decoder(): void {
+    this.h264Decoder?.close();
+    this.h264Decoder = new H264WebCodecsDecoder({
+      onFrame: (frame: VideoFrame) => {
+        this.handlers.onFrame?.({
+          source: frame,
+          width: frame.displayWidth || frame.codedWidth,
+          height: frame.displayHeight || frame.codedHeight,
+          keyframe: false,
+        });
+      },
+      onNeedKeyframe: () => {
+        this.requestKeyframe();
+      },
+    });
+  }
+
   private startPing(): void {
     if (this.pingTimer !== null) return;
     this.pingTimer = window.setInterval(() => {
@@ -237,23 +270,42 @@ export class StreamClient {
     this.sendJson({ t: "ping", ts_ms: Date.now() });
   }
 
-  /** 只保留最新一帧，解码跟不上时丢旧帧，宁可降低帧率也不要积压延迟。 */
-  private queueFrame(buffer: ArrayBuffer): void {
-    if (this.decoding) {
-      this.pendingFrame = buffer;
+  private handleBinaryFrame(buffer: ArrayBuffer): void {
+    if (buffer.byteLength <= FRAME_HEADER_LEN) return;
+    const view = new DataView(buffer);
+    if (view.getUint16(0) !== FRAME_MAGIC) return;
+    if (view.getUint16(2) !== PROTOCOL_VERSION) return;
+
+    const format = view.getUint8(4);
+    if (format === FORMAT_H264) {
+      if (!this.h264Decoder) {
+        this.initH264Decoder();
+      }
+      const keyframe = (view.getUint8(5) & 0b1) === 1;
+      const ptsMs = Number(view.getBigUint64(20, false));
+      const payload = new Uint8Array(buffer, FRAME_HEADER_LEN);
+      this.h264Decoder?.decode(payload, ptsMs, keyframe);
       return;
     }
-    void this.decode(buffer);
+
+    if (format === FORMAT_JPEG) {
+      this.queueJpegFrame(buffer);
+    }
   }
 
-  private async decode(buffer: ArrayBuffer): Promise<void> {
-    this.decoding = true;
-    try {
-      if (buffer.byteLength <= FRAME_HEADER_LEN) return;
-      const view = new DataView(buffer);
-      if (view.getUint16(0) !== FRAME_MAGIC) return;
-      if (view.getUint16(2) !== PROTOCOL_VERSION) return;
+  /** JPEG 模式下只保留最新一帧，解码跟不上时丢旧帧，宁可降低帧率也不要积压延迟。 */
+  private queueJpegFrame(buffer: ArrayBuffer): void {
+    if (this.decodingJpeg) {
+      this.pendingJpegFrame = buffer;
+      return;
+    }
+    void this.decodeJpeg(buffer);
+  }
 
+  private async decodeJpeg(buffer: ArrayBuffer): Promise<void> {
+    this.decodingJpeg = true;
+    try {
+      const view = new DataView(buffer);
       const keyframe = (view.getUint8(5) & 0b1) === 1;
       const width = view.getUint32(8);
       const height = view.getUint32(12);
@@ -266,12 +318,12 @@ export class StreamClient {
       } catch {
         return;
       }
-      this.handlers.onFrame?.({ bitmap, width, height, keyframe });
+      this.handlers.onFrame?.({ source: bitmap, width, height, keyframe });
     } finally {
-      this.decoding = false;
-      const next = this.pendingFrame;
-      this.pendingFrame = null;
-      if (next) void this.decode(next);
+      this.decodingJpeg = false;
+      const next = this.pendingJpegFrame;
+      this.pendingJpegFrame = null;
+      if (next) void this.decodeJpeg(next);
     }
   }
 
@@ -280,7 +332,7 @@ export class StreamClient {
     this.pendingConnect = null;
     if (pending) pending.reject(error);
     else if (notify) this.handlers.onClosed?.(error.message);
-    this.cleanupTimers();
+    this.cleanupResources();
     try {
       this.socket?.close();
     } catch {
@@ -292,11 +344,11 @@ export class StreamClient {
   private handleClose(reason: string): void {
     if (this.closed) return;
     this.closed = true;
-    this.cleanupTimers();
+    this.cleanupResources();
     this.handlers.onClosed?.(reason);
   }
 
-  private cleanupTimers(): void {
+  private cleanupResources(): void {
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -305,5 +357,8 @@ export class StreamClient {
       window.clearTimeout(this.handshakeTimer);
       this.handshakeTimer = null;
     }
+    this.pendingJpegFrame = null;
+    this.h264Decoder?.close();
+    this.h264Decoder = null;
   }
 }

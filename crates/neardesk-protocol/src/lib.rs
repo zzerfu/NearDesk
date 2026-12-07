@@ -66,9 +66,9 @@ impl From<serde_json::Error> for ProtocolError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoFormat {
-    /// 软件 JPEG，初始版本的默认编码，任何 WebView 都能直接解码。
+    /// 软件 JPEG，兼容所有 WebView，作为硬件 H.264 不可用时的兜底。
     Jpeg,
-    /// H.264（Annex-B），后续接入 VideoToolbox / NVENC 后启用。
+    /// H.264（Annex-B），由 VideoToolbox / AMF / NVENC / QSV 等硬编码产出，前端走 WebCodecs 硬解。
     H264,
 }
 
@@ -88,7 +88,7 @@ impl VideoFormat {
         }
     }
 
-    /// 该格式的 MIME 类型，前端 `createImageBitmap(new Blob(...))` 需要它。
+    /// 该格式的 MIME 类型。
     pub const fn mime(self) -> &'static str {
         match self {
             VideoFormat::Jpeg => "image/jpeg",
@@ -214,6 +214,10 @@ pub enum ControlMessage {
         client: String,
         #[serde(default)]
         token: String,
+        /// 主控端支持的视频解码格式（按偏好顺序，例如 `["h264", "jpeg"]`）。
+        /// 省略或为空时视为仅支持 JPEG，保持向后兼容。
+        #[serde(default)]
+        codecs: Vec<VideoFormat>,
     },
     /// 被控端接受连接后下发的会话参数。
     Welcome {
@@ -223,6 +227,9 @@ pub enum ControlMessage {
         screen: ScreenInfo,
         fps: u32,
         format: VideoFormat,
+        /// 本次会话实际启用的编码后端名称（如 `h264_videotoolbox`、`h264_amf`、`jpeg`）。
+        #[serde(default)]
+        encoder: String,
     },
     /// 拒绝连接，随后被控端会关闭连接。
     Reject { reason: RejectReason },
@@ -393,7 +400,7 @@ mod tests {
 
     #[test]
     fn frame_header_roundtrip() {
-        let header = FrameHeader::new(VideoFormat::Jpeg, true, 2560, 1600, 42, 1_234_567);
+        let header = FrameHeader::new(VideoFormat::H264, true, 2560, 1600, 42, 1_234_567);
         let bytes = header.to_bytes();
         assert_eq!(bytes.len(), FRAME_HEADER_LEN);
         assert_eq!(FrameHeader::from_bytes(&bytes).unwrap(), header);
@@ -448,10 +455,27 @@ mod tests {
             version: PROTOCOL_VERSION,
             client: "NearDesk Viewer".into(),
             token: "1234".into(),
+            codecs: vec![VideoFormat::H264, VideoFormat::Jpeg],
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"t\":\"hello\""));
+        assert!(json.contains("\"h264\""));
         assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn hello_without_codecs_defaults_to_empty() {
+        let legacy = r#"{"t":"hello","version":1,"client":"old","token":""}"#;
+        let parsed: ControlMessage = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            ControlMessage::Hello {
+                version: 1,
+                client: "old".into(),
+                token: String::new(),
+                codecs: Vec::new(),
+            }
+        );
     }
 
     #[test]

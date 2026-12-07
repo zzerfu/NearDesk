@@ -16,6 +16,7 @@ pub struct AppInfo {
     pub protocol_version: u16,
     pub local_ips: Vec<String>,
     pub hostname: String,
+    pub hw_encoder: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -35,16 +36,24 @@ fn to_error(err: anyhow::Error) -> String {
 }
 
 #[tauri::command]
-pub fn get_app_info(app: AppHandle) -> AppInfo {
+pub async fn get_app_info(app: AppHandle) -> AppInfo {
     let product = app.package_info().name.clone();
+    let version = app.package_info().version.to_string();
+    let hw_encoder = tokio::task::spawn_blocking(neardesk_core::codec::detected_h264_backend_name)
+        .await
+        .ok()
+        .flatten()
+        .map(str::to_string);
+
     AppInfo {
         name: product,
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        version: app.package_info().version.to_string(),
+        version,
         protocol_version: neardesk_core::protocol_version(),
         local_ips: neardesk_core::net::local_ipv4_addresses(),
         hostname: neardesk_core::system_name(),
+        hw_encoder,
     }
 }
 

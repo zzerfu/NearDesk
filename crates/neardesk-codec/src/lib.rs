@@ -1,24 +1,46 @@
 //! 视频编码层。
 //!
-//! 初始版本只实现软件 JPEG：任何 WebView 都能零依赖解码，适合先把链路跑通。
-//! H.264 硬件编码（VideoToolbox / NVENC / AMF）按同样的 [`VideoEncoder`] 接口接入，
-//! 打开 `hw-encode` feature 后由 [`select_encoder`] 优先选用，失败再回落到 JPEG。
+//! 优先使用硬件 H.264 编码（macOS VideoToolbox / Windows AMF·NVENC·QSV·MF），
+//! 当主控端不支持 WebCodecs 或本机未检测到 H.264 编码环境时，自动无缝回落到软件 JPEG。
+
+pub mod annexb;
+pub mod flv;
+#[cfg(feature = "hw-encode")]
+pub mod h264;
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
 use neardesk_capture::RawFrame;
 use neardesk_protocol::VideoFormat;
+use serde::{Deserialize, Serialize};
+
+/// 编码策略偏好。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecPreference {
+    /// 自动协商：主控端支持 H.264 且本机硬件编码可用时走 H.264，否则回落 JPEG。
+    #[default]
+    Auto,
+    /// 优先使用 H.264（若两端协商失败仍会安全回落 JPEG）。
+    H264,
+    /// 强制使用软件 JPEG。
+    Jpeg,
+}
 
 /// 编码参数。
 #[derive(Debug, Clone)]
 pub struct EncoderConfig {
-    /// 目标帧率，仅用于推流侧节流与 Welcome 消息，编码器本身不做匀速控制。
+    /// 目标帧率，仅用于推流侧节流与 Welcome 消息。
     pub fps: u32,
-    /// 输出宽度上限，超过则等比缩放。局域网带宽有限，1080p 以内的观感最稳。
+    /// 输出宽度上限，超过则等比缩放。
     pub max_width: u32,
-    /// JPEG 质量（1-100）。
+    /// JPEG 质量（20-95）。
     pub jpeg_quality: u8,
+    /// H.264 目标码率（kbps），局域网默认 8000 kbps（8 Mbps）。
+    pub bitrate_kbps: u32,
+    /// 编码格式偏好。
+    pub codec: VideoCodecPreference,
 }
 
 impl Default for EncoderConfig {
@@ -27,6 +49,8 @@ impl Default for EncoderConfig {
             fps: 30,
             max_width: 1600,
             jpeg_quality: 72,
+            bitrate_kbps: 8000,
+            codec: VideoCodecPreference::Auto,
         }
     }
 }
@@ -37,6 +61,7 @@ impl EncoderConfig {
         self.fps = self.fps.clamp(1, 60);
         self.max_width = self.max_width.clamp(320, 3840);
         self.jpeg_quality = self.jpeg_quality.clamp(20, 95);
+        self.bitrate_kbps = self.bitrate_kbps.clamp(500, 50_000);
         self
     }
 }
@@ -55,6 +80,10 @@ pub struct EncodedFrame {
 
 pub trait VideoEncoder: Send {
     fn config(&self) -> &EncoderConfig;
+
+    fn format(&self) -> VideoFormat;
+
+    fn backend_name(&self) -> &'static str;
 
     /// 编码一帧。返回 `None` 表示这一帧被主动跳过（画面没变化且未强制关键帧）。
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>>;
@@ -88,6 +117,14 @@ impl JpegFrameEncoder {
 impl VideoEncoder for JpegFrameEncoder {
     fn config(&self) -> &EncoderConfig {
         &self.config
+    }
+
+    fn format(&self) -> VideoFormat {
+        VideoFormat::Jpeg
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "jpeg"
     }
 
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
@@ -155,11 +192,31 @@ impl VideoEncoder for JpegFrameEncoder {
     }
 }
 
-/// 按当前编译特性挑选编码器。
-///
-/// 现阶段恒定返回 JPEG：硬件编码后端尚未接入，这里保留成函数是为了后续
-/// 只改一处就能切换实现，调用方无需改动。
-pub fn select_encoder(config: EncoderConfig) -> Box<dyn VideoEncoder> {
+/// 返回本机探测到的 H.264 编码后端名（用于前端状态展示）。
+pub fn detected_h264_backend_name() -> Option<&'static str> {
+    #[cfg(feature = "hw-encode")]
+    {
+        h264::probe_best_backend().map(|r| r.backend.ffmpeg_name())
+    }
+    #[cfg(not(feature = "hw-encode"))]
+    {
+        None
+    }
+}
+
+/// 按两端协商结果与本机硬件能力挑选最佳编码器。
+pub fn select_encoder(config: EncoderConfig, client_codecs: &[VideoFormat]) -> Box<dyn VideoEncoder> {
+    let config = config.sanitized();
+    let client_accepts_h264 = client_codecs.contains(&VideoFormat::H264);
+
+    #[cfg(feature = "hw-encode")]
+    if client_accepts_h264 && config.codec != VideoCodecPreference::Jpeg {
+        if let Some(hw) = h264::FfmpegH264Encoder::try_from_probe(config.clone()) {
+            return Box::new(hw);
+        }
+    }
+
+    let _ = client_accepts_h264;
     Box::new(JpegFrameEncoder::new(config))
 }
 
@@ -229,10 +286,29 @@ mod tests {
             fps: 0,
             max_width: 99_999,
             jpeg_quality: 255,
+            bitrate_kbps: 10,
+            codec: VideoCodecPreference::Auto,
         }
         .sanitized();
         assert_eq!(config.fps, 1);
         assert_eq!(config.max_width, 3840);
         assert_eq!(config.jpeg_quality, 95);
+        assert_eq!(config.bitrate_kbps, 500);
+    }
+
+    #[test]
+    fn select_encoder_honors_jpeg_preference_and_legacy_clients() {
+        let enc = select_encoder(
+            EncoderConfig {
+                codec: VideoCodecPreference::Jpeg,
+                ..Default::default()
+            },
+            &[VideoFormat::H264, VideoFormat::Jpeg],
+        );
+        assert_eq!(enc.format(), VideoFormat::Jpeg);
+        assert_eq!(enc.backend_name(), "jpeg");
+
+        let legacy = select_encoder(EncoderConfig::default(), &[]);
+        assert_eq!(legacy.format(), VideoFormat::Jpeg);
     }
 }

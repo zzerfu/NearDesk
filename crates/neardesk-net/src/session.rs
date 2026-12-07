@@ -5,7 +5,7 @@
 //! ```text
 //! Viewer(WebView)  --ws://host:9527-->  HostServer
 //!         握手: Hello / Welcome / Reject          (JSON 文本帧)
-//!         视频: 28 字节头 + JPEG/H.264 载荷       (二进制帧)
+//!         视频: 28 字节头 + H.264/JPEG 载荷       (二进制帧)
 //!         输入: Input{event}                      (JSON 文本帧)
 //!         统计: Stats / Ping / Pong               (JSON 文本帧)
 //! ```
@@ -100,7 +100,12 @@ pub struct StreamStats {
 pub enum SessionEvent {
     ClientConnected { peer: String, client: String },
     ClientDisconnected { reason: String },
-    StreamStarted { width: u32, height: u32, format: VideoFormat },
+    StreamStarted {
+        width: u32,
+        height: u32,
+        format: VideoFormat,
+        encoder: String,
+    },
     Stats { stats: StreamStats },
     Clipboard { text: String },
     Error { message: String },
@@ -277,12 +282,13 @@ async fn run_session(
         None => return Ok("对端在握手阶段断开".to_string()),
     };
 
-    let (version, client, token) = match hello {
+    let (version, client, token, client_codecs) = match hello {
         ControlMessage::Hello {
             version,
             client,
             token,
-        } => (version, client, token),
+            codecs,
+        } => (version, client, token, codecs),
         other => {
             send_reject(&mut sink, RejectReason::VersionMismatch).await;
             return Err(anyhow::anyhow!("握手消息非法：{other:?}"));
@@ -323,14 +329,26 @@ async fn run_session(
         origin_y: display.y,
     };
 
+    // 在阻塞线程中完成硬件编码器选择/首次探测，避免阻塞 tokio 运行时。
     let config = opts.encoder.clone().sanitized();
+    let config_for_encoder = config.clone();
+    let encoder = tokio::task::spawn_blocking(move || {
+        select_encoder(config_for_encoder, &client_codecs)
+    })
+    .await
+    .context("初始化视频编码器任务失败")?;
+
+    let video_format = encoder.format();
+    let encoder_name = encoder.backend_name().to_string();
+
     let welcome = ControlMessage::Welcome {
         version: PROTOCOL_VERSION,
         host: host_name(),
         os: std::env::consts::OS.to_string(),
         screen,
         fps: config.fps,
-        format: VideoFormat::Jpeg,
+        format: video_format,
+        encoder: encoder_name.clone(),
     };
     sink.send(Message::Text(serde_json::to_string(&welcome)?.into()))
         .await
@@ -343,12 +361,13 @@ async fn run_session(
     let _ = events.send(SessionEvent::StreamStarted {
         width: screen.width,
         height: screen.height,
-        format: VideoFormat::Jpeg,
+        format: video_format,
+        encoder: encoder_name,
     });
 
     // ---- 双通道分离：高优先级控制信令 + 浅缓冲视频流（防止缓冲膨胀） ----
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
-    let (video_tx, video_rx) = mpsc::channel::<Message>(2);
+    let (video_tx, video_rx) = mpsc::channel::<Message>(4);
     let (capture_done_tx, mut capture_done_rx) = oneshot::channel::<String>();
 
     let input = InputPump::spawn(screen, opts.swap_cmd_ctrl, opts.allow_input);
@@ -368,7 +387,7 @@ async fn run_session(
 
     let capture = spawn_capture(
         source,
-        select_encoder(config.clone()),
+        encoder,
         config.fps,
         video_tx,
         shutdown.clone(),
@@ -611,8 +630,11 @@ fn spawn_capture(
                                         counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
                                     }
                                     Err(_) => {
-                                        // 上一帧还没发出去，直接丢掉这一帧，保证低延迟。
+                                        // 通道满时丢帧保低延迟；H.264 丢帧会破坏参考链，触发关键帧自愈。
                                         counters.dropped.fetch_add(1, Ordering::Relaxed);
+                                        if packet.format == VideoFormat::H264 {
+                                            keyframe_request.store(true, Ordering::SeqCst);
+                                        }
                                     }
                                 }
                             }

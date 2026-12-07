@@ -33,6 +33,7 @@
             <dl class="kv">
               <div><dt>本机地址</dt><dd id="hostAddress">—</dd></div>
               <div><dt>端口</dt><dd id="hostPort">9527</dd></div>
+              <div><dt>编码器</dt><dd id="hostEncoder">检测中…</dd></div>
               <div><dt>连接密码</dt><dd id="hostToken">未设置</dd></div>
               <div><dt>采集画面</dt><dd id="hostScreen">—</dd></div>
             </dl>
@@ -81,6 +82,7 @@
             <div class="hud" id="hud">
               <span id="hudPeer">—</span>
               <span class="dot"></span>
+              <span id="hudCodec">—</span>
               <span id="hudFps">0 fps</span>
               <span id="hudKbps">0 kbps</span>
               <span id="hudLatency">— ms</span>
@@ -105,13 +107,23 @@
       <form id="settingsForm" method="dialog">
         <h2>被控端设置</h2>
         <div class="grid-2">
+          <label>视频编码
+            <select id="setCodec">
+              <option value="auto">自动（优先硬件 H.264）</option>
+              <option value="h264">优先 H.264</option>
+              <option value="jpeg">仅软件 JPEG</option>
+            </select>
+          </label>
+          <label>H.264 码率（Mbps）
+            <input id="setBitrate" type="number" min="1" max="50" step="1" />
+          </label>
           <label>帧率上限
             <input id="setFps" type="number" min="1" max="60" step="1" />
           </label>
           <label>画面宽度上限
             <input id="setWidth" type="number" min="320" max="3840" step="16" />
           </label>
-          <label>JPEG 质量
+          <label>JPEG 质量（回落时使用）
             <input id="setQuality" type="number" min="20" max="95" step="1" />
           </label>
           <label>控制端口

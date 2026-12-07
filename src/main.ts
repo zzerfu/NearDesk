@@ -2,7 +2,7 @@
  * NearDesk 主界面。
  *
  * 布局与文案在 index.html，这里负责状态机：
- *   本机被控（Rust 引擎） ↔ 设备发现 ↔ 主控会话（WebSocket + Canvas）
+ *   本机被控（Rust 引擎） ↔ 设备发现 ↔ 主控会话（WebSocket + WebCodecs / Canvas）
  */
 
 import "./styles.css";
@@ -12,6 +12,7 @@ import {
   type HostSnapshot,
   type PeerView,
   type Settings,
+  type VideoCodecPreference,
   defaultSettings,
   getAppInfo,
   hostStatus,
@@ -41,6 +42,7 @@ const dom = {
   hostState: el<HTMLParagraphElement>("hostState"),
   hostAddress: el<HTMLElement>("hostAddress"),
   hostPort: el<HTMLElement>("hostPort"),
+  hostEncoder: el<HTMLElement>("hostEncoder"),
   hostToken: el<HTMLElement>("hostToken"),
   hostScreen: el<HTMLElement>("hostScreen"),
   permissionHint: el<HTMLParagraphElement>("permissionHint"),
@@ -55,6 +57,7 @@ const dom = {
   viewer: el<HTMLDivElement>("viewer"),
   canvas: el<HTMLCanvasElement>("screen"),
   hudPeer: el<HTMLSpanElement>("hudPeer"),
+  hudCodec: el<HTMLSpanElement>("hudCodec"),
   hudFps: el<HTMLSpanElement>("hudFps"),
   hudKbps: el<HTMLSpanElement>("hudKbps"),
   hudLatency: el<HTMLSpanElement>("hudLatency"),
@@ -69,6 +72,8 @@ const dom = {
   form: el<HTMLFormElement>("settingsForm"),
   btnSettings: el<HTMLButtonElement>("btnSettings"),
   btnSettingsCancel: el<HTMLButtonElement>("btnSettingsCancel"),
+  setCodec: el<HTMLSelectElement>("setCodec"),
+  setBitrate: el<HTMLInputElement>("setBitrate"),
   setFps: el<HTMLInputElement>("setFps"),
   setWidth: el<HTMLInputElement>("setWidth"),
   setQuality: el<HTMLInputElement>("setQuality"),
@@ -114,6 +119,27 @@ function osLabel(os: string): string {
   }
 }
 
+function encoderLabel(encoder: string | null | undefined, format?: string): string {
+  switch (encoder) {
+    case "h264_videotoolbox":
+      return "H.264 (VideoToolbox)";
+    case "h264_amf":
+      return "H.264 (AMD AMF)";
+    case "h264_nvenc":
+      return "H.264 (NVENC)";
+    case "h264_qsv":
+      return "H.264 (Intel QSV)";
+    case "h264_mf":
+      return "H.264 (MediaFoundation)";
+    case "libx264":
+      return "H.264 (x264)";
+    case "jpeg":
+      return "JPEG";
+    default:
+      return format === "h264" ? "H.264" : "JPEG";
+  }
+}
+
 function parseAddress(raw: string): { host: string; port: number } | null {
   const trimmed = raw.trim().replace(/^wss?:\/\//i, "").replace(/\/+$/, "");
   if (!trimmed) return null;
@@ -143,6 +169,12 @@ function renderHost(): void {
   const address = snapshot?.address ?? "—";
   dom.hostAddress.textContent = running ? `ws://${address}:${snapshot?.port ?? settings.port}` : "—";
   dom.hostPort.textContent = String(snapshot?.port ?? settings.port);
+  dom.hostEncoder.textContent =
+    settings.codec === "jpeg"
+      ? "JPEG（已强制）"
+      : appInfo?.hw_encoder
+        ? encoderLabel(appInfo.hw_encoder, "h264")
+        : "JPEG（未检测到 FFmpeg）";
   dom.hostToken.textContent = settings.token ? "已设置" : "未设置";
   const stats = snapshot?.stats;
   dom.hostScreen.textContent =
@@ -251,6 +283,7 @@ function enterViewer(peerName: string): void {
   dom.welcome.classList.add("hidden");
   dom.viewer.classList.remove("hidden");
   dom.hudPeer.textContent = peerName;
+  dom.hudCodec.textContent = "—";
   dom.hudFps.textContent = "0 fps";
   dom.hudKbps.textContent = "0 kbps";
   dom.hudLatency.textContent = "— ms";
@@ -282,11 +315,12 @@ async function connectTo(address: string, port: number, token: string, name: str
     onWelcome: (info: WelcomeInfo) => {
       hideOverlay();
       dom.hudPeer.textContent = info.host;
+      dom.hudCodec.textContent = encoderLabel(info.encoder, info.format);
       dom.hudResolution.textContent = `${info.screen.width} × ${info.screen.height}`;
       client.requestKeyframe();
     },
-    onFrame: ({ bitmap, width, height }) => {
-      drawFrame(bitmap, width, height);
+    onFrame: ({ source, width, height }) => {
+      drawFrame(source, width, height);
     },
     onStats: (stats) => {
       dom.hudFps.textContent = `${Math.round(stats.fps)} fps`;
@@ -323,17 +357,20 @@ function disconnect(): void {
   leaveViewer();
 }
 
-function drawFrame(bitmap: ImageBitmap, width: number, height: number): void {
-  const canvas = dom.canvas;
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
+function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: number): void {
+  try {
+    const canvas = dom.canvas;
+    if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const ctx = canvas.getContext("2d");
+    if (ctx && canvas.width > 0 && canvas.height > 0) {
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    }
+  } finally {
+    source.close();
   }
-  const ctx = canvas.getContext("2d");
-  if (ctx) {
-    ctx.drawImage(bitmap, 0, 0, width, height);
-  }
-  bitmap.close();
 }
 
 /** 画面按 contain 铺在 canvas 里，这里把鼠标坐标还原成相对画面的比例。 */
@@ -531,6 +568,8 @@ async function toggleHost(enabled: boolean): Promise<void> {
 /* ---------------------------------------------------------------- 设置 */
 
 async function openSettings(): Promise<void> {
+  dom.setCodec.value = settings.codec;
+  dom.setBitrate.value = String(Math.round(settings.bitrate_kbps / 1000));
   dom.setFps.value = String(settings.fps);
   dom.setWidth.value = String(settings.max_width);
   dom.setQuality.value = String(settings.jpeg_quality);
@@ -568,9 +607,22 @@ function clampNumber(value: string, fallback: number, min: number, max: number):
   return Math.min(max, Math.max(min, Math.round(parsed)));
 }
 
+function parseCodecPreference(raw: string): VideoCodecPreference {
+  if (raw === "h264" || raw === "jpeg") return raw;
+  return "auto";
+}
+
 async function saveSettingsFromForm(): Promise<void> {
   const wasRunning = snapshot?.running ?? false;
+  const bitrateMbps = clampNumber(
+    dom.setBitrate.value,
+    Math.round(settings.bitrate_kbps / 1000),
+    1,
+    50,
+  );
   settings = {
+    codec: parseCodecPreference(dom.setCodec.value),
+    bitrate_kbps: bitrateMbps * 1000,
     port: clampNumber(dom.setPort.value, settings.port, 1024, 65535),
     fps: clampNumber(dom.setFps.value, settings.fps, 1, 60),
     max_width: clampNumber(dom.setWidth.value, settings.max_width, 320, 3840),

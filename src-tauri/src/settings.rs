@@ -1,5 +1,6 @@
 //! 本地设置持久化：写到系统标准的应用配置目录，退出后仍然生效。
 
+use neardesk_core::codec::VideoCodecPreference;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
@@ -11,6 +12,8 @@ pub struct Settings {
     pub fps: u32,
     pub max_width: u32,
     pub jpeg_quality: u8,
+    pub bitrate_kbps: u32,
+    pub codec: VideoCodecPreference,
     pub token: String,
     pub swap_cmd_ctrl: bool,
     pub allow_input: bool,
@@ -26,6 +29,8 @@ impl Default for Settings {
             fps: 30,
             max_width: 1600,
             jpeg_quality: 72,
+            bitrate_kbps: 8000,
+            codec: VideoCodecPreference::Auto,
             token: String::new(),
             swap_cmd_ctrl: true,
             allow_input: true,

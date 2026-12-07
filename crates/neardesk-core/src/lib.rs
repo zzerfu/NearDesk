@@ -26,6 +26,10 @@ pub use neardesk_input as input;
 pub use neardesk_net as net;
 pub use neardesk_protocol as protocol;
 
+fn default_bitrate_kbps() -> u32 {
+    8000
+}
+
 /// 被控端启动参数（对应前端「本机被控」面板）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -37,6 +41,12 @@ pub struct HostConfig {
     /// 输出画面宽度上限。
     pub max_width: u32,
     pub jpeg_quality: u8,
+    /// H.264 目标码率（kbps）。
+    #[serde(default = "default_bitrate_kbps")]
+    pub bitrate_kbps: u32,
+    /// 视频编码策略（auto / h264 / jpeg）。
+    #[serde(default)]
+    pub codec: codec::VideoCodecPreference,
     /// 连接密码，空字符串表示免密码。
     pub token: String,
     /// Cmd / Ctrl 互换。
@@ -53,6 +63,8 @@ impl Default for HostConfig {
             fps: 30,
             max_width: 1600,
             jpeg_quality: 72,
+            bitrate_kbps: default_bitrate_kbps(),
+            codec: codec::VideoCodecPreference::Auto,
             token: String::new(),
             swap_cmd_ctrl: true,
             allow_input: true,
@@ -168,6 +180,8 @@ impl Engine {
                 fps: config.fps,
                 max_width: config.max_width,
                 jpeg_quality: config.jpeg_quality,
+                bitrate_kbps: config.bitrate_kbps,
+                codec: config.codec,
             }
             .sanitized(),
             token: config.token.clone(),

@@ -1,0 +1,668 @@
+//! 跨平台 H.264 硬件编码管线（macOS VideoToolbox / Windows AMF·NVENC·QSV·MF）。
+//!
+//! 通过零编译期 C 依赖的 FFmpeg 管道接入各平台原生 GPU 编码器：
+//! - **macOS**：`h264_videotoolbox`（Apple Silicon / Intel 硬件加速）→ `libx264`
+//! - **Windows**：`h264_amf`（AMD GPU）→ `h264_nvenc`（NVIDIA GPU）→ `h264_qsv`（Intel）→ `h264_mf` → `libx264`
+//!
+//! 编码输出使用 `-f flv -flush_packets 1` 经 [`FlvTagReader`] 零前瞻拆帧并转换为标准 Annex-B，
+//! 支持分辨率变化自动重建编码器与按需强制生成 IDR 关键帧（PLI）。
+
+use crate::flv::{FlvTagReader, FlvVideoPacket};
+use crate::{EncodedFrame, EncoderConfig, VideoEncoder};
+use anyhow::{anyhow, Context, Result};
+use neardesk_capture::RawFrame;
+use neardesk_protocol::VideoFormat;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// 支持的 H.264 编码后端类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H264Backend {
+    VideoToolbox,
+    Amf,
+    Nvenc,
+    Qsv,
+    MediaFoundation,
+    LibX264,
+}
+
+impl H264Backend {
+    pub const fn ffmpeg_name(self) -> &'static str {
+        match self {
+            H264Backend::VideoToolbox => "h264_videotoolbox",
+            H264Backend::Amf => "h264_amf",
+            H264Backend::Nvenc => "h264_nvenc",
+            H264Backend::Qsv => "h264_qsv",
+            H264Backend::MediaFoundation => "h264_mf",
+            H264Backend::LibX264 => "libx264",
+        }
+    }
+
+    pub const fn is_hardware(self) -> bool {
+        !matches!(self, H264Backend::LibX264)
+    }
+
+    const fn pixel_format(self) -> &'static str {
+        match self {
+            H264Backend::LibX264 => "yuv420p",
+            _ => "nv12",
+        }
+    }
+
+    fn low_latency_args(self, gop: u32) -> Vec<String> {
+        let gop_str = gop.to_string();
+        match self {
+            H264Backend::VideoToolbox => vec![
+                "-realtime".into(),
+                "1".into(),
+                "-prio_speed".into(),
+                "1".into(),
+                "-allow_sw".into(),
+                "1".into(),
+                "-profile:v".into(),
+                "main".into(),
+            ],
+            H264Backend::Amf => vec![
+                "-usage".into(),
+                "ultralowlatency".into(),
+                "-quality".into(),
+                "speed".into(),
+                "-rc".into(),
+                "cbr".into(),
+                "-profile:v".into(),
+                "main".into(),
+                "-header_spacing".into(),
+                gop_str,
+                "-forced_idr".into(),
+                "1".into(),
+            ],
+            H264Backend::Nvenc => vec![
+                "-preset".into(),
+                "p1".into(),
+                "-tune".into(),
+                "ull".into(),
+                "-zerolatency".into(),
+                "1".into(),
+                "-delay".into(),
+                "0".into(),
+                "-profile:v".into(),
+                "main".into(),
+                "-forced-idr".into(),
+                "1".into(),
+            ],
+            H264Backend::Qsv => vec![
+                "-preset".into(),
+                "veryfast".into(),
+                "-async_depth".into(),
+                "1".into(),
+                "-profile:v".into(),
+                "main".into(),
+            ],
+            H264Backend::MediaFoundation => vec![
+                "-rate_control".into(),
+                "cbr".into(),
+                "-scenario".into(),
+                "live_streaming".into(),
+            ],
+            H264Backend::LibX264 => vec![
+                "-preset".into(),
+                "ultrafast".into(),
+                "-tune".into(),
+                "zerolatency".into(),
+                "-profile:v".into(),
+                "main".into(),
+            ],
+        }
+    }
+}
+
+/// 当前平台探测到的最佳 H.264 编码后端。
+#[derive(Debug, Clone)]
+pub struct ResolvedH264Backend {
+    pub ffmpeg_path: PathBuf,
+    pub backend: H264Backend,
+}
+
+static PROBED_BACKEND: OnceLock<Option<ResolvedH264Backend>> = OnceLock::new();
+
+/// 按当前平台优先级探测可用的 H.264 编码后端（结果进程内缓存）。
+pub fn probe_best_backend() -> Option<ResolvedH264Backend> {
+    PROBED_BACKEND.get_or_init(probe_best_backend_uncached).clone()
+}
+
+/// 返回平台候选编码器优先级表。
+pub fn platform_candidates() -> &'static [H264Backend] {
+    #[cfg(target_os = "macos")]
+    {
+        &[H264Backend::VideoToolbox, H264Backend::LibX264]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            H264Backend::Amf,
+            H264Backend::Nvenc,
+            H264Backend::Qsv,
+            H264Backend::MediaFoundation,
+            H264Backend::LibX264,
+        ]
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        &[H264Backend::LibX264]
+    }
+}
+
+/// 定位本机 FFmpeg 可执行文件：
+/// 1. 环境变量 `NEARDESK_FFMPEG`
+/// 2. 应用同级目录 / macOS `.app/Contents/Resources` 内置侧车文件
+/// 3. macOS Homebrew 常见安装路径（避免从 Finder 启动丢失 Shell PATH）
+/// 4. 系统 `PATH` 中的 `ffmpeg`
+pub fn find_ffmpeg_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("NEARDESK_FFMPEG") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let binary_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join(binary_name);
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let mac_resource = dir.join("../Resources").join(binary_name);
+                if mac_resource.is_file() {
+                    return Some(mac_resource);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        for candidate in ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+
+    // 检查系统 PATH 中是否可执行 ffmpeg。
+    let mut cmd = base_command(Path::new(binary_name));
+    cmd.arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if cmd.status().map(|s| s.success()).unwrap_or(false) {
+        return Some(PathBuf::from(binary_name));
+    }
+
+    None
+}
+
+fn probe_best_backend_uncached() -> Option<ResolvedH264Backend> {
+    let ffmpeg_path = find_ffmpeg_binary()?;
+    for &backend in platform_candidates() {
+        if probe_single_backend(&ffmpeg_path, backend) {
+            tracing::info!(
+                backend = backend.ffmpeg_name(),
+                hardware = backend.is_hardware(),
+                ffmpeg = %ffmpeg_path.display(),
+                "已检测到可用的 H.264 编码后端"
+            );
+            return Some(ResolvedH264Backend {
+                ffmpeg_path,
+                backend,
+            });
+        }
+    }
+    tracing::warn!("检测到 FFmpeg 但无可用的 H.264 编码器，将回落到 JPEG");
+    None
+}
+
+/// 用一帧极小的 128x128 RGBA 画面验证真实硬件驱动与编码参数是否能正常工作。
+fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
+    let width = 128u32;
+    let height = 128u32;
+    let mut cmd = build_ffmpeg_command(
+        ffmpeg_path,
+        backend,
+        width,
+        height,
+        width,
+        height,
+        30,
+        2000,
+        Some(1),
+    );
+    let Ok(mut child) = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let frame = vec![0x80u8; (width * height * 4) as usize];
+        let _ = stdin.write_all(&frame);
+    }
+
+    let Ok(output) = child.wait_with_output() else {
+        return false;
+    };
+    output.status.success() && output.stdout.starts_with(b"FLV")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ffmpeg_command(
+    ffmpeg_path: &Path,
+    backend: H264Backend,
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    max_frames: Option<u32>,
+) -> Command {
+    let gop = (fps.max(1) * 2).clamp(15, 120);
+    let bitrate = format!("{bitrate_kbps}k");
+    let bufsize = format!("{}k", (bitrate_kbps / 2).max(500));
+
+    let mut cmd = base_command(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgba",
+        "-video_size",
+        &format!("{in_w}x{in_h}"),
+        "-framerate",
+        &fps.to_string(),
+        "-i",
+        "pipe:0",
+    ]);
+
+    if (in_w, in_h) != (out_w, out_h) {
+        cmd.args([
+            "-vf",
+            &format!("scale={out_w}:{out_h}:flags=fast_bilinear"),
+        ]);
+    }
+
+    cmd.args(["-pix_fmt", backend.pixel_format()]);
+    cmd.args(["-c:v", backend.ffmpeg_name()]);
+    for arg in backend.low_latency_args(gop) {
+        cmd.arg(arg);
+    }
+    cmd.args([
+        "-g",
+        &gop.to_string(),
+        "-bf",
+        "0",
+        "-b:v",
+        &bitrate,
+        "-maxrate",
+        &bitrate,
+        "-bufsize",
+        &bufsize,
+    ]);
+
+    if let Some(limit) = max_frames {
+        cmd.args(["-frames:v", &limit.to_string()]);
+    }
+
+    cmd.args([
+        "-f",
+        "flv",
+        "-flvflags",
+        "no_duration_filesize",
+        "-flush_packets",
+        "1",
+        "pipe:1",
+    ]);
+    cmd
+}
+
+fn base_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// 将输出分辨率按 `max_width` 等比缩放并向下对齐到偶数（H.264 NV12 / YUV420P 必需）。
+pub fn scaled_even_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (2, 2);
+    }
+    let (raw_w, raw_h) = if width <= max_width {
+        (width, height)
+    } else {
+        let ratio = max_width as f32 / width as f32;
+        (max_width, (height as f32 * ratio).round() as u32)
+    };
+    let even_w = (raw_w & !1).max(2);
+    let even_h = (raw_h & !1).max(2);
+    (even_w, even_h)
+}
+
+struct EncoderProcess {
+    in_w: u32,
+    in_h: u32,
+    out_w: u32,
+    out_h: u32,
+    stdin: Option<ChildStdin>,
+    child: Child,
+    rx: mpsc::Receiver<Result<FlvVideoPacket>>,
+    reader_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    stderr_buf: Arc<Mutex<String>>,
+    emitted_frames: u64,
+    last_keyframe_at: Option<Instant>,
+}
+
+impl EncoderProcess {
+    fn spawn(
+        ffmpeg_path: &Path,
+        backend: H264Backend,
+        in_w: u32,
+        in_h: u32,
+        config: &EncoderConfig,
+    ) -> Result<Self> {
+        let (out_w, out_h) = scaled_even_size(in_w, in_h, config.max_width);
+        let mut cmd = build_ffmpeg_command(
+            ffmpeg_path,
+            backend,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            config.fps,
+            config.bitrate_kbps,
+            None,
+        );
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("启动 FFmpeg 编码进程失败（{}）", backend.ffmpeg_name()))?;
+
+        let stdin = child.stdin.take().context("无法打开 FFmpeg stdin")?;
+        let stdout = child.stdout.take().context("无法打开 FFmpeg stdout")?;
+        let stderr = child.stderr.take().context("无法打开 FFmpeg stderr")?;
+
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_clone = stderr_buf.clone();
+        let stderr_thread = std::thread::Builder::new()
+            .name("neardesk-ffmpeg-stderr".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut text = String::new();
+                let _ = reader.read_to_string(&mut text);
+                if let Ok(mut guard) = stderr_clone.lock() {
+                    *guard = text;
+                }
+            })
+            .ok();
+
+        let (tx, rx) = mpsc::sync_channel::<Result<FlvVideoPacket>>(8);
+        let reader_thread = std::thread::Builder::new()
+            .name("neardesk-ffmpeg-flv".into())
+            .spawn(move || {
+                let mut flv = FlvTagReader::new(BufReader::new(stdout));
+                loop {
+                    match flv.next_video_frame() {
+                        Ok(Some(packet)) => {
+                            if tx.send(Ok(packet)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("启动 FFmpeg stdout 解复用线程失败")?;
+
+        Ok(Self {
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            stdin: Some(stdin),
+            child,
+            rx,
+            reader_thread: Some(reader_thread),
+            stderr_thread,
+            stderr_buf,
+            emitted_frames: 0,
+            last_keyframe_at: None,
+        })
+    }
+
+    fn last_stderr(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for EncoderProcess {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 基于 FFmpeg 硬件后端的 H.264 实时编码器。
+pub struct FfmpegH264Encoder {
+    config: EncoderConfig,
+    resolved: ResolvedH264Backend,
+    process: Option<EncoderProcess>,
+    sequence: u32,
+}
+
+impl FfmpegH264Encoder {
+    pub fn new(config: EncoderConfig, resolved: ResolvedH264Backend) -> Self {
+        Self {
+            config: config.sanitized(),
+            resolved,
+            process: None,
+            sequence: 0,
+        }
+    }
+
+    pub fn try_from_probe(config: EncoderConfig) -> Option<Self> {
+        let resolved = probe_best_backend()?;
+        Some(Self::new(config, resolved))
+    }
+
+    fn ensure_process(&mut self, in_w: u32, in_h: u32, force_keyframe: bool) -> Result<&mut EncoderProcess> {
+        let needs_restart = match self.process.as_ref() {
+            None => true,
+            Some(proc) => {
+                if proc.in_w != in_w || proc.in_h != in_h {
+                    true
+                } else if force_keyframe && proc.emitted_frames > 0 {
+                    // 刚发过关键帧的 500ms 内忽略重复 PLI，避免握手首帧时反复重启编码器。
+                    proc.last_keyframe_at
+                        .map(|t| t.elapsed() >= Duration::from_millis(500))
+                        .unwrap_or(true)
+                } else {
+                    false
+                }
+            }
+        };
+
+        if needs_restart {
+            self.process = None;
+            let proc = EncoderProcess::spawn(
+                &self.resolved.ffmpeg_path,
+                self.resolved.backend,
+                in_w,
+                in_h,
+                &self.config,
+            )?;
+            self.process = Some(proc);
+        }
+
+        self.process
+            .as_mut()
+            .ok_or_else(|| anyhow!("H.264 编码进程未就绪"))
+    }
+}
+
+impl VideoEncoder for FfmpegH264Encoder {
+    fn config(&self) -> &EncoderConfig {
+        &self.config
+    }
+
+    fn format(&self) -> VideoFormat {
+        VideoFormat::H264
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.resolved.backend.ffmpeg_name()
+    }
+
+    fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+        let already_emitted = self
+            .process
+            .as_ref()
+            .map(|p| p.emitted_frames > 0)
+            .unwrap_or(false);
+        if frame.unchanged && !force_keyframe && already_emitted {
+            return Ok(None);
+        }
+
+        let expected = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .context("画面尺寸溢出")?;
+        if frame.rgba.len() < expected {
+            anyhow::bail!(
+                "RGBA 缓冲长度不足：{} < {}（{}x{}）",
+                frame.rgba.len(),
+                expected,
+                frame.width,
+                frame.height
+            );
+        }
+
+        let proc = self.ensure_process(frame.width, frame.height, force_keyframe)?;
+        let stdin = proc
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow!("FFmpeg stdin 已关闭"))?;
+        if let Err(err) = stdin.write_all(&frame.rgba[..expected]).and_then(|_| stdin.flush()) {
+            let detail = proc.last_stderr();
+            self.process = None;
+            anyhow::bail!("写入 H.264 编码管道失败：{err}（{detail}）");
+        }
+
+        let wait = if proc.emitted_frames == 0 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(80)
+        };
+
+        match proc.rx.recv_timeout(wait) {
+            Ok(Ok(pkt)) => {
+                proc.emitted_frames += 1;
+                if pkt.keyframe {
+                    proc.last_keyframe_at = Some(Instant::now());
+                }
+                let out_w = proc.out_w;
+                let out_h = proc.out_h;
+                self.sequence = self.sequence.wrapping_add(1);
+                Ok(Some(EncodedFrame {
+                    format: VideoFormat::H264,
+                    keyframe: pkt.keyframe,
+                    width: out_w,
+                    height: out_h,
+                    pts_ms: frame.pts_ms,
+                    sequence: self.sequence,
+                    data: pkt.annexb,
+                }))
+            }
+            Ok(Err(err)) => {
+                let detail = proc.last_stderr();
+                self.process = None;
+                anyhow::bail!("H.264 输出解析失败：{err:#}（{detail}）");
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // 硬件编码器首帧预热期间可能延迟一拍，留待下一帧取回而不阻塞采集线程。
+                Ok(None)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let detail = proc.last_stderr();
+                self.process = None;
+                anyhow::bail!("H.264 编码进程异常退出：{detail}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_even_size_always_returns_even_dimensions() {
+        // 3024x1964 按 1600 缩放原始高度约 1039（奇数），必须对齐到偶数 1038
+        assert_eq!(scaled_even_size(3024, 1964, 1600), (1600, 1038));
+        assert_eq!(scaled_even_size(2560, 1600, 1600), (1600, 1000));
+        assert_eq!(scaled_even_size(1921, 1081, 3840), (1920, 1080));
+        assert_eq!(scaled_even_size(1, 1, 1600), (2, 2));
+    }
+
+    #[test]
+    fn platform_candidates_include_expected_hardware_backends() {
+        let candidates = platform_candidates();
+        assert!(!candidates.is_empty());
+        assert_eq!(*candidates.last().unwrap(), H264Backend::LibX264);
+        #[cfg(target_os = "macos")]
+        assert_eq!(candidates[0], H264Backend::VideoToolbox);
+        #[cfg(target_os = "windows")]
+        {
+            assert!(candidates.contains(&H264Backend::Amf));
+            assert!(candidates.contains(&H264Backend::Nvenc));
+        }
+    }
+}

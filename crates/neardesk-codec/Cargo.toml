@@ -6,12 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = []
-# 预留给 VideoToolbox / NVENC / AMF 硬件编码后端
+default = ["hw-encode"]
+# 启用硬件 H.264 编码后端（macOS VideoToolbox / Windows AMF·NVENC·QSV·MF，不可用时自动回落 JPEG）
 hw-encode = []
 
 [dependencies]
 anyhow.workspace = true
+tracing.workspace = true
+serde.workspace = true
 image.workspace = true
 neardesk-protocol.workspace = true
 neardesk-capture.workspace = true

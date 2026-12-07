@@ -1,0 +1,294 @@
+/**
+ * 前端 WebCodecs H.264 硬件解码管线。
+ *
+ * 将服务端推送的 Annex-B H.264 字节流拆分为 NALU，提取 SPS/PPS 组装标准
+ * `AVCDecoderConfigurationRecord` (`avcC`) 作为 `VideoDecoderConfig.description`，
+ * 并转为 4 字节大端长度前缀（AVCC）送入 `VideoDecoder`，在 Windows WebView2 与
+ * macOS WKWebView（VideoToolbox 硬解）下均可稳定低延迟运行。
+ */
+
+const NALU_IDR = 5;
+const NALU_SPS = 7;
+const NALU_PPS = 8;
+const NALU_AUD = 9;
+
+export interface H264DecoderCallbacks {
+  onFrame: (frame: VideoFrame) => void;
+  onNeedKeyframe: () => void;
+  onError?: (error: Error) => void;
+}
+
+/** 检测当前 WebView 是否支持 WebCodecs H.264 硬件/软件解码。 */
+export async function supportsWebCodecsH264(): Promise<boolean> {
+  if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+    return false;
+  }
+  const probeConfigs: VideoDecoderConfig[] = [
+    { codec: "avc1.4D4029", hardwareAcceleration: "prefer-hardware", optimizeForLatency: true },
+    { codec: "avc1.42E028", hardwareAcceleration: "no-preference", optimizeForLatency: true },
+  ];
+  for (const config of probeConfigs) {
+    try {
+      const result = await VideoDecoder.isConfigSupported(config);
+      if (result.supported) return true;
+    } catch {
+      /* 尝试下一个配置 */
+    }
+  }
+  return false;
+}
+
+/** 从 Annex-B 字节流切分出所有 NALU（去除 00 00 01 / 00 00 00 01 起始码）。 */
+export function splitAnnexBNalus(data: Uint8Array): Uint8Array[] {
+  const nalus: Uint8Array[] = [];
+  const len = data.byteLength;
+  let i = 0;
+
+  const findStartCode = (from: number): { pos: number; size: number } | null => {
+    for (let idx = from; idx + 2 < len; idx++) {
+      if (data[idx] === 0 && data[idx + 1] === 0) {
+        if (data[idx + 2] === 1) {
+          return { pos: idx, size: 3 };
+        }
+        if (idx + 3 < len && data[idx + 2] === 0 && data[idx + 3] === 1) {
+          return { pos: idx, size: 4 };
+        }
+      }
+    }
+    return null;
+  };
+
+  let cur = findStartCode(i);
+  while (cur !== null) {
+    const start = cur.pos + cur.size;
+    const next = findStartCode(start);
+    const end = next ? next.pos : len;
+    if (end > start) {
+      nalus.push(data.subarray(start, end));
+    }
+    cur = next;
+  }
+  return nalus;
+}
+
+function hex2(value: number): string {
+  return value.toString(16).toUpperCase().padStart(2, "0");
+}
+
+function buildCodecString(sps: Uint8Array): string {
+  if (sps.byteLength < 4) return "avc1.4D4029";
+  return `avc1.${hex2(sps[1])}${hex2(sps[2])}${hex2(sps[3])}`;
+}
+
+/** 构造 ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC)。 */
+function buildAvccDescription(sps: Uint8Array, pps: Uint8Array): Uint8Array<ArrayBuffer> {
+  const size = 11 + sps.byteLength + pps.byteLength;
+  const out = new Uint8Array(new ArrayBuffer(size));
+  const view = new DataView(out.buffer);
+  out[0] = 0x01; // configurationVersion
+  out[1] = sps[1] ?? 0x4d; // AVCProfileIndication
+  out[2] = sps[2] ?? 0x40; // profile_compatibility
+  out[3] = sps[3] ?? 0x29; // AVCLevelIndication
+  out[4] = 0xff; // 4-byte NALU length prefix (lengthSizeMinusOne = 3)
+  out[5] = 0xe1; // 1 SPS
+  view.setUint16(6, sps.byteLength, false);
+  out.set(sps, 8);
+  const ppsOffset = 8 + sps.byteLength;
+  out[ppsOffset] = 0x01; // 1 PPS
+  view.setUint16(ppsOffset + 1, pps.byteLength, false);
+  out.set(pps, ppsOffset + 3);
+  return out;
+}
+
+/** 将 VCL NALU 列表封装为 4 字节大端长度前缀的 AVCC 载荷。 */
+function packAvccNalus(nalus: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  let total = 0;
+  for (const nalu of nalus) {
+    total += 4 + nalu.byteLength;
+  }
+  const out = new Uint8Array(new ArrayBuffer(total));
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  for (const nalu of nalus) {
+    view.setUint32(offset, nalu.byteLength, false);
+    offset += 4;
+    out.set(nalu, offset);
+    offset += nalu.byteLength;
+  }
+  return out;
+}
+
+function bytesKey(a: Uint8Array, b: Uint8Array): string {
+  let key = `${a.byteLength}:${b.byteLength}:`;
+  for (let i = 0; i < a.byteLength; i++) key += hex2(a[i]);
+  key += "|";
+  for (let i = 0; i < b.byteLength; i++) key += hex2(b[i]);
+  return key;
+}
+
+export class H264WebCodecsDecoder {
+  private decoder: VideoDecoder | null = null;
+  private callbacks: H264DecoderCallbacks;
+  private sps: Uint8Array | null = null;
+  private pps: Uint8Array | null = null;
+  private configuredKey = "";
+  private waitingForKeyFrame = true;
+  private lastKeyframeReqAt = 0;
+  private closed = false;
+
+  constructor(callbacks: H264DecoderCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  decode(annexB: Uint8Array, ptsMs: number, keyframeHint: boolean): void {
+    if (this.closed) return;
+
+    const nalus = splitAnnexBNalus(annexB);
+    if (nalus.length === 0) return;
+
+    const slices: Uint8Array[] = [];
+    let hasIdr = false;
+
+    for (const nalu of nalus) {
+      const naluType = nalu[0] & 0x1f;
+      if (naluType === NALU_SPS) {
+        this.sps = nalu.slice();
+      } else if (naluType === NALU_PPS) {
+        this.pps = nalu.slice();
+      } else if (naluType === NALU_AUD) {
+        continue;
+      } else {
+        if (naluType === NALU_IDR) hasIdr = true;
+        slices.push(nalu);
+      }
+    }
+
+    if (slices.length === 0) return;
+
+    const isKey = hasIdr || keyframeHint;
+
+    // 收到 SPS + PPS 后（或参数变化时）自动配置 / 重配置解码器。
+    if (this.sps && this.pps) {
+      const nextKey = bytesKey(this.sps, this.pps);
+      if (nextKey !== this.configuredKey || !this.decoder || this.decoder.state === "closed") {
+        this.configure(this.sps, this.pps, nextKey);
+      }
+    }
+
+    if (!this.decoder || this.decoder.state !== "configured") {
+      this.requestKeyframeThrottled();
+      return;
+    }
+
+    if (this.waitingForKeyFrame) {
+      if (!isKey) {
+        this.requestKeyframeThrottled();
+        return;
+      }
+      this.waitingForKeyFrame = false;
+    }
+
+    // 队列积压过多时避免延迟膨胀：收到新关键帧可立即重置恢复，否则请求关键帧。
+    if (this.decoder.decodeQueueSize > 6) {
+      if (isKey && this.sps && this.pps) {
+        this.configure(this.sps, this.pps, this.configuredKey);
+        this.waitingForKeyFrame = false;
+      } else {
+        this.waitingForKeyFrame = true;
+        this.requestKeyframeThrottled();
+        return;
+      }
+    }
+
+    const avccData = packAvccNalus(slices);
+    try {
+      const chunk = new EncodedVideoChunk({
+        type: isKey ? "key" : "delta",
+        timestamp: ptsMs * 1000,
+        data: avccData,
+      });
+      this.decoder.decode(chunk);
+    } catch (error) {
+      this.waitingForKeyFrame = true;
+      this.requestKeyframeThrottled();
+      this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.configuredKey = "";
+    this.sps = null;
+    this.pps = null;
+    if (this.decoder) {
+      try {
+        if (this.decoder.state !== "closed") {
+          this.decoder.close();
+        }
+      } catch {
+        /* 已关闭 */
+      }
+      this.decoder = null;
+    }
+  }
+
+  private configure(sps: Uint8Array, pps: Uint8Array, key: string): void {
+    if (this.decoder) {
+      try {
+        if (this.decoder.state !== "closed") {
+          this.decoder.close();
+        }
+      } catch {
+        /* 忽略关闭异常 */
+      }
+      this.decoder = null;
+    }
+
+    const codec = buildCodecString(sps);
+    const description = buildAvccDescription(sps, pps);
+
+    const decoder = new VideoDecoder({
+      output: (frame: VideoFrame) => {
+        if (this.closed) {
+          frame.close();
+          return;
+        }
+        try {
+          this.callbacks.onFrame(frame);
+        } finally {
+          // 防御性释放：若回调里尚未 close，则兜底释放 GPU 纹理避免显存泄漏。
+          try {
+            frame.close();
+          } catch {
+            /* 回调已释放 */
+          }
+        }
+      },
+      error: (err: DOMException) => {
+        this.waitingForKeyFrame = true;
+        this.configuredKey = "";
+        this.requestKeyframeThrottled();
+        this.callbacks.onError?.(new Error(`WebCodecs 解码错误：${err.message}`));
+      },
+    });
+
+    decoder.configure({
+      codec,
+      description,
+      optimizeForLatency: true,
+      hardwareAcceleration: "prefer-hardware",
+    });
+
+    this.decoder = decoder;
+    this.configuredKey = key;
+    this.waitingForKeyFrame = true;
+  }
+
+  private requestKeyframeThrottled(): void {
+    const now = Date.now();
+    if (now - this.lastKeyframeReqAt >= 1000) {
+      this.lastKeyframeReqAt = now;
+      this.callbacks.onNeedKeyframe();
+    }
+  }
+}

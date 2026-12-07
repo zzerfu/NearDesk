@@ -5,17 +5,18 @@
 
 use futures_util::{SinkExt, StreamExt};
 use neardesk_capture::MockFrameSource;
-use neardesk_codec::EncoderConfig;
+use neardesk_codec::{EncoderConfig, VideoCodecPreference};
 use neardesk_net::{HostServer, SessionEvent, SessionOptions, SourceFactory};
 use neardesk_protocol::{
-    ControlMessage, FrameHeader, InputEvent, MouseBtn, RejectReason, FRAME_HEADER_LEN, PROTOCOL_VERSION,
+    ControlMessage, FrameHeader, InputEvent, MouseBtn, RejectReason, VideoFormat,
+    FRAME_HEADER_LEN, PROTOCOL_VERSION,
 };
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use tokio::net::TcpStream;
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -29,6 +30,8 @@ fn mock_options(token: &str) -> SessionOptions {
             fps: 20,
             max_width: 320,
             jpeg_quality: 60,
+            bitrate_kbps: 4000,
+            codec: VideoCodecPreference::Auto,
         },
         token: token.to_string(),
         swap_cmd_ctrl: true,
@@ -103,6 +106,7 @@ async fn streams_frames_and_accepts_input() {
             version: PROTOCOL_VERSION,
             client: "integration-test".into(),
             token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
         },
     )
     .await;
@@ -110,11 +114,16 @@ async fn streams_frames_and_accepts_input() {
     let welcome = next_control(&mut client, Duration::from_secs(3)).await;
     match welcome {
         ControlMessage::Welcome {
-            screen, format, fps, ..
+            screen,
+            format,
+            fps,
+            encoder,
+            ..
         } => {
             assert_eq!((screen.width, screen.height), (320, 200));
             assert_eq!(fps, 20);
-            assert_eq!(format, neardesk_protocol::VideoFormat::Jpeg);
+            assert_eq!(format, VideoFormat::Jpeg);
+            assert_eq!(encoder, "jpeg");
         }
         other => panic!("期望 Welcome，实际 {other:?}"),
     }
@@ -196,6 +205,7 @@ async fn rejects_wrong_token_and_frees_slot_for_next_client() {
             version: PROTOCOL_VERSION,
             client: "intruder".into(),
             token: "wrong".into(),
+            codecs: vec![],
         },
     )
     .await;
@@ -213,6 +223,7 @@ async fn rejects_wrong_token_and_frees_slot_for_next_client() {
             version: PROTOCOL_VERSION,
             client: "owner".into(),
             token: "s3cret".into(),
+            codecs: vec![],
         },
     )
     .await;
@@ -235,6 +246,7 @@ async fn rejects_mismatched_protocol_version() {
             version: PROTOCOL_VERSION + 1,
             client: "future".into(),
             token: String::new(),
+            codecs: vec![],
         },
     )
     .await;
