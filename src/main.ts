@@ -262,6 +262,8 @@ function leaveViewer(): void {
   dom.welcome.classList.remove("hidden");
   hideOverlay();
   const canvas = dom.canvas;
+  canvas.width = 0;
+  canvas.height = 0;
   const ctx = canvas.getContext("2d");
   ctx?.clearRect(0, 0, canvas.width, canvas.height);
 }
@@ -335,9 +337,11 @@ function drawFrame(bitmap: ImageBitmap, width: number, height: number): void {
 }
 
 /** 画面按 contain 铺在 canvas 里，这里把鼠标坐标还原成相对画面的比例。 */
-function toRatio(event: MouseEvent): { x: number; y: number } {
+function toRatio(event: MouseEvent): { x: number; y: number } | null {
   const canvas = dom.canvas;
+  if (canvas.width === 0 || canvas.height === 0) return null;
   const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
   const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
   const displayWidth = canvas.width * scale;
   const displayHeight = canvas.height * scale;
@@ -353,6 +357,9 @@ function toRatio(event: MouseEvent): { x: number; y: number } {
 
 let pendingMove: { x: number; y: number } | null = null;
 let moveScheduled = false;
+let activeButtons = 0;
+let wheelAccX = 0;
+let wheelAccY = 0;
 
 function flushMove(): void {
   moveScheduled = false;
@@ -362,12 +369,22 @@ function flushMove(): void {
   pendingMove = null;
 }
 
+function sendExactPosition(event: MouseEvent): void {
+  if (!stream) return;
+  const pos = toRatio(event);
+  if (!pos) return;
+  pendingMove = null;
+  stream.sendInput({ kind: "mouse_move", x_ratio: pos.x, y_ratio: pos.y });
+}
+
 function bindInputHandlers(): void {
   const canvas = dom.canvas;
 
   canvas.addEventListener("mousemove", (event) => {
     if (!stream) return;
-    pendingMove = toRatio(event);
+    const pos = toRatio(event);
+    if (!pos) return;
+    pendingMove = pos;
     if (!moveScheduled) {
       moveScheduled = true;
       window.requestAnimationFrame(flushMove);
@@ -377,16 +394,22 @@ function bindInputHandlers(): void {
   canvas.addEventListener("mousedown", (event) => {
     if (!stream) return;
     canvas.focus();
+    // 点击前先立即同步鼠标坐标，防止 rAF 节流导致点在上一帧位置。
+    sendExactPosition(event);
+    activeButtons |= 1 << event.button;
     const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
     stream.sendInput({ kind: "mouse_button", button, down: true });
     event.preventDefault();
   });
 
-  canvas.addEventListener("mouseup", (event) => {
+  // 绑在 window 上，避免按住左键拖拽移出画布后松开导致远程按键卡死。
+  window.addEventListener("mouseup", (event) => {
     if (!stream) return;
+    if ((activeButtons & (1 << event.button)) === 0) return;
+    activeButtons &= ~(1 << event.button);
+    sendExactPosition(event);
     const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
     stream.sendInput({ kind: "mouse_button", button, down: false });
-    event.preventDefault();
   });
 
   canvas.addEventListener("contextmenu", (event) => event.preventDefault());
@@ -396,9 +419,15 @@ function bindInputHandlers(): void {
     (event) => {
       if (!stream) return;
       event.preventDefault();
-      const deltaY = Math.round(-event.deltaY / 50);
-      const deltaX = Math.round(-event.deltaX / 50);
+      // 兼容像素 / 行 / 页三种滚动单位，并用小数累加器保留触控板微幅滑动。
+      const unitScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+      wheelAccY += (-event.deltaY * unitScale) / 40;
+      wheelAccX += (-event.deltaX * unitScale) / 40;
+      const deltaY = Math.trunc(wheelAccY);
+      const deltaX = Math.trunc(wheelAccX);
       if (deltaX !== 0 || deltaY !== 0) {
+        wheelAccY -= deltaY;
+        wheelAccX -= deltaX;
         stream.sendInput({ kind: "mouse_wheel", delta_x: deltaX, delta_y: deltaY });
       }
     },
@@ -409,6 +438,8 @@ function bindInputHandlers(): void {
     "keydown",
     (event) => {
       if (!stream) return;
+      // 过滤输入法组合态按键，避免中文输入法敲拼音时漏发原始字母。
+      if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
 
@@ -429,6 +460,7 @@ function bindInputHandlers(): void {
     "keyup",
     (event) => {
       if (!stream) return;
+      if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       stream.sendInput({ kind: "key", code: event.code, key: event.key, down: false });
@@ -436,7 +468,23 @@ function bindInputHandlers(): void {
     { capture: true },
   );
 
+  // 窗口失焦（如 Cmd+Tab / Alt+Tab 切走）时释放远端修饰键与鼠标按钮，防止卡键。
+  window.addEventListener("blur", () => {
+    activeButtons = 0;
+    wheelAccX = 0;
+    wheelAccY = 0;
+    stream?.releaseModifiers();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      activeButtons = 0;
+      stream?.releaseModifiers();
+    }
+  });
+
   dom.inputText.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
     if (event.key !== "Enter") return;
     const value = dom.inputText.value;
     if (value && stream) {
@@ -543,9 +591,17 @@ async function saveSettingsFromForm(): Promise<void> {
 
   renderHost();
   if (wasRunning) {
-    // 端口 / 画质 / 显示器都可能变化，直接重启被控服务让新配置生效。
-    snapshot = await stopHost();
-    snapshot = await startHost(toHostConfig(settings));
+    try {
+      snapshot = await stopHost();
+      snapshot = await startHost(toHostConfig(settings));
+      renderHost();
+    } catch (error) {
+      snapshot = await hostStatus().catch(() => snapshot);
+      renderHost();
+      toast(`设置已保存，但重启被控服务失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      dom.dialog.close();
+      return;
+    }
   }
   toast("设置已保存");
   dom.dialog.close();

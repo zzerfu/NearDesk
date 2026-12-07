@@ -88,7 +88,8 @@ export class StreamClient {
       this.socket = socket;
 
       this.handshakeTimer = window.setTimeout(() => {
-        this.fail(new Error("连接超时，对方没有响应握手"));
+        this.closed = true;
+        this.fail(new Error("连接超时，对方没有响应握手"), false);
       }, HANDSHAKE_TIMEOUT_MS);
 
       socket.onopen = () => {
@@ -111,7 +112,14 @@ export class StreamClient {
       };
 
       socket.onerror = () => {
-        this.fail(new Error("网络连接异常，请确认对方开启了被控服务且防火墙已放行"));
+        const wasConnecting = this.pendingConnect !== null;
+        if (wasConnecting) {
+          this.closed = true;
+        }
+        this.fail(
+          new Error("网络连接异常，请确认对方开启了被控服务且防火墙已放行"),
+          !wasConnecting,
+        );
       };
 
       socket.onclose = (event) => {
@@ -137,12 +145,17 @@ export class StreamClient {
     this.sendJson({ t: "clipboard", text });
   }
 
+  releaseModifiers(): void {
+    this.sendJson({ t: "input", event: { kind: "release_modifiers" } });
+  }
+
   sendInput(event: Record<string, unknown>): void {
     this.sendJson({ t: "input", event });
   }
 
   disconnect(reason = "用户主动断开"): void {
     if (this.socket?.readyState === WebSocket.OPEN) {
+      this.releaseModifiers();
       this.sendJson({ t: "bye", reason });
       this.socket.close();
     }
@@ -183,8 +196,12 @@ export class StreamClient {
       }
       case "reject": {
         const reason = String(message.reason ?? "unknown");
-        this.fail(new Error(rejectText(reason)));
-        this.handleClose(rejectText(reason));
+        const text = rejectText(reason);
+        const wasConnecting = this.pendingConnect !== null;
+        if (wasConnecting) {
+          this.closed = true;
+        }
+        this.fail(new Error(text), !wasConnecting);
         break;
       }
       case "stats": {

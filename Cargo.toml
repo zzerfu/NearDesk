@@ -44,6 +44,6 @@ neardesk-core = { path = "crates/neardesk-core" }
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = "s"
+opt-level = 3
 panic = "abort"
 strip = true

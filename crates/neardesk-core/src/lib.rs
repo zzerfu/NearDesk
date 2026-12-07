@@ -155,7 +155,10 @@ impl Engine {
                 return Ok(self.snapshot());
             }
         }
-        *slot = None;
+        if let Some(old) = slot.take() {
+            old.stop();
+            old.join().await;
+        }
 
         let token_required = !config.token.is_empty();
         let options = SessionOptions {
@@ -199,11 +202,12 @@ impl Engine {
         Ok(self.snapshot())
     }
 
-    /// 停止被控服务。
+    /// 停止被控服务，并等待监听端口完全释放。
     pub async fn stop_host(&self) -> HostSnapshot {
         let mut slot = self.host.lock().await;
         if let Some(server) = slot.take() {
             server.stop();
+            server.join().await;
         }
         {
             let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
@@ -257,11 +261,16 @@ impl Engine {
         }
     }
 
-    /// 局域网扫描。
+    /// 局域网扫描（自动过滤本机回环与本机局域网 IP，防止误连自己形成套娃）。
     pub async fn scan_peers(&self, timeout: Duration) -> Result<Vec<PeerView>> {
         let peers = scan_peers(timeout).await?;
+        let local_ips = neardesk_net::local_ipv4_addresses();
         let mut views: Vec<PeerView> = peers
             .into_iter()
+            .filter(|peer| {
+                let ip = peer.addr.ip();
+                !ip.is_loopback() && !local_ips.contains(&ip.to_string())
+            })
             .map(|peer| PeerView {
                 name: peer.info.name,
                 os: peer.info.os,
@@ -297,6 +306,8 @@ impl Engine {
                     width: snapshot.stats.screen_width,
                     height: snapshot.stats.screen_height,
                     scale_factor: 1.0,
+                    origin_x: 0,
+                    origin_y: 0,
                 })
             } else {
                 None

@@ -14,6 +14,8 @@ export interface ScreenInfo {
   width: number;
   height: number;
   scale_factor: number;
+  origin_x?: number;
+  origin_y?: number;
 }
 
 export interface AppInfo {
@@ -63,6 +65,8 @@ export interface HostSnapshot {
 export interface DisplayDto {
   id: number;
   name: string;
+  x: number;
+  y: number;
   width: number;
   height: number;
   scale_factor: number;
@@ -177,7 +181,7 @@ export async function localInfo(): Promise<PeerView> {
 }
 
 export async function scanPeers(timeoutMs = 1200): Promise<PeerView[]> {
-  if (isTauri) return invoke<PeerView[]>("scan_peers", { timeout_ms: timeoutMs });
+  if (isTauri) return invoke<PeerView[]>("scan_peers", { timeoutMs });
   return [];
 }
 
@@ -200,7 +204,18 @@ export async function hostStatus(): Promise<HostSnapshot> {
 
 export async function listDisplays(): Promise<DisplayDto[]> {
   if (!isTauri) {
-    return [{ id: 1, name: "预览显示器", width: 1920, height: 1080, scale_factor: 1, is_primary: true }];
+    return [
+      {
+        id: 1,
+        name: "预览显示器",
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        scale_factor: 1,
+        is_primary: true,
+      },
+    ];
   }
   return invoke<DisplayDto[]>("list_displays");
 }

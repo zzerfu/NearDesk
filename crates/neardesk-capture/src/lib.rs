@@ -17,6 +17,10 @@ pub use mock::MockFrameSource;
 pub struct DisplayInfo {
     pub id: u32,
     pub name: String,
+    /// 显示器在虚拟桌面中的原点 X（macOS 为逻辑点，Windows 为物理像素）。
+    pub x: i32,
+    /// 显示器在虚拟桌面中的原点 Y。
+    pub y: i32,
     /// 物理像素宽度（Retina 屏幕是逻辑点数的 2 倍）。
     pub width: u32,
     /// 物理像素高度。
@@ -86,6 +90,8 @@ fn describe(monitor: &xcap::Monitor) -> Result<DisplayInfo> {
     Ok(DisplayInfo {
         id: monitor.id().context("读取显示器 id 失败")?,
         name: monitor.name().unwrap_or_else(|_| "Display".to_string()),
+        x: monitor.x().unwrap_or(0),
+        y: monitor.y().unwrap_or(0),
         width: monitor.width().context("读取显示器宽度失败")?,
         height: monitor.height().context("读取显示器高度失败")?,
         scale_factor: monitor.scale_factor().unwrap_or(1.0),
@@ -110,22 +116,25 @@ impl XcapSource {
         }
 
         let mut chosen: Option<(xcap::Monitor, DisplayInfo)> = None;
+        let mut fallback: Option<(xcap::Monitor, DisplayInfo)> = None;
         for monitor in monitors {
             let info = describe(&monitor)?;
-            let matched = match display_id {
-                Some(wanted) => info.id == wanted,
-                None => false,
-            };
-            if matched {
+            if let Some(wanted) = display_id {
+                if info.id == wanted {
+                    chosen = Some((monitor, info));
+                    break;
+                }
+            } else if info.is_primary {
                 chosen = Some((monitor, info));
                 break;
-            }
-            if chosen.is_none() && info.is_primary {
-                chosen = Some((monitor, info));
+            } else if fallback.is_none() {
+                fallback = Some((monitor, info));
             }
         }
 
-        let (monitor, info) = chosen.context("没有找到可用的显示器")?;
+        let (monitor, info) = chosen
+            .or(fallback)
+            .context("没有找到可用的显示器")?;
         Ok(Self {
             monitor,
             info,
@@ -217,6 +226,8 @@ mod tests {
         let info = DisplayInfo {
             id: 1,
             name: "Built-in".into(),
+            x: 0,
+            y: 0,
             width: 3024,
             height: 1964,
             scale_factor: 2.0,

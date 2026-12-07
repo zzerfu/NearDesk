@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -197,6 +197,9 @@ async fn accept_loop(
             Err(_) => continue,
         };
 
+        // 禁用 Nagle 算法，消除高频鼠标指令与心跳包的 40~200ms 延迟抖动。
+        let _ = stream.set_nodelay(true);
+
         if busy.swap(true, Ordering::SeqCst) {
             tokio::spawn(reject_connection(stream, RejectReason::Busy));
             continue;
@@ -316,6 +319,8 @@ async fn run_session(
         width: display.width,
         height: display.height,
         scale_factor: display.scale_factor.max(0.1),
+        origin_x: display.x,
+        origin_y: display.y,
     };
 
     let config = opts.encoder.clone().sanitized();
@@ -341,19 +346,22 @@ async fn run_session(
         format: VideoFormat::Jpeg,
     });
 
-    // ---- 会话内通道 ----
-    let (out_tx, out_rx) = mpsc::channel::<Message>(32);
+    // ---- 双通道分离：高优先级控制信令 + 浅缓冲视频流（防止缓冲膨胀） ----
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
+    let (video_tx, video_rx) = mpsc::channel::<Message>(2);
+    let (capture_done_tx, mut capture_done_rx) = oneshot::channel::<String>();
+
     let input = InputPump::spawn(screen, opts.swap_cmd_ctrl, opts.allow_input);
     let input_tx = input.tx.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let keyframe_request = Arc::new(AtomicBool::new(true));
     let counters = Arc::new(Counters::default());
 
-    let mut writer = tokio::spawn(writer_loop(out_rx, sink));
+    let mut writer = tokio::spawn(writer_loop(ctrl_rx, video_rx, sink));
     let mut reader = tokio::spawn(reader_loop(
         incoming,
         input_tx,
-        out_tx.clone(),
+        ctrl_tx.clone(),
         keyframe_request.clone(),
         events.clone(),
     ));
@@ -362,15 +370,16 @@ async fn run_session(
         source,
         select_encoder(config.clone()),
         config.fps,
-        out_tx.clone(),
+        video_tx,
         shutdown.clone(),
         keyframe_request.clone(),
         counters.clone(),
         events.clone(),
+        capture_done_tx,
     );
 
     let stats_task = tokio::spawn(stats_loop(
-        out_tx.clone(),
+        ctrl_tx.clone(),
         counters.clone(),
         stats.clone(),
         events.clone(),
@@ -378,12 +387,15 @@ async fn run_session(
         shutdown.clone(),
     ));
 
-    // 任一方向结束、或者被控端停止服务，会话即结束。
+    // 任一方向结束、采集线程异常退出、或者被控端停止服务，会话即结束。
     let mut stop_poll = tokio::time::interval(Duration::from_millis(300));
     stop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let reason = tokio::select! {
         result = &mut reader => result.unwrap_or_else(|err| format!("读取任务失败：{err}")),
         result = &mut writer => result.unwrap_or_else(|err| format!("发送任务失败：{err}")),
+        capture_reason = &mut capture_done_rx => {
+            capture_reason.unwrap_or_else(|_| "画面采集线程已停止".to_string())
+        }
         _ = async {
             loop {
                 stop_poll.tick().await;
@@ -393,6 +405,13 @@ async fn run_session(
             }
         } => "被控端已停止服务".to_string(),
     };
+
+    if let Ok(json) = serde_json::to_string(&ControlMessage::Bye {
+        reason: reason.clone(),
+    }) {
+        let _ = ctrl_tx.try_send(Message::Text(json.into()));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
 
     shutdown.store(true, Ordering::SeqCst);
     stats_task.abort();
@@ -442,13 +461,25 @@ where
 }
 
 async fn writer_loop(
-    mut out_rx: mpsc::Receiver<Message>,
+    mut ctrl_rx: mpsc::Receiver<Message>,
+    mut video_rx: mpsc::Receiver<Message>,
     mut sink: futures_util::stream::SplitSink<
         tokio_tungstenite::WebSocketStream<TcpStream>,
         Message,
     >,
 ) -> String {
-    while let Some(message) = out_rx.recv().await {
+    loop {
+        let message = tokio::select! {
+            biased;
+            msg = ctrl_rx.recv() => match msg {
+                Some(m) => m,
+                None => break,
+            },
+            msg = video_rx.recv() => match msg {
+                Some(m) => m,
+                None => break,
+            },
+        };
         if sink.send(message).await.is_err() {
             return "网络发送失败".to_string();
         }
@@ -460,7 +491,7 @@ async fn writer_loop(
 async fn reader_loop(
     mut incoming: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<TcpStream>>,
     input_tx: mpsc::Sender<InputEvent>,
-    out_tx: mpsc::Sender<Message>,
+    ctrl_tx: mpsc::Sender<Message>,
     keyframe_request: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<SessionEvent>,
 ) -> String {
@@ -492,7 +523,7 @@ async fn reader_loop(
                     ControlMessage::Ping { ts_ms } => {
                         let pong = ControlMessage::Pong { ts_ms };
                         if let Ok(json) = serde_json::to_string(&pong) {
-                            let _ = out_tx.try_send(Message::Text(json.into()));
+                            let _ = ctrl_tx.try_send(Message::Text(json.into()));
                         }
                     }
                     ControlMessage::Clipboard { text } => {
@@ -509,10 +540,23 @@ async fn reader_loop(
                 // 视频是单向的，忽略主控端发来的二进制帧。
             }
             Message::Ping(payload) => {
-                let _ = out_tx.try_send(Message::Pong(payload));
+                let _ = ctrl_tx.try_send(Message::Pong(payload));
             }
             Message::Close(_) => return "主控端关闭了连接".to_string(),
             _ => {}
+        }
+    }
+}
+
+struct CaptureExitGuard {
+    tx: Option<oneshot::Sender<String>>,
+    reason: String,
+}
+
+impl Drop for CaptureExitGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(std::mem::take(&mut self.reason));
         }
     }
 }
@@ -522,17 +566,22 @@ fn spawn_capture(
     mut source: Box<dyn FrameSource>,
     mut encoder: Box<dyn VideoEncoder>,
     fps: u32,
-    out_tx: mpsc::Sender<Message>,
+    video_tx: mpsc::Sender<Message>,
     shutdown: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     counters: Arc<Counters>,
     events: mpsc::UnboundedSender<SessionEvent>,
+    capture_done_tx: oneshot::Sender<String>,
 ) -> std::thread::JoinHandle<()> {
     let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
 
     std::thread::Builder::new()
         .name("neardesk-capture".into())
         .spawn(move || {
+            let mut exit_guard = CaptureExitGuard {
+                tx: Some(capture_done_tx),
+                reason: "画面采集已停止".to_string(),
+            };
             let mut next_tick = Instant::now();
             while !shutdown.load(Ordering::SeqCst) {
                 let force_keyframe = keyframe_request.swap(false, Ordering::SeqCst);
@@ -556,7 +605,7 @@ fn spawn_capture(
                                 buffer.extend_from_slice(&header.to_bytes());
                                 buffer.extend_from_slice(&packet.data);
                                 let len = buffer.len();
-                                match out_tx.try_send(Message::Binary(buffer)) {
+                                match video_tx.try_send(Message::Binary(buffer)) {
                                     Ok(()) => {
                                         counters.frames.fetch_add(1, Ordering::Relaxed);
                                         counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
@@ -570,16 +619,16 @@ fn spawn_capture(
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            let _ = events.send(SessionEvent::Error {
-                                message: format!("编码失败：{err:#}"),
-                            });
+                            let msg = format!("编码失败：{err:#}");
+                            exit_guard.reason = msg.clone();
+                            let _ = events.send(SessionEvent::Error { message: msg });
                             break;
                         }
                     },
                     Err(err) => {
-                        let _ = events.send(SessionEvent::Error {
-                            message: format!("采集失败：{err:#}"),
-                        });
+                        let msg = format!("采集失败：{err:#}");
+                        exit_guard.reason = msg.clone();
+                        let _ = events.send(SessionEvent::Error { message: msg });
                         break;
                     }
                 }
@@ -598,7 +647,7 @@ fn spawn_capture(
 }
 
 async fn stats_loop(
-    out_tx: mpsc::Sender<Message>,
+    ctrl_tx: mpsc::Sender<Message>,
     counters: Arc<Counters>,
     stats: Arc<Mutex<StreamStats>>,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -642,7 +691,7 @@ async fn stats_loop(
             dropped: snapshot.dropped,
         };
         if let Ok(json) = serde_json::to_string(&message) {
-            if out_tx.send(Message::Text(json.into())).await.is_err() {
+            if ctrl_tx.send(Message::Text(json.into())).await.is_err() {
                 return;
             }
         }
@@ -687,7 +736,6 @@ mod session_tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let server = HostServer::start(mock_opts(), tx).await.unwrap();
         server.stop();
-        drop(server);
-        // 运行时退出时不应卡住；这里能走到结尾就说明任务可被取消
+        server.join().await;
     }
 }

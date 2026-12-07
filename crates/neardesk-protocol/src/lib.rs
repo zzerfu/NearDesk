@@ -97,7 +97,7 @@ impl VideoFormat {
     }
 }
 
-/// 屏幕逻辑尺寸，握手时下发给主控端做坐标换算与画布比例。
+/// 屏幕逻辑尺寸与虚拟桌面原点，握手时下发给主控端做坐标换算与画布比例。
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ScreenInfo {
     /// 物理像素宽度（Retina 下是逻辑点数的 2 倍）。
@@ -106,6 +106,12 @@ pub struct ScreenInfo {
     pub height: u32,
     /// 系统缩放因子，macOS Retina 通常为 2.0。
     pub scale_factor: f32,
+    /// 显示器在虚拟桌面坐标系中的原点 X（macOS 为逻辑点，Windows 为物理像素）。
+    #[serde(default)]
+    pub origin_x: i32,
+    /// 显示器在虚拟桌面坐标系中的原点 Y。
+    #[serde(default)]
+    pub origin_y: i32,
 }
 
 impl ScreenInfo {
@@ -125,6 +131,8 @@ impl Default for ScreenInfo {
             width: 1920,
             height: 1080,
             scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
         }
     }
 }
@@ -245,8 +253,7 @@ pub enum InputEvent {
     MouseMove { x_ratio: f64, y_ratio: f64 },
     MouseButton { button: MouseBtn, down: bool },
     MouseWheel { delta_x: i32, delta_y: i32 },
-    /// `code` 是 KeyboardEvent.code（物理键位），`key` 是 KeyboardEvent.key（字符），
-    /// 两个都给是为了让被控端能同时处理「按物理键位」和「输入某个字符」两种映射。
+    /// `code` 是 KeyboardEvent.code（物理键位），`key` 是 KeyboardEvent.key（字符）。
     Key {
         code: String,
         #[serde(default)]
@@ -254,6 +261,8 @@ pub enum InputEvent {
         down: bool,
     },
     Text { content: String },
+    /// 释放所有可能卡住的修饰键与鼠标按键（主控窗口失焦或断连时触发）。
+    ReleaseModifiers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +383,8 @@ mod tests {
                 width: 3024,
                 height: 1964,
                 scale_factor: 2.0,
+                origin_x: 0,
+                origin_y: 0,
             }),
             serving: true,
             requires_token: false,
@@ -409,6 +420,8 @@ mod tests {
             width: 3024,
             height: 1964,
             scale_factor: 2.0,
+            origin_x: -1920,
+            origin_y: 0,
         };
         assert!((screen.logical_width() - 1512.0).abs() < f32::EPSILON);
         assert!((screen.logical_height() - 982.0).abs() < f32::EPSILON);

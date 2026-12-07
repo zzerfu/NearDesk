@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{DynamicImage, ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
 use neardesk_capture::RawFrame;
 use neardesk_protocol::VideoFormat;
 
@@ -109,28 +109,36 @@ impl VideoEncoder for JpegFrameEncoder {
             );
         }
 
-        let image = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
-            .context("构造 RGBA 图像失败")?;
-
         let (target_w, target_h) =
             Self::scaled_size(frame.width, frame.height, self.config.max_width);
 
+        // 零拷贝借用原始 RGBA 切片，避免 Retina 屏每帧复制数十 MB 内存。
         let rgb = if (target_w, target_h) != (frame.width, frame.height) {
+            let view = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(
+                frame.width,
+                frame.height,
+                &frame.rgba[..expected],
+            )
+            .context("构造 RGBA 视图失败")?;
             let resized = image::imageops::resize(
-                &image,
+                &view,
                 target_w,
                 target_h,
                 image::imageops::FilterType::Triangle,
             );
-            DynamicImage::ImageRgba8(resized).to_rgb8()
+            DynamicImage::ImageRgba8(resized).to_rgb8().into_raw()
         } else {
-            DynamicImage::ImageRgba8(image).to_rgb8()
+            let mut rgb = Vec::with_capacity((target_w as usize) * (target_h as usize) * 3);
+            for px in frame.rgba[..expected].chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            rgb
         };
 
         let mut out = Vec::new();
         let encoder = JpegEncoder::new_with_quality(&mut out, self.config.jpeg_quality);
         encoder
-            .write_image(rgb.as_raw(), target_w, target_h, ExtendedColorType::Rgb8)
+            .write_image(&rgb, target_w, target_h, ExtendedColorType::Rgb8)
             .context("JPEG 编码失败")?;
 
         self.sequence = self.sequence.wrapping_add(1);

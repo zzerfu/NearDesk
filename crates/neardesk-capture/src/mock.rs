@@ -21,6 +21,8 @@ impl MockFrameSource {
             info: DisplayInfo {
                 id: 1,
                 name: "Mock Display".into(),
+                x: 0,
+                y: 0,
                 width,
                 height,
                 scale_factor: 1.0,

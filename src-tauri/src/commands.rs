@@ -22,6 +22,8 @@ pub struct AppInfo {
 pub struct DisplayDto {
     pub id: u32,
     pub name: String,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
     pub scale_factor: f32,
@@ -89,6 +91,8 @@ pub async fn list_displays(state: State<'_, AppState>) -> Result<Vec<DisplayDto>
         .map(|display: capture::DisplayInfo| DisplayDto {
             id: display.id,
             name: display.name,
+            x: display.x,
+            y: display.y,
             width: display.width,
             height: display.height,
             scale_factor: display.scale_factor,
@@ -122,18 +126,30 @@ pub fn open_system_settings(kind: String) -> Result<(), String> {
         _ => return Err("当前平台不支持跳转到隐私设置".to_string()),
     };
 
-    if std::env::consts::OS == "macos" {
+    #[cfg(target_os = "macos")]
+    {
         std::process::Command::new("open")
             .arg(target)
             .spawn()
             .map(|_| ())
             .map_err(|err| format!("打开系统设置失败：{err}"))
-    } else {
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("cmd")
             .args(["/C", "start", "", target])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
             .map_err(|err| format!("打开系统设置失败：{err}"))
     }
-}
 
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = target;
+        Err("当前平台不支持跳转到隐私设置".to_string())
+    }
+}

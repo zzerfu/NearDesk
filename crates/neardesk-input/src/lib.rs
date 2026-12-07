@@ -6,6 +6,7 @@
 use anyhow::{Context, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use neardesk_protocol::{InputEvent, MouseBtn, ScreenInfo};
+use std::collections::HashSet;
 
 /// 指针坐标系换算。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,8 +24,8 @@ impl PointerSpace {
         Self {
             width: pointer_width(screen),
             height: pointer_height(screen),
-            origin_x: 0,
-            origin_y: 0,
+            origin_x: screen.origin_x,
+            origin_y: screen.origin_y,
         }
     }
 
@@ -72,6 +73,8 @@ pub struct InputInjector {
     pointer: PointerSpace,
     swap_cmd_ctrl: bool,
     allow_input: bool,
+    held_keys: HashSet<Key>,
+    held_buttons: [bool; 3],
 }
 
 impl InputInjector {
@@ -84,11 +87,31 @@ impl InputInjector {
             pointer: PointerSpace::from_screen(screen),
             swap_cmd_ctrl,
             allow_input,
+            held_keys: HashSet::new(),
+            held_buttons: [false; 3],
         })
     }
 
     pub fn pointer(&self) -> PointerSpace {
         self.pointer
+    }
+
+    /// 释放所有当前仍处于按下状态的按键与鼠标按钮，防止窗口失焦或断连时卡键。
+    pub fn release_all(&mut self) {
+        for key in self.held_keys.drain() {
+            let _ = self.enigo.key(key, Direction::Release);
+        }
+        let buttons = [
+            (0usize, Button::Left),
+            (1usize, Button::Middle),
+            (2usize, Button::Right),
+        ];
+        for (idx, btn) in buttons {
+            if self.held_buttons[idx] {
+                self.held_buttons[idx] = false;
+                let _ = self.enigo.button(btn, Direction::Release);
+            }
+        }
     }
 
     pub fn apply(&mut self, event: &InputEvent) -> Result<()> {
@@ -101,17 +124,18 @@ impl InputInjector {
                 self.enigo.move_mouse(x, y, Coordinate::Abs)?;
             }
             InputEvent::MouseButton { button, down } => {
-                let button = match button {
-                    MouseBtn::Left => Button::Left,
-                    MouseBtn::Middle => Button::Middle,
-                    MouseBtn::Right => Button::Right,
+                let (idx, btn) = match button {
+                    MouseBtn::Left => (0, Button::Left),
+                    MouseBtn::Middle => (1, Button::Middle),
+                    MouseBtn::Right => (2, Button::Right),
                 };
+                self.held_buttons[idx] = *down;
                 let direction = if *down {
                     Direction::Press
                 } else {
                     Direction::Release
                 };
-                self.enigo.button(button, direction)?;
+                self.enigo.button(btn, direction)?;
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
                 if *delta_y != 0 {
@@ -123,6 +147,11 @@ impl InputInjector {
             }
             InputEvent::Key { code, key, down } => {
                 if let Some(mapped) = map_key(code, key, self.swap_cmd_ctrl) {
+                    if *down {
+                        self.held_keys.insert(mapped);
+                    } else {
+                        self.held_keys.remove(&mapped);
+                    }
                     let direction = if *down {
                         Direction::Press
                     } else {
@@ -134,6 +163,9 @@ impl InputInjector {
             InputEvent::Text { content } => {
                 self.enigo.text(content)?;
             }
+            InputEvent::ReleaseModifiers => {
+                self.release_all();
+            }
         }
         Ok(())
     }
@@ -141,8 +173,9 @@ impl InputInjector {
 
 /// 把浏览器 `KeyboardEvent` 的 `code` / `key` 映射成 enigo 按键。
 ///
-/// `swap_cmd_ctrl` 打开时会把 `Cmd` 与 `Ctrl` 互换，这样在 mac 上按 `Ctrl+C`
-/// 到 Windows 被控端就是 `Ctrl+C` 而不是 `Win+C`（反向同理）。
+/// 物理键位 `code` 优先匹配，确保按下与抬起永远映射到同一个 `Key`（不会因为先松开
+/// Shift 导致 `keydown` 发 `'A'` 而 `keyup` 发 `'a'`，也不会因 macOS Option 组合键
+/// 产生 `ç` 等变体字符破坏快捷键）。
 pub fn map_key(code: &str, key: &str, swap_cmd_ctrl: bool) -> Option<Key> {
     match code {
         "MetaLeft" | "MetaRight" => Some(if swap_cmd_ctrl {
@@ -187,19 +220,11 @@ pub fn map_key(code: &str, key: &str, swap_cmd_ctrl: bool) -> Option<Key> {
         "F10" => Some(Key::F10),
         "F11" => Some(Key::F11),
         "F12" => Some(Key::F12),
-        _ => map_character(code, key),
+        _ => map_physical_char(code).or_else(|| map_fallback_char(key)),
     }
 }
 
-fn map_character(code: &str, key: &str) -> Option<Key> {
-    // 单个字符优先（含中文输入法确认后的字符），这是最通用的路径。
-    let mut chars = key.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next()) {
-        if !ch.is_control() {
-            return Some(Key::Unicode(ch));
-        }
-    }
-
+fn map_physical_char(code: &str) -> Option<Key> {
     let ch = match code {
         "KeyA" => 'a',
         "KeyB" => 'b',
@@ -253,7 +278,17 @@ fn map_character(code: &str, key: &str) -> Option<Key> {
     Some(Key::Unicode(ch))
 }
 
-/// 注入通道句柄。丢弃它（即关闭发送端）会让注入线程自然退出。
+fn map_fallback_char(key: &str) -> Option<Key> {
+    let mut chars = key.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if !ch.is_control() {
+            return Some(Key::Unicode(ch));
+        }
+    }
+    None
+}
+
+/// 注入通道句柄。丢弃它（即关闭发送端）会让注入线程自然退出并释放所有按键。
 pub struct InputPump {
     pub tx: tokio::sync::mpsc::Sender<InputEvent>,
 }
@@ -283,6 +318,7 @@ impl InputPump {
                         tracing::warn!(error = %err, "输入事件注入失败");
                     }
                 }
+                injector.release_all();
             })
             .expect("创建输入注入线程失败");
         Self { tx }
@@ -298,6 +334,8 @@ mod tests {
             width: 1512,
             height: 982,
             scale_factor: 1.0,
+            origin_x: 0,
+            origin_y: 0,
         }
     }
 
@@ -317,9 +355,12 @@ mod tests {
     }
 
     #[test]
-    fn honors_multi_monitor_origin() {
-        let space = PointerSpace::from_screen(&screen()).with_origin(-1512, 0);
-        assert_eq!(space.map(0.0, 0.0), (-1512, 0));
+    fn honors_multi_monitor_origin_from_screen() {
+        let mut s = screen();
+        s.origin_x = -1512;
+        s.origin_y = 120;
+        let space = PointerSpace::from_screen(&s);
+        assert_eq!(space.map(0.0, 0.0), (-1512, 120));
     }
 
     #[test]
@@ -331,17 +372,20 @@ mod tests {
     }
 
     #[test]
-    fn maps_letters_digits_and_arrows() {
-        assert!(matches!(map_key("KeyA", "a", true), Some(Key::Unicode('a'))));
-        assert!(matches!(map_key("Digit7", "7", true), Some(Key::Unicode('7'))));
+    fn maps_physical_keys_symmetrically_regardless_of_shift_or_option() {
+        assert_eq!(map_key("KeyA", "A", true), map_key("KeyA", "a", true));
+        assert_eq!(map_key("KeyC", "ç", true), Some(Key::Unicode('c')));
+        assert_eq!(map_key("Digit1", "!", true), Some(Key::Unicode('1')));
         assert!(matches!(map_key("ArrowUp", "ArrowUp", true), Some(Key::UpArrow)));
         assert!(matches!(map_key("Enter", "Enter", true), Some(Key::Return)));
     }
 
     #[test]
-    fn prefers_typed_character_over_code() {
-        // 中文输入法确认时 key 是具体汉字，code 往往还是 KeyX
-        assert!(matches!(map_key("KeyX", "中", true), Some(Key::Unicode('中'))));
+    fn falls_back_to_unicode_when_code_is_unidentified() {
+        assert!(matches!(
+            map_key("Unidentified", "中", true),
+            Some(Key::Unicode('中'))
+        ));
     }
 
     #[test]
