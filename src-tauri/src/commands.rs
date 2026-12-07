@@ -17,6 +17,7 @@ pub struct AppInfo {
     pub local_ips: Vec<String>,
     pub hostname: String,
     pub hw_encoder: Option<String>,
+    pub screen_capture_granted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,6 +55,7 @@ pub async fn get_app_info(app: AppHandle) -> AppInfo {
         local_ips: neardesk_core::net::local_ipv4_addresses(),
         hostname: neardesk_core::system_name(),
         hw_encoder,
+        screen_capture_granted: capture::has_screen_capture_permission(),
     }
 }
 
@@ -137,6 +139,9 @@ pub fn open_system_settings(kind: String) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
+        if kind == "screen" {
+            let _ = capture::request_screen_capture_permission();
+        }
         std::process::Command::new("open")
             .arg(target)
             .spawn()

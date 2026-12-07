@@ -7,10 +7,12 @@ pub mod annexb;
 pub mod flv;
 #[cfg(feature = "hw-encode")]
 pub mod h264;
+#[cfg(all(feature = "hw-encode", target_os = "macos"))]
+pub mod videotoolbox;
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
-use image::{DynamicImage, ExtendedColorType, ImageBuffer, ImageEncoder, Rgba};
+use image::{ExtendedColorType, ImageEncoder};
 use neardesk_capture::RawFrame;
 use neardesk_protocol::VideoFormat;
 use serde::{Deserialize, Serialize};
@@ -46,10 +48,10 @@ pub struct EncoderConfig {
 impl Default for EncoderConfig {
     fn default() -> Self {
         Self {
-            fps: 30,
-            max_width: 1600,
-            jpeg_quality: 72,
-            bitrate_kbps: 8000,
+            fps: 60,
+            max_width: 2560,
+            jpeg_quality: 78,
+            bitrate_kbps: 20_000,
             codec: VideoCodecPreference::Auto,
         }
     }
@@ -61,7 +63,7 @@ impl EncoderConfig {
         self.fps = self.fps.clamp(1, 60);
         self.max_width = self.max_width.clamp(320, 3840);
         self.jpeg_quality = self.jpeg_quality.clamp(20, 95);
-        self.bitrate_kbps = self.bitrate_kbps.clamp(500, 50_000);
+        self.bitrate_kbps = self.bitrate_kbps.clamp(500, 100_000);
         self
     }
 }
@@ -87,12 +89,23 @@ pub trait VideoEncoder: Send {
 
     /// 编码一帧。返回 `None` 表示这一帧被主动跳过（画面没变化且未强制关键帧）。
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>>;
+
+    /// 若编码器内部管线仍有在途帧未吐出（例如异步硬件 H.264 编码器），返回 true。
+    fn needs_flush(&self) -> bool {
+        false
+    }
+
+    /// 排空编码器已产出但尚未取走的额外数据包，防止输出队列积压。
+    fn drain_pending(&mut self) -> Result<Vec<EncodedFrame>> {
+        Ok(Vec::new())
+    }
 }
 
 /// 软件 JPEG 编码器。
 pub struct JpegFrameEncoder {
     config: EncoderConfig,
     sequence: u32,
+    rgb_buf: Vec<u8>,
 }
 
 impl JpegFrameEncoder {
@@ -100,6 +113,7 @@ impl JpegFrameEncoder {
         Self {
             config: config.sanitized(),
             sequence: 0,
+            rgb_buf: Vec::new(),
         }
     }
 
@@ -149,33 +163,21 @@ impl VideoEncoder for JpegFrameEncoder {
         let (target_w, target_h) =
             Self::scaled_size(frame.width, frame.height, self.config.max_width);
 
-        // 零拷贝借用原始 RGBA 切片，避免 Retina 屏每帧复制数十 MB 内存。
-        let rgb = if (target_w, target_h) != (frame.width, frame.height) {
-            let view = ImageBuffer::<Rgba<u8>, &[u8]>::from_raw(
-                frame.width,
-                frame.height,
-                &frame.rgba[..expected],
-            )
-            .context("构造 RGBA 视图失败")?;
-            let resized = image::imageops::resize(
-                &view,
-                target_w,
-                target_h,
-                image::imageops::FilterType::Triangle,
-            );
-            DynamicImage::ImageRgba8(resized).to_rgb8().into_raw()
-        } else {
-            let mut rgb = Vec::with_capacity((target_w as usize) * (target_h as usize) * 3);
-            for px in frame.rgba[..expected].chunks_exact(4) {
-                rgb.extend_from_slice(&px[..3]);
-            }
-            rgb
-        };
+        // 单遍 RGBA -> RGB 缩放写入复用缓冲，避免 image::resize 的多份临时分配。
+        downscale_rgba_to_rgb(
+            &frame.rgba[..expected],
+            frame.width,
+            frame.height,
+            target_w,
+            target_h,
+            &mut self.rgb_buf,
+        );
 
-        let mut out = Vec::new();
+        let est_cap = ((target_w as usize) * (target_h as usize) / 4).max(4096);
+        let mut out = Vec::with_capacity(est_cap);
         let encoder = JpegEncoder::new_with_quality(&mut out, self.config.jpeg_quality);
         encoder
-            .write_image(&rgb, target_w, target_h, ExtendedColorType::Rgb8)
+            .write_image(&self.rgb_buf, target_w, target_h, ExtendedColorType::Rgb8)
             .context("JPEG 编码失败")?;
 
         self.sequence = self.sequence.wrapping_add(1);
@@ -192,8 +194,89 @@ impl VideoEncoder for JpegFrameEncoder {
     }
 }
 
+/// 单遍 RGBA8 到 RGB8 的双线性缩放器（支持原尺寸快速拷贝），复用目标缓冲区。
+pub fn downscale_rgba_to_rgb(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut Vec<u8>,
+) {
+    let dst_len = (dst_w as usize) * (dst_h as usize) * 3;
+    dst.resize(dst_len, 0);
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+
+    if dst_w == src_w && dst_h == src_h {
+        for (px, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            out[0] = px[0];
+            out[1] = px[1];
+            out[2] = px[2];
+        }
+        return;
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_stride = sw * 4;
+
+    let step_x_fp = if dw > 1 {
+        (((sw - 1) as u64) << 16) / ((dw - 1) as u64)
+    } else {
+        0
+    };
+    let step_y_fp = if dh > 1 {
+        (((sh - 1) as u64) << 16) / ((dh - 1) as u64)
+    } else {
+        0
+    };
+
+    let mut x_map = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx_fp = (dx as u64) * step_x_fp;
+        let x0 = ((sx_fp >> 16) as usize).min(sw - 1);
+        let x1 = (x0 + 1).min(sw - 1);
+        let wx1 = (sx_fp & 0xFFFF) as u32;
+        let wx0 = 65536 - wx1;
+        x_map.push((x0 * 4, x1 * 4, wx0, wx1));
+    }
+
+    for dy in 0..dh {
+        let sy_fp = (dy as u64) * step_y_fp;
+        let y0 = ((sy_fp >> 16) as usize).min(sh - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let wy1 = (sy_fp & 0xFFFF) as u64;
+        let wy0 = 65536 - wy1;
+
+        let row0 = &src[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &src[y1 * src_stride..(y1 + 1) * src_stride];
+        let out_row = &mut dst[dy * dw * 3..(dy + 1) * dw * 3];
+
+        for (dx, &(x0_off, x1_off, wx0, wx1)) in x_map.iter().enumerate() {
+            let out_off = dx * 3;
+            for c in 0..3 {
+                let p00 = row0[x0_off + c] as u32;
+                let p10 = row0[x1_off + c] as u32;
+                let p01 = row1[x0_off + c] as u32;
+                let p11 = row1[x1_off + c] as u32;
+                let top = (p00 * wx0 + p10 * wx1) as u64;
+                let bot = (p01 * wx0 + p11 * wx1) as u64;
+                out_row[out_off + c] = (((top * wy0 + bot * wy1) + (1u64 << 31)) >> 32) as u8;
+            }
+        }
+    }
+}
+
 /// 返回本机探测到的 H.264 编码后端名（用于前端状态展示）。
 pub fn detected_h264_backend_name() -> Option<&'static str> {
+    #[cfg(all(feature = "hw-encode", target_os = "macos"))]
+    if videotoolbox::VideoToolboxEncoder::is_available() {
+        return Some("h264_videotoolbox");
+    }
     #[cfg(feature = "hw-encode")]
     {
         h264::probe_best_backend().map(|r| r.backend.ffmpeg_name())
@@ -208,6 +291,13 @@ pub fn detected_h264_backend_name() -> Option<&'static str> {
 pub fn select_encoder(config: EncoderConfig, client_codecs: &[VideoFormat]) -> Box<dyn VideoEncoder> {
     let config = config.sanitized();
     let client_accepts_h264 = client_codecs.contains(&VideoFormat::H264);
+
+    #[cfg(all(feature = "hw-encode", target_os = "macos"))]
+    if client_accepts_h264 && config.codec != VideoCodecPreference::Jpeg {
+        if let Some(vt) = videotoolbox::VideoToolboxEncoder::try_new(config.clone()) {
+            return Box::new(vt);
+        }
+    }
 
     #[cfg(feature = "hw-encode")]
     if client_accepts_h264 && config.codec != VideoCodecPreference::Jpeg {
@@ -310,5 +400,27 @@ mod tests {
 
         let legacy = select_encoder(EncoderConfig::default(), &[]);
         assert_eq!(legacy.format(), VideoFormat::Jpeg);
+    }
+
+    #[test]
+    fn downscale_rgba_to_rgb_handles_identity_and_scaling() {
+        let src = vec![
+            10, 20, 30, 255, 50, 60, 70, 255, 90, 100, 110, 255, 130, 140, 150, 255,
+        ];
+        let mut dst = Vec::new();
+        downscale_rgba_to_rgb(&src, 2, 2, 2, 2, &mut dst);
+        assert_eq!(dst, vec![10, 20, 30, 50, 60, 70, 90, 100, 110, 130, 140, 150]);
+
+        let solid = vec![42u8; 8 * 6 * 4];
+        downscale_rgba_to_rgb(&solid, 8, 6, 5, 3, &mut dst);
+        assert_eq!(dst.len(), 5 * 3 * 3);
+        assert!(dst.iter().all(|&b| b == 42));
+    }
+
+    #[test]
+    fn jpeg_encoder_skips_empty_unchanged_frame() {
+        let mut encoder = JpegFrameEncoder::new(EncoderConfig::default());
+        let empty_unchanged = RawFrame::unchanged(64, 64, 33);
+        assert!(encoder.encode(&empty_unchanged, false).unwrap().is_none());
     }
 }

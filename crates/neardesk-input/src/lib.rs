@@ -225,57 +225,126 @@ pub fn map_key(code: &str, key: &str, swap_cmd_ctrl: bool) -> Option<Key> {
 }
 
 fn map_physical_char(code: &str) -> Option<Key> {
-    let ch = match code {
-        "KeyA" => 'a',
-        "KeyB" => 'b',
-        "KeyC" => 'c',
-        "KeyD" => 'd',
-        "KeyE" => 'e',
-        "KeyF" => 'f',
-        "KeyG" => 'g',
-        "KeyH" => 'h',
-        "KeyI" => 'i',
-        "KeyJ" => 'j',
-        "KeyK" => 'k',
-        "KeyL" => 'l',
-        "KeyM" => 'm',
-        "KeyN" => 'n',
-        "KeyO" => 'o',
-        "KeyP" => 'p',
-        "KeyQ" => 'q',
-        "KeyR" => 'r',
-        "KeyS" => 's',
-        "KeyT" => 't',
-        "KeyU" => 'u',
-        "KeyV" => 'v',
-        "KeyW" => 'w',
-        "KeyX" => 'x',
-        "KeyY" => 'y',
-        "KeyZ" => 'z',
-        "Digit0" | "Numpad0" => '0',
-        "Digit1" | "Numpad1" => '1',
-        "Digit2" | "Numpad2" => '2',
-        "Digit3" | "Numpad3" => '3',
-        "Digit4" | "Numpad4" => '4',
-        "Digit5" | "Numpad5" => '5',
-        "Digit6" | "Numpad6" => '6',
-        "Digit7" | "Numpad7" => '7',
-        "Digit8" | "Numpad8" => '8',
-        "Digit9" | "Numpad9" => '9',
-        "Minus" => '-',
-        "Equal" => '=',
-        "BracketLeft" => '[',
-        "BracketRight" => ']',
-        "Backslash" => '\\',
-        "Semicolon" => ';',
-        "Quote" => '\'',
-        "Comma" => ',',
-        "Period" => '.',
-        "Slash" => '/',
-        "Backquote" => '`',
-        _ => return None,
-    };
-    Some(Key::Unicode(ch))
+    #[cfg(target_os = "macos")]
+    {
+        // macOS 上直接映射 HIToolbox 虚拟键码，避免 enigo::Key::Unicode 每次按键扫描 256 次输入法布局导致延迟。
+        let vk = match code {
+            "KeyA" => 0x00,
+            "KeyS" => 0x01,
+            "KeyD" => 0x02,
+            "KeyF" => 0x03,
+            "KeyH" => 0x04,
+            "KeyG" => 0x05,
+            "KeyZ" => 0x06,
+            "KeyX" => 0x07,
+            "KeyC" => 0x08,
+            "KeyV" => 0x09,
+            "KeyB" => 0x0B,
+            "KeyQ" => 0x0C,
+            "KeyW" => 0x0D,
+            "KeyE" => 0x0E,
+            "KeyR" => 0x0F,
+            "KeyY" => 0x10,
+            "KeyT" => 0x11,
+            "Digit1" => 0x12,
+            "Digit2" => 0x13,
+            "Digit3" => 0x14,
+            "Digit4" => 0x15,
+            "Digit6" => 0x16,
+            "Digit5" => 0x17,
+            "Equal" => 0x18,
+            "Digit9" => 0x19,
+            "Digit7" => 0x1A,
+            "Minus" => 0x1B,
+            "Digit8" => 0x1C,
+            "Digit0" => 0x1D,
+            "BracketRight" => 0x1E,
+            "KeyO" => 0x1F,
+            "KeyU" => 0x20,
+            "BracketLeft" => 0x21,
+            "KeyI" => 0x22,
+            "KeyP" => 0x23,
+            "KeyL" => 0x25,
+            "KeyJ" => 0x26,
+            "Quote" => 0x27,
+            "KeyK" => 0x28,
+            "Semicolon" => 0x29,
+            "Backslash" => 0x2A,
+            "Comma" => 0x2B,
+            "Slash" => 0x2C,
+            "KeyN" => 0x2D,
+            "KeyM" => 0x2E,
+            "Period" => 0x2F,
+            "Backquote" => 0x32,
+            "Numpad0" => return Some(Key::Numpad0),
+            "Numpad1" => return Some(Key::Numpad1),
+            "Numpad2" => return Some(Key::Numpad2),
+            "Numpad3" => return Some(Key::Numpad3),
+            "Numpad4" => return Some(Key::Numpad4),
+            "Numpad5" => return Some(Key::Numpad5),
+            "Numpad6" => return Some(Key::Numpad6),
+            "Numpad7" => return Some(Key::Numpad7),
+            "Numpad8" => return Some(Key::Numpad8),
+            "Numpad9" => return Some(Key::Numpad9),
+            _ => return None,
+        };
+        return Some(Key::Other(vk));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let ch = match code {
+            "KeyA" => 'a',
+            "KeyB" => 'b',
+            "KeyC" => 'c',
+            "KeyD" => 'd',
+            "KeyE" => 'e',
+            "KeyF" => 'f',
+            "KeyG" => 'g',
+            "KeyH" => 'h',
+            "KeyI" => 'i',
+            "KeyJ" => 'j',
+            "KeyK" => 'k',
+            "KeyL" => 'l',
+            "KeyM" => 'm',
+            "KeyN" => 'n',
+            "KeyO" => 'o',
+            "KeyP" => 'p',
+            "KeyQ" => 'q',
+            "KeyR" => 'r',
+            "KeyS" => 's',
+            "KeyT" => 't',
+            "KeyU" => 'u',
+            "KeyV" => 'v',
+            "KeyW" => 'w',
+            "KeyX" => 'x',
+            "KeyY" => 'y',
+            "KeyZ" => 'z',
+            "Digit0" | "Numpad0" => '0',
+            "Digit1" | "Numpad1" => '1',
+            "Digit2" | "Numpad2" => '2',
+            "Digit3" | "Numpad3" => '3',
+            "Digit4" | "Numpad4" => '4',
+            "Digit5" | "Numpad5" => '5',
+            "Digit6" | "Numpad6" => '6',
+            "Digit7" | "Numpad7" => '7',
+            "Digit8" | "Numpad8" => '8',
+            "Digit9" | "Numpad9" => '9',
+            "Minus" => '-',
+            "Equal" => '=',
+            "BracketLeft" => '[',
+            "BracketRight" => ']',
+            "Backslash" => '\\',
+            "Semicolon" => ';',
+            "Quote" => '\'',
+            "Comma" => ',',
+            "Period" => '.',
+            "Slash" => '/',
+            "Backquote" => '`',
+            _ => return None,
+        };
+        Some(Key::Unicode(ch))
+    }
 }
 
 fn map_fallback_char(key: &str) -> Option<Key> {
@@ -286,6 +355,26 @@ fn map_fallback_char(key: &str) -> Option<Key> {
         }
     }
     None
+}
+
+/// 从输入队列取出下一条待执行事件；若为连续 `MouseMove`，只保留最后一次移动，
+/// 把紧随其后的点击或按键留待下次迭代立即执行。
+fn next_coalesced_event(
+    rx: &mut tokio::sync::mpsc::Receiver<InputEvent>,
+    pending: &mut Option<InputEvent>,
+) -> Option<InputEvent> {
+    let mut current = pending.take().or_else(|| rx.blocking_recv())?;
+    if matches!(current, InputEvent::MouseMove { .. }) {
+        while let Ok(next) = rx.try_recv() {
+            if matches!(next, InputEvent::MouseMove { .. }) {
+                current = next;
+            } else {
+                *pending = Some(next);
+                break;
+            }
+        }
+    }
+    Some(current)
 }
 
 /// 注入通道句柄。丢弃它（即关闭发送端）会让注入线程自然退出并释放所有按键。
@@ -313,7 +402,8 @@ impl InputPump {
                         return;
                     }
                 };
-                while let Some(event) = rx.blocking_recv() {
+                let mut pending: Option<InputEvent> = None;
+                while let Some(event) = next_coalesced_event(&mut rx, &mut pending) {
                     if let Err(err) = injector.apply(&event) {
                         tracing::warn!(error = %err, "输入事件注入失败");
                     }
@@ -374,10 +464,45 @@ mod tests {
     #[test]
     fn maps_physical_keys_symmetrically_regardless_of_shift_or_option() {
         assert_eq!(map_key("KeyA", "A", true), map_key("KeyA", "a", true));
-        assert_eq!(map_key("KeyC", "ç", true), Some(Key::Unicode('c')));
-        assert_eq!(map_key("Digit1", "!", true), Some(Key::Unicode('1')));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(map_key("KeyC", "ç", true), Some(Key::Other(0x08)));
+            assert_eq!(map_key("Digit1", "!", true), Some(Key::Other(0x12)));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(map_key("KeyC", "ç", true), Some(Key::Unicode('c')));
+            assert_eq!(map_key("Digit1", "!", true), Some(Key::Unicode('1')));
+        }
         assert!(matches!(map_key("ArrowUp", "ArrowUp", true), Some(Key::UpArrow)));
         assert!(matches!(map_key("Enter", "Enter", true), Some(Key::Return)));
+    }
+
+    #[test]
+    fn coalesces_consecutive_mouse_moves_before_button() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tx.try_send(InputEvent::MouseMove { x_ratio: 0.1, y_ratio: 0.1 }).unwrap();
+        tx.try_send(InputEvent::MouseMove { x_ratio: 0.2, y_ratio: 0.2 }).unwrap();
+        tx.try_send(InputEvent::MouseMove { x_ratio: 0.3, y_ratio: 0.4 }).unwrap();
+        tx.try_send(InputEvent::MouseButton {
+            button: MouseBtn::Left,
+            down: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        let mut pending = None;
+        let first = next_coalesced_event(&mut rx, &mut pending).unwrap();
+        assert_eq!(first, InputEvent::MouseMove { x_ratio: 0.3, y_ratio: 0.4 });
+        let second = next_coalesced_event(&mut rx, &mut pending).unwrap();
+        assert_eq!(
+            second,
+            InputEvent::MouseButton {
+                button: MouseBtn::Left,
+                down: true,
+            }
+        );
+        assert!(next_coalesced_event(&mut rx, &mut pending).is_none());
     }
 
     #[test]

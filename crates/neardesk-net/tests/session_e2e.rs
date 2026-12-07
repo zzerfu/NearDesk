@@ -256,3 +256,43 @@ async fn rejects_mismatched_protocol_version() {
     }
     server.stop();
 }
+
+#[tokio::test]
+async fn frame_ack_flow_control_keeps_stream_flowing() {
+    let (server, port, _events) = start_host("").await;
+    let mut client = connect(port).await;
+
+    send_json(
+        &mut client,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "ack-test".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        next_control(&mut client, Duration::from_secs(3)).await,
+        ControlMessage::Welcome { .. }
+    ));
+
+    let mut prev_seq = 0u32;
+    for _ in 0..4 {
+        let frame = next_binary(&mut client, Duration::from_secs(5)).await;
+        let header = FrameHeader::from_bytes(&frame[..FRAME_HEADER_LEN]).expect("帧头解析失败");
+        assert!(header.sequence > prev_seq);
+        prev_seq = header.sequence;
+        send_json(
+            &mut client,
+            &ControlMessage::FrameAck {
+                sequence: header.sequence,
+            },
+        )
+        .await;
+    }
+
+    drop(client);
+    server.stop();
+}

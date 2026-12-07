@@ -27,7 +27,7 @@ pub use neardesk_net as net;
 pub use neardesk_protocol as protocol;
 
 fn default_bitrate_kbps() -> u32 {
-    8000
+    20_000
 }
 
 /// 被控端启动参数（对应前端「本机被控」面板）。
@@ -60,9 +60,9 @@ impl Default for HostConfig {
         Self {
             port: CONTROL_PORT,
             display_id: None,
-            fps: 30,
-            max_width: 1600,
-            jpeg_quality: 72,
+            fps: 60,
+            max_width: 2560,
+            jpeg_quality: 78,
             bitrate_kbps: default_bitrate_kbps(),
             codec: codec::VideoCodecPreference::Auto,
             token: String::new(),

@@ -6,94 +6,148 @@
     <title>NearDesk</title>
   </head>
   <body>
-    <div class="app">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-mark">◈</span>
-          <span class="brand-name">NearDesk</span>
-          <span class="brand-sub">局域网直连远程桌面</span>
+    <div id="app" class="app">
+      <header class="titlebar" id="titlebar">
+        <div class="titlebar-left">
+          <div id="winControlsMac" class="mac-controls hidden" aria-label="窗口控制">
+            <button id="btnMacClose" class="mac-dot close" type="button" title="关闭" aria-label="关闭窗口">
+              <svg viewBox="0 0 12 12"><path d="M3.5 3.5l5 5m0-5l-5 5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+            </button>
+            <button id="btnMacMin" class="mac-dot min" type="button" title="最小化" aria-label="最小化窗口">
+              <svg viewBox="0 0 12 12"><path d="M2.8 6h6.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>
+            </button>
+            <button id="btnMacMax" class="mac-dot max" type="button" title="缩放" aria-label="最大化或还原窗口">
+              <svg viewBox="0 0 12 12"><path d="M3.5 4.8L6 2.5l2.5 2.3M3.5 7.2L6 9.5l2.5-2.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
+            </button>
+          </div>
+          <div class="brand" data-tauri-drag-region>
+            <svg class="brand-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="2" y="3" width="11" height="8" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M7 11v3M5 14h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              <rect x="8.5" y="7.5" width="9.5" height="7" rx="1.4" fill="#16171b" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M13.25 14.5V17M11.5 17h3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span class="brand-name" data-tauri-drag-region>NearDesk</span>
+          </div>
         </div>
-        <div class="topbar-actions">
+
+        <div class="titlebar-drag" data-tauri-drag-region></div>
+
+        <div class="titlebar-right">
           <span id="netBadge" class="badge">未启动</span>
-          <button id="btnSettings" class="btn ghost" type="button">设置</button>
+          <button id="btnSettings" class="icon-btn" type="button" title="设置" aria-label="打开设置">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="10" cy="10" r="2.6"/>
+              <path d="M16.2 12.1a1.3 1.3 0 0 0 .26 1.43l.05.05a1.58 1.58 0 1 1-2.23 2.23l-.05-.05a1.3 1.3 0 0 0-1.43-.26 1.3 1.3 0 0 0-.79 1.19v.14a1.58 1.58 0 1 1-3.16 0v-.07a1.3 1.3 0 0 0-.85-1.19 1.3 1.3 0 0 0-1.43.26l-.05.05a1.58 1.58 0 1 1-2.23-2.23l.05-.05a1.3 1.3 0 0 0 .26-1.43 1.3 1.3 0 0 0-1.19-.79h-.14a1.58 1.58 0 1 1 0-3.16h.07a1.3 1.3 0 0 0 1.19-.85 1.3 1.3 0 0 0-.26-1.43l-.05-.05a1.58 1.58 0 1 1 2.23-2.23l.05.05a1.3 1.3 0 0 0 1.43.26h.06a1.3 1.3 0 0 0 .79-1.19v-.14a1.58 1.58 0 1 1 3.16 0v.07a1.3 1.3 0 0 0 .79 1.19 1.3 1.3 0 0 0 1.43-.26l.05-.05a1.58 1.58 0 1 1 2.23 2.23l-.05.05a1.3 1.3 0 0 0-.26 1.43v.06a1.3 1.3 0 0 0 1.19.79h.14a1.58 1.58 0 1 1 0 3.16h-.07a1.3 1.3 0 0 0-1.19.79Z"/>
+            </svg>
+          </button>
+
+          <div id="winControlsWin" class="win-controls hidden" aria-label="窗口控制">
+            <button id="btnWinMin" class="win-btn" type="button" title="最小化" aria-label="最小化窗口">
+              <svg viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.2"/></svg>
+            </button>
+            <button id="btnWinMax" class="win-btn" type="button" title="最大化" aria-label="最大化或还原窗口">
+              <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+            </button>
+            <button id="btnWinClose" class="win-btn close" type="button" title="关闭" aria-label="关闭窗口">
+              <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
         </div>
       </header>
 
-      <main class="layout">
-        <aside class="sidebar">
-          <section class="panel">
-            <div class="panel-head">
+      <main class="workbench" id="workbench">
+        <aside class="rail">
+          <section class="rail-section">
+            <div class="section-head">
               <h2>本机被控</h2>
-              <label class="switch">
+              <label class="switch" aria-label="开启或关闭本机被控服务">
                 <input id="toggleHost" type="checkbox" />
                 <span class="slider"></span>
               </label>
             </div>
-            <p id="hostState" class="muted">被控服务已关闭，打开开关即可让同网段设备连接本机。</p>
+            <p id="hostState" class="status-line">被控服务已关闭</p>
+
+            <button id="hostAddressBtn" class="address-box" type="button" title="点击复制本机地址" disabled>
+              <span id="hostAddress" class="address-text">—</span>
+              <svg class="copy-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
+                <path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"/>
+              </svg>
+            </button>
+
             <dl class="kv">
-              <div><dt>本机地址</dt><dd id="hostAddress">—</dd></div>
-              <div><dt>端口</dt><dd id="hostPort">9527</dd></div>
               <div><dt>编码器</dt><dd id="hostEncoder">检测中…</dd></div>
-              <div><dt>连接密码</dt><dd id="hostToken">未设置</dd></div>
               <div><dt>采集画面</dt><dd id="hostScreen">—</dd></div>
+              <div><dt>端口</dt><dd id="hostPort">9527</dd></div>
+              <div><dt>密码</dt><dd id="hostToken">未设置</dd></div>
             </dl>
+
             <p id="permissionHint" class="hint hidden">
               首次被控需要系统授权：<a id="linkScreen" href="#">录屏权限</a> · <a id="linkAccess" href="#">辅助功能</a>
             </p>
           </section>
 
-          <section class="panel">
-            <div class="panel-head">
-              <h2>局域网设备</h2>
-              <button id="btnScan" class="btn mini" type="button">刷新</button>
+          <section class="rail-section">
+            <div class="section-head">
+              <h2>直连设备</h2>
             </div>
-            <div id="peerList" class="peer-list">
-              <p class="empty">点击「刷新」发现同网段已开启被控的 NearDesk。</p>
-            </div>
-          </section>
-
-          <section class="panel">
-            <h2>通过 IP 直连</h2>
             <div class="connect-form">
               <input id="inputAddress" type="text" placeholder="192.168.1.20:9527" autocomplete="off" />
-              <input id="inputToken" type="password" placeholder="连接密码（没有就留空）" autocomplete="off" />
+              <input id="inputToken" type="password" placeholder="连接密码（可选）" autocomplete="off" />
               <button id="btnConnect" class="btn primary" type="button">连接</button>
             </div>
           </section>
+
+          <footer class="rail-foot">
+            <span>全屏快捷键 <kbd>⌘</kbd>/<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd></span>
+          </footer>
         </aside>
 
-        <section class="stage">
-          <div id="welcome" class="welcome">
-            <div class="welcome-mark">◈</div>
-            <h1>把另一台电脑搬到这个窗口里</h1>
-            <p>
-              NearDesk 只在局域网内直连，没有中转服务器，画面和键鼠数据不出内网。<br />
-              左侧开启「本机被控」，或在设备列表里挑一台在线设备开始控制。
-            </p>
-            <ul class="tips">
-              <li><strong>macOS 被控</strong>：需要「录屏与系统录音」和「辅助功能」权限。</li>
-              <li><strong>Windows 被控</strong>：首次启动请允许防火墙放行 9527（TCP）与 9528（UDP）。</li>
-              <li><strong>主控快捷操作</strong>：连接后按 <kbd>⌘</kbd>/<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd> 切换全屏。</li>
-            </ul>
+        <section class="workspace">
+          <div id="welcome" class="lobby">
+            <div class="lobby-head">
+              <div class="lobby-title">
+                <h1>局域网设备</h1>
+                <span id="peerCount" class="count-pill">0 台在线</span>
+              </div>
+              <button id="btnScan" class="btn" type="button">
+                <svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/>
+                  <path d="M13.5 2.5v2.7h-2.7"/>
+                </svg>
+                <span id="btnScanText">刷新列表</span>
+              </button>
+            </div>
+            <div id="peerList" class="peer-grid">
+              <div class="empty">点击「刷新列表」发现同网段内开启了 NearDesk 的设备，或在左侧通过 IP 直连。</div>
+            </div>
           </div>
 
           <div id="viewer" class="viewer hidden">
             <canvas id="screen" tabindex="0"></canvas>
             <div class="hud" id="hud">
-              <span id="hudPeer">—</span>
               <span class="dot"></span>
+              <span id="hudPeer" class="hud-peer">—</span>
+              <span class="hud-sep"></span>
               <span id="hudCodec">—</span>
               <span id="hudFps">0 fps</span>
               <span id="hudKbps">0 kbps</span>
               <span id="hudLatency">— ms</span>
               <span id="hudResolution">—</span>
+              <span class="hud-sep"></span>
+              <div class="hud-actions">
+                <button id="btnKeyframe" class="hud-btn" type="button">刷新画面</button>
+                <button id="btnTextToggle" class="hud-btn" type="button">输入文本</button>
+                <button id="btnFullscreen" class="hud-btn" type="button">全屏</button>
+                <button id="btnDisconnect" class="hud-btn danger" type="button">断开</button>
+              </div>
             </div>
-            <div class="viewer-bar">
-              <button id="btnKeyframe" class="btn mini" type="button">刷新画面</button>
-              <button id="btnFullscreen" class="btn mini" type="button">全屏</button>
+
+            <div id="textPopover" class="text-popover hidden">
               <input id="inputText" class="text-send" type="text" placeholder="输入文字后回车发送到被控端" />
-              <button id="btnDisconnect" class="btn mini danger" type="button">断开</button>
             </div>
+
             <div id="overlay" class="overlay hidden">
               <div class="spinner"></div>
               <p id="overlayText">正在连接…</p>
@@ -105,43 +159,95 @@
 
     <dialog id="settingsDialog" class="dialog">
       <form id="settingsForm" method="dialog">
-        <h2>被控端设置</h2>
-        <div class="grid-2">
-          <label>视频编码
-            <select id="setCodec">
-              <option value="auto">自动（优先硬件 H.264）</option>
-              <option value="h264">优先 H.264</option>
-              <option value="jpeg">仅软件 JPEG</option>
-            </select>
-          </label>
-          <label>H.264 码率（Mbps）
-            <input id="setBitrate" type="number" min="1" max="50" step="1" />
-          </label>
-          <label>帧率上限
-            <input id="setFps" type="number" min="1" max="60" step="1" />
-          </label>
-          <label>画面宽度上限
-            <input id="setWidth" type="number" min="320" max="3840" step="16" />
-          </label>
-          <label>JPEG 质量（回落时使用）
-            <input id="setQuality" type="number" min="20" max="95" step="1" />
-          </label>
-          <label>控制端口
-            <input id="setPort" type="number" min="1024" max="65535" step="1" />
-          </label>
-          <label>共享显示器
-            <select id="setDisplay"></select>
-          </label>
-          <label>连接密码
-            <input id="setToken" type="password" placeholder="留空表示免密码" autocomplete="off" />
-          </label>
+        <div class="dialog-head">
+          <h2>被控端设置</h2>
+          <button id="btnSettingsClose" class="icon-btn small" type="button" aria-label="关闭设置">
+            <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          </button>
         </div>
-        <label class="check"><input id="setSwap" type="checkbox" /> 互换 ⌘ / Ctrl（mac 控制 Windows 时建议开启）</label>
-        <label class="check"><input id="setAllowInput" type="checkbox" /> 允许主控端操作本机键鼠</label>
-        <label class="check"><input id="setAutoStart" type="checkbox" /> 启动 NearDesk 时自动开启被控服务</label>
+
+        <div class="settings-body">
+          <div class="settings-group">
+            <div class="group-label">画质与传输</div>
+            <label class="field">
+              <span class="field-label">视频编码</span>
+              <select id="setCodec">
+                <option value="auto">自动（优先硬件 H.264）</option>
+                <option value="h264">优先 H.264</option>
+                <option value="jpeg">仅软件 JPEG</option>
+              </select>
+            </label>
+
+            <div class="slider-grid">
+              <label class="slider-field">
+                <div class="slider-top">
+                  <span>H.264 目标码率</span>
+                  <span id="valBitrate" class="slider-val">20 Mbps</span>
+                </div>
+                <input id="setBitrate" class="range-input" type="range" min="2" max="100" step="2" />
+                <div class="slider-scale"><span>2 Mbps</span><span>100 Mbps</span></div>
+              </label>
+
+              <label class="slider-field">
+                <div class="slider-top">
+                  <span>采集帧率上限</span>
+                  <span id="valFps" class="slider-val">60 fps</span>
+                </div>
+                <input id="setFps" class="range-input" type="range" min="15" max="60" step="5" />
+                <div class="slider-scale"><span>15 fps</span><span>60 fps</span></div>
+              </label>
+
+              <label class="slider-field">
+                <div class="slider-top">
+                  <span>画面最大宽度</span>
+                  <span id="valWidth" class="slider-val">2560 px</span>
+                </div>
+                <input id="setWidth" class="range-input" type="range" min="640" max="3840" step="64" />
+                <div class="slider-scale"><span>640 px</span><span>3840 px</span></div>
+              </label>
+
+              <label class="slider-field">
+                <div class="slider-top">
+                  <span>JPEG 质量（回落时）</span>
+                  <span id="valQuality" class="slider-val">78%</span>
+                </div>
+                <input id="setQuality" class="range-input" type="range" min="30" max="95" step="1" />
+                <div class="slider-scale"><span>30%</span><span>95%</span></div>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <div class="group-label">网络与显示</div>
+            <div class="grid-3">
+              <label class="field">
+                <span class="field-label">共享显示器</span>
+                <select id="setDisplay"></select>
+              </label>
+              <label class="field">
+                <span class="field-label">控制端口</span>
+                <input id="setPort" type="number" min="1024" max="65535" step="1" />
+              </label>
+              <label class="field">
+                <span class="field-label">连接密码</span>
+                <input id="setToken" type="password" placeholder="留空表示免密码" autocomplete="off" />
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-group">
+            <div class="group-label">控制选项</div>
+            <div class="check-list">
+              <label class="check"><input id="setSwap" type="checkbox" /> 互换 ⌘ / Ctrl（mac 控制 Windows 时建议开启）</label>
+              <label class="check"><input id="setAllowInput" type="checkbox" /> 允许主控端操作本机键鼠</label>
+              <label class="check"><input id="setAutoStart" type="checkbox" /> 启动 NearDesk 时自动开启被控服务</label>
+            </div>
+          </div>
+        </div>
+
         <div class="dialog-actions">
           <button id="btnSettingsCancel" class="btn ghost" type="button">取消</button>
-          <button id="btnSettingsSave" class="btn primary" type="submit">保存</button>
+          <button id="btnSettingsSave" class="btn primary" type="submit">保存设置</button>
         </div>
       </form>
     </dialog>

@@ -64,7 +64,7 @@ function rejectText(reason: string): string {
 export class StreamClient {
   private socket: WebSocket | null = null;
   private handlers: StreamHandlers;
-  private pendingJpegFrame: ArrayBuffer | null = null;
+  private pendingJpegFrame: { buffer: ArrayBuffer; sequence: number } | null = null;
   private decodingJpeg = false;
   private h264Decoder: H264WebCodecsDecoder | null = null;
   private pingTimer: number | null = null;
@@ -144,6 +144,12 @@ export class StreamClient {
 
   requestKeyframe(): void {
     this.sendJson({ t: "request_keyframe" });
+  }
+
+  private sendFrameAck(sequence: number): void {
+    if (sequence > 0) {
+      this.sendJson({ t: "frame_ack", sequence });
+    }
   }
 
   sendText(content: string): void {
@@ -259,6 +265,9 @@ export class StreamClient {
       onNeedKeyframe: () => {
         this.requestKeyframe();
       },
+      onAck: (sequence: number) => {
+        this.sendFrameAck(sequence);
+      },
     });
   }
 
@@ -277,6 +286,7 @@ export class StreamClient {
     if (view.getUint16(2) !== PROTOCOL_VERSION) return;
 
     const format = view.getUint8(4);
+    const sequence = view.getUint32(16, false);
     if (format === FORMAT_H264) {
       if (!this.h264Decoder) {
         this.initH264Decoder();
@@ -284,25 +294,28 @@ export class StreamClient {
       const keyframe = (view.getUint8(5) & 0b1) === 1;
       const ptsMs = Number(view.getBigUint64(20, false));
       const payload = new Uint8Array(buffer, FRAME_HEADER_LEN);
-      this.h264Decoder?.decode(payload, ptsMs, keyframe);
+      this.h264Decoder?.decode(payload, ptsMs, keyframe, sequence);
       return;
     }
 
     if (format === FORMAT_JPEG) {
-      this.queueJpegFrame(buffer);
+      this.queueJpegFrame(buffer, sequence);
     }
   }
 
   /** JPEG 模式下只保留最新一帧，解码跟不上时丢旧帧，宁可降低帧率也不要积压延迟。 */
-  private queueJpegFrame(buffer: ArrayBuffer): void {
+  private queueJpegFrame(buffer: ArrayBuffer, sequence: number): void {
     if (this.decodingJpeg) {
-      this.pendingJpegFrame = buffer;
+      if (this.pendingJpegFrame) {
+        this.sendFrameAck(this.pendingJpegFrame.sequence);
+      }
+      this.pendingJpegFrame = { buffer, sequence };
       return;
     }
-    void this.decodeJpeg(buffer);
+    void this.decodeJpeg(buffer, sequence);
   }
 
-  private async decodeJpeg(buffer: ArrayBuffer): Promise<void> {
+  private async decodeJpeg(buffer: ArrayBuffer, sequence: number): Promise<void> {
     this.decodingJpeg = true;
     try {
       const view = new DataView(buffer);
@@ -320,10 +333,11 @@ export class StreamClient {
       }
       this.handlers.onFrame?.({ source: bitmap, width, height, keyframe });
     } finally {
+      this.sendFrameAck(sequence);
       this.decodingJpeg = false;
       const next = this.pendingJpegFrame;
       this.pendingJpegFrame = null;
-      if (next) void this.decodeJpeg(next);
+      if (next) void this.decodeJpeg(next.buffer, next.sequence);
     }
   }
 

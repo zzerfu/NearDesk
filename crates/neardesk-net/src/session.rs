@@ -15,8 +15,8 @@
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use neardesk_capture::{FrameSource, XcapSource};
-use neardesk_codec::{select_encoder, EncoderConfig, VideoEncoder};
+use neardesk_capture::{CaptureOptions, FrameSource, RawFrame, XcapSource};
+use neardesk_codec::{select_encoder, EncodedFrame, EncoderConfig, VideoEncoder};
 use neardesk_input::InputPump;
 use neardesk_protocol::{
     check_frame_size, ControlMessage, FrameHeader, InputEvent, PeerInfo, RejectReason, ScreenInfo,
@@ -24,8 +24,8 @@ use neardesk_protocol::{
 };
 use serde::Serialize;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -33,11 +33,12 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
 /// 采集源工厂。默认用真实屏幕，测试可替换成 [`neardesk_capture::MockFrameSource`]。
-pub type SourceFactory = Arc<dyn Fn(Option<u32>) -> Result<Box<dyn FrameSource>> + Send + Sync>;
+pub type SourceFactory =
+    Arc<dyn Fn(CaptureOptions) -> Result<Box<dyn FrameSource>> + Send + Sync>;
 
 /// 默认采集源：真实显示器。
 pub fn default_source_factory() -> SourceFactory {
-    Arc::new(|display_id| Ok(Box::new(XcapSource::new(display_id)?) as Box<dyn FrameSource>))
+    Arc::new(|opts| Ok(Box::new(XcapSource::with_options(opts)?) as Box<dyn FrameSource>))
 }
 
 /// 会话参数。
@@ -241,6 +242,95 @@ struct Counters {
     dropped: AtomicU64,
 }
 
+/// 基于主控端 `FrameAck` 的信用窗口流控，避免 TCP 发送缓冲膨胀堆积出数秒延迟。
+///
+/// 在收到首条 `FrameAck` 前保持未激活状态，确保向后兼容旧版主控端与集成测试。
+struct FlowControl {
+    enabled: AtomicBool,
+    acked_seq: AtomicU32,
+    notify_lock: Mutex<()>,
+    notify_cvar: Condvar,
+}
+
+impl FlowControl {
+    fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            acked_seq: AtomicU32::new(0),
+            notify_lock: Mutex::new(()),
+            notify_cvar: Condvar::new(),
+        }
+    }
+
+    #[allow(deprecated)]
+    fn ack(&self, seq: u32) {
+        if !self.enabled.swap(true, Ordering::AcqRel) {
+            self.acked_seq.store(seq, Ordering::Release);
+            self.notify_all();
+            return;
+        }
+        let updated = self.acked_seq.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let diff = seq.wrapping_sub(cur);
+            if diff > 0 && diff < u32::MAX / 2 {
+                Some(seq)
+            } else {
+                None
+            }
+        });
+        if updated.is_ok() {
+            self.notify_all();
+        }
+    }
+
+    fn notify_all(&self) {
+        let _guard = self.notify_lock.lock();
+        self.notify_cvar.notify_all();
+    }
+
+    fn is_congested(&self, last_sent_seq: u32, max_in_flight: u32) -> bool {
+        if last_sent_seq == 0 || !self.enabled.load(Ordering::Acquire) {
+            return false;
+        }
+        let acked = self.acked_seq.load(Ordering::Acquire);
+        last_sent_seq.wrapping_sub(acked) >= max_in_flight
+    }
+
+    /// 阻塞等待信用窗口释放或超时，收到 FrameAck / 关键帧请求 / 关停信号立即唤醒。
+    fn wait_for_credit(
+        &self,
+        last_sent_seq: u32,
+        last_sent_at: Instant,
+        max_in_flight: u32,
+        shutdown: &AtomicBool,
+        keyframe_request: &AtomicBool,
+        max_wait: Duration,
+    ) -> bool {
+        let mut waited = false;
+        let Ok(mut guard) = self.notify_lock.lock() else {
+            return false;
+        };
+        loop {
+            if shutdown.load(Ordering::SeqCst) || keyframe_request.load(Ordering::Acquire) {
+                break;
+            }
+            if !self.is_congested(last_sent_seq, max_in_flight) {
+                break;
+            }
+            let elapsed = last_sent_at.elapsed();
+            if elapsed >= max_wait {
+                break;
+            }
+            waited = true;
+            let remaining = (max_wait - elapsed).min(Duration::from_millis(25));
+            let Ok((next_guard, _)) = self.notify_cvar.wait_timeout(guard, remaining) else {
+                break;
+            };
+            guard = next_guard;
+        }
+        waited
+    }
+}
+
 async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
@@ -306,9 +396,14 @@ async fn run_session(
     }
 
     // ---- 准备采集源（可能触发 macOS 录屏权限提示） ----
+    let config = opts.encoder.clone().sanitized();
     let factory = opts.source_factory.clone();
-    let display_id = opts.display_id;
-    let source = match tokio::task::spawn_blocking(move || factory(display_id)).await {
+    let capture_opts = CaptureOptions {
+        display_id: opts.display_id,
+        fps: config.fps,
+        max_width: config.max_width,
+    };
+    let source = match tokio::task::spawn_blocking(move || factory(capture_opts)).await {
         Ok(Ok(source)) => source,
         Ok(Err(err)) => {
             send_reject(&mut sink, RejectReason::Unavailable).await;
@@ -330,7 +425,6 @@ async fn run_session(
     };
 
     // 在阻塞线程中完成硬件编码器选择/首次探测，避免阻塞 tokio 运行时。
-    let config = opts.encoder.clone().sanitized();
     let config_for_encoder = config.clone();
     let encoder = tokio::task::spawn_blocking(move || {
         select_encoder(config_for_encoder, &client_codecs)
@@ -366,8 +460,9 @@ async fn run_session(
     });
 
     // ---- 双通道分离：高优先级控制信令 + 浅缓冲视频流（防止缓冲膨胀） ----
+    let video_cap = if video_format == VideoFormat::H264 { 3 } else { 2 };
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
-    let (video_tx, video_rx) = mpsc::channel::<Message>(4);
+    let (video_tx, video_rx) = mpsc::channel::<Message>(video_cap);
     let (capture_done_tx, mut capture_done_rx) = oneshot::channel::<String>();
 
     let input = InputPump::spawn(screen, opts.swap_cmd_ctrl, opts.allow_input);
@@ -375,6 +470,7 @@ async fn run_session(
     let shutdown = Arc::new(AtomicBool::new(false));
     let keyframe_request = Arc::new(AtomicBool::new(true));
     let counters = Arc::new(Counters::default());
+    let flow = Arc::new(FlowControl::new());
 
     let mut writer = tokio::spawn(writer_loop(ctrl_rx, video_rx, sink));
     let mut reader = tokio::spawn(reader_loop(
@@ -382,6 +478,7 @@ async fn run_session(
         input_tx,
         ctrl_tx.clone(),
         keyframe_request.clone(),
+        flow.clone(),
         events.clone(),
     ));
 
@@ -393,6 +490,7 @@ async fn run_session(
         shutdown.clone(),
         keyframe_request.clone(),
         counters.clone(),
+        flow.clone(),
         events.clone(),
         capture_done_tx,
     );
@@ -433,6 +531,7 @@ async fn run_session(
     }
 
     shutdown.store(true, Ordering::SeqCst);
+    flow.notify_all();
     stats_task.abort();
     reader.abort();
     writer.abort();
@@ -512,6 +611,7 @@ async fn reader_loop(
     input_tx: mpsc::Sender<InputEvent>,
     ctrl_tx: mpsc::Sender<Message>,
     keyframe_request: Arc<AtomicBool>,
+    flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
 ) -> String {
     // 主控端每 3 秒发一次 Ping；45 秒收不到任何消息就认为对方已经掉线。
@@ -538,6 +638,9 @@ async fn reader_loop(
                     }
                     ControlMessage::RequestKeyframe => {
                         keyframe_request.store(true, Ordering::SeqCst);
+                    }
+                    ControlMessage::FrameAck { sequence } => {
+                        flow.ack(sequence);
                     }
                     ControlMessage::Ping { ts_ms } => {
                         let pong = ControlMessage::Pong { ts_ms };
@@ -580,6 +683,49 @@ impl Drop for CaptureExitGuard {
     }
 }
 
+fn dispatch_encoded_frame(
+    packet: EncodedFrame,
+    video_tx: &mpsc::Sender<Message>,
+    keyframe_request: &AtomicBool,
+    counters: &Counters,
+    last_sent_seq: &mut u32,
+    last_sent_at: &mut Instant,
+) {
+    let header = FrameHeader::new(
+        packet.format,
+        packet.keyframe,
+        packet.width,
+        packet.height,
+        packet.sequence,
+        packet.pts_ms,
+    );
+    let payload_len = packet.data.len();
+    if check_frame_size(payload_len).is_err() {
+        counters.dropped.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+
+    let mut buffer = Vec::with_capacity(FRAME_HEADER_LEN + payload_len);
+    buffer.extend_from_slice(&header.to_bytes());
+    buffer.extend_from_slice(&packet.data);
+    let len = buffer.len();
+    match video_tx.try_send(Message::Binary(buffer)) {
+        Ok(()) => {
+            counters.frames.fetch_add(1, Ordering::Relaxed);
+            counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
+            *last_sent_seq = packet.sequence;
+            *last_sent_at = Instant::now();
+        }
+        Err(_) => {
+            // 通道满时丢帧保低延迟；H.264 丢帧会破坏参考链，触发关键帧自愈。
+            counters.dropped.fetch_add(1, Ordering::Relaxed);
+            if packet.format == VideoFormat::H264 {
+                keyframe_request.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_capture(
     mut source: Box<dyn FrameSource>,
@@ -589,10 +735,12 @@ fn spawn_capture(
     shutdown: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
     counters: Arc<Counters>,
+    flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
     capture_done_tx: oneshot::Sender<String>,
 ) -> std::thread::JoinHandle<()> {
     let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+    let max_in_flight = if encoder.format() == VideoFormat::H264 { 4 } else { 3 };
 
     std::thread::Builder::new()
         .name("neardesk-capture".into())
@@ -602,51 +750,86 @@ fn spawn_capture(
                 reason: "画面采集已停止".to_string(),
             };
             let mut next_tick = Instant::now();
+            let mut last_sent_seq = 0u32;
+            let mut last_sent_at = Instant::now();
+            let mut last_frame: Option<RawFrame> = None;
+
             while !shutdown.load(Ordering::SeqCst) {
+                if flow.wait_for_credit(
+                    last_sent_seq,
+                    last_sent_at,
+                    max_in_flight,
+                    &shutdown,
+                    &keyframe_request,
+                    Duration::from_millis(250),
+                ) {
+                    next_tick = Instant::now();
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+
                 let force_keyframe = keyframe_request.swap(false, Ordering::SeqCst);
 
                 match source.next_frame() {
-                    Ok(frame) => match encoder.encode(&frame, force_keyframe) {
-                        Ok(Some(packet)) => {
-                            let header = FrameHeader::new(
-                                packet.format,
-                                packet.keyframe,
-                                packet.width,
-                                packet.height,
-                                packet.sequence,
-                                packet.pts_ms,
-                            );
-                            let payload_len = packet.data.len();
-                            if check_frame_size(payload_len).is_err() {
-                                counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    Ok(frame) => {
+                        let encoded = if !frame.unchanged && !frame.rgba.is_empty() {
+                            let res = encoder.encode(&frame, force_keyframe);
+                            last_frame = Some(frame);
+                            res
+                        } else if force_keyframe || encoder.needs_flush() {
+                            if let Some(cached) = last_frame.as_mut() {
+                                cached.pts_ms = frame.pts_ms;
+                                cached.unchanged = !force_keyframe;
+                                encoder.encode(cached, force_keyframe)
                             } else {
-                                let mut buffer = Vec::with_capacity(FRAME_HEADER_LEN + payload_len);
-                                buffer.extend_from_slice(&header.to_bytes());
-                                buffer.extend_from_slice(&packet.data);
-                                let len = buffer.len();
-                                match video_tx.try_send(Message::Binary(buffer)) {
-                                    Ok(()) => {
-                                        counters.frames.fetch_add(1, Ordering::Relaxed);
-                                        counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
-                                    }
-                                    Err(_) => {
-                                        // 通道满时丢帧保低延迟；H.264 丢帧会破坏参考链，触发关键帧自愈。
-                                        counters.dropped.fetch_add(1, Ordering::Relaxed);
-                                        if packet.format == VideoFormat::H264 {
-                                            keyframe_request.store(true, Ordering::SeqCst);
+                                Ok(None)
+                            }
+                        } else {
+                            Ok(None)
+                        };
+
+                        match encoded {
+                            Ok(maybe_packet) => {
+                                if let Some(packet) = maybe_packet {
+                                    dispatch_encoded_frame(
+                                        packet,
+                                        &video_tx,
+                                        &keyframe_request,
+                                        &counters,
+                                        &mut last_sent_seq,
+                                        &mut last_sent_at,
+                                    );
+                                }
+                                match encoder.drain_pending() {
+                                    Ok(extra) => {
+                                        for packet in extra {
+                                            dispatch_encoded_frame(
+                                                packet,
+                                                &video_tx,
+                                                &keyframe_request,
+                                                &counters,
+                                                &mut last_sent_seq,
+                                                &mut last_sent_at,
+                                            );
                                         }
+                                    }
+                                    Err(err) => {
+                                        let msg = format!("编码失败：{err:#}");
+                                        exit_guard.reason = msg.clone();
+                                        let _ = events.send(SessionEvent::Error { message: msg });
+                                        break;
                                     }
                                 }
                             }
+                            Err(err) => {
+                                let msg = format!("编码失败：{err:#}");
+                                exit_guard.reason = msg.clone();
+                                let _ = events.send(SessionEvent::Error { message: msg });
+                                break;
+                            }
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let msg = format!("编码失败：{err:#}");
-                            exit_guard.reason = msg.clone();
-                            let _ = events.send(SessionEvent::Error { message: msg });
-                            break;
-                        }
-                    },
+                    }
                     Err(err) => {
                         let msg = format!("采集失败：{err:#}");
                         exit_guard.reason = msg.clone();

@@ -5,6 +5,7 @@
  *   本机被控（Rust 引擎） ↔ 设备发现 ↔ 主控会话（WebSocket + WebCodecs / Canvas）
  */
 
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
 import {
   type AppInfo,
@@ -37,9 +38,20 @@ function el<T extends HTMLElement>(id: string): T {
 }
 
 const dom = {
+  app: el<HTMLDivElement>("app"),
+  titlebar: el<HTMLElement>("titlebar"),
+  winControlsMac: el<HTMLDivElement>("winControlsMac"),
+  btnMacClose: el<HTMLButtonElement>("btnMacClose"),
+  btnMacMin: el<HTMLButtonElement>("btnMacMin"),
+  btnMacMax: el<HTMLButtonElement>("btnMacMax"),
+  winControlsWin: el<HTMLDivElement>("winControlsWin"),
+  btnWinMin: el<HTMLButtonElement>("btnWinMin"),
+  btnWinMax: el<HTMLButtonElement>("btnWinMax"),
+  btnWinClose: el<HTMLButtonElement>("btnWinClose"),
   netBadge: el<HTMLSpanElement>("netBadge"),
   toggleHost: el<HTMLInputElement>("toggleHost"),
   hostState: el<HTMLParagraphElement>("hostState"),
+  hostAddressBtn: el<HTMLButtonElement>("hostAddressBtn"),
   hostAddress: el<HTMLElement>("hostAddress"),
   hostPort: el<HTMLElement>("hostPort"),
   hostEncoder: el<HTMLElement>("hostEncoder"),
@@ -48,8 +60,10 @@ const dom = {
   permissionHint: el<HTMLParagraphElement>("permissionHint"),
   linkScreen: el<HTMLAnchorElement>("linkScreen"),
   linkAccess: el<HTMLAnchorElement>("linkAccess"),
+  peerCount: el<HTMLSpanElement>("peerCount"),
   peerList: el<HTMLDivElement>("peerList"),
   btnScan: el<HTMLButtonElement>("btnScan"),
+  btnScanText: el<HTMLSpanElement>("btnScanText"),
   inputAddress: el<HTMLInputElement>("inputAddress"),
   inputToken: el<HTMLInputElement>("inputToken"),
   btnConnect: el<HTMLButtonElement>("btnConnect"),
@@ -63,6 +77,8 @@ const dom = {
   hudLatency: el<HTMLSpanElement>("hudLatency"),
   hudResolution: el<HTMLSpanElement>("hudResolution"),
   btnKeyframe: el<HTMLButtonElement>("btnKeyframe"),
+  btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
+  textPopover: el<HTMLDivElement>("textPopover"),
   btnFullscreen: el<HTMLButtonElement>("btnFullscreen"),
   inputText: el<HTMLInputElement>("inputText"),
   btnDisconnect: el<HTMLButtonElement>("btnDisconnect"),
@@ -71,12 +87,17 @@ const dom = {
   dialog: el<HTMLDialogElement>("settingsDialog"),
   form: el<HTMLFormElement>("settingsForm"),
   btnSettings: el<HTMLButtonElement>("btnSettings"),
+  btnSettingsClose: el<HTMLButtonElement>("btnSettingsClose"),
   btnSettingsCancel: el<HTMLButtonElement>("btnSettingsCancel"),
   setCodec: el<HTMLSelectElement>("setCodec"),
   setBitrate: el<HTMLInputElement>("setBitrate"),
+  valBitrate: el<HTMLSpanElement>("valBitrate"),
   setFps: el<HTMLInputElement>("setFps"),
+  valFps: el<HTMLSpanElement>("valFps"),
   setWidth: el<HTMLInputElement>("setWidth"),
+  valWidth: el<HTMLSpanElement>("valWidth"),
   setQuality: el<HTMLInputElement>("setQuality"),
+  valQuality: el<HTMLSpanElement>("valQuality"),
   setPort: el<HTMLInputElement>("setPort"),
   setDisplay: el<HTMLSelectElement>("setDisplay"),
   setToken: el<HTMLInputElement>("setToken"),
@@ -91,6 +112,8 @@ let snapshot: HostSnapshot | null = null;
 let peers: PeerView[] = [];
 let stream: StreamClient | null = null;
 let displays: DisplayDto[] = [];
+let canvasCtx: CanvasRenderingContext2D | null = null;
+let isFullscreenActive = false;
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -160,43 +183,53 @@ function renderHost(): void {
 
   if (running) {
     dom.hostState.textContent = snapshot?.connected
-      ? `正在被 ${snapshot.client ?? "其它设备"} 控制，画面与键鼠事件已接管。`
-      : "被控服务已开启，同网段设备可以搜索到本机并连接。";
+      ? `正在被 ${snapshot.client ?? "其它设备"} 控制`
+      : "被控服务已开启，等待连接";
   } else {
-    dom.hostState.textContent = "被控服务已关闭，打开开关即可让同网段设备连接本机。";
+    dom.hostState.textContent = "被控服务已关闭";
   }
 
-  const address = snapshot?.address ?? "—";
-  dom.hostAddress.textContent = running ? `ws://${address}:${snapshot?.port ?? settings.port}` : "—";
-  dom.hostPort.textContent = String(snapshot?.port ?? settings.port);
+  const address = snapshot?.address ?? null;
+  const port = snapshot?.port ?? settings.port;
+  dom.hostAddress.textContent = running && address ? `${address}:${port}` : "—";
+  dom.hostAddressBtn.disabled = !(running && address);
+  dom.hostPort.textContent = String(port);
   dom.hostEncoder.textContent =
     settings.codec === "jpeg"
       ? "JPEG（已强制）"
       : appInfo?.hw_encoder
         ? encoderLabel(appInfo.hw_encoder, "h264")
-        : "JPEG（未检测到 FFmpeg）";
+        : "JPEG（未检测到 H.264）";
   dom.hostToken.textContent = settings.token ? "已设置" : "未设置";
   const stats = snapshot?.stats;
   dom.hostScreen.textContent =
     running && stats && stats.screen_width > 0 ? `${stats.screen_width} × ${stats.screen_height}` : "—";
 
   const mac = (appInfo?.os ?? "") === "macos";
-  dom.permissionHint.classList.toggle("hidden", !(mac && running));
+  const missingScreenPerm = mac && appInfo !== null && !appInfo.screen_capture_granted;
+  dom.permissionHint.classList.toggle("hidden", !(mac && (running || missingScreenPerm)));
+  if (dom.permissionHint.firstChild?.nodeType === Node.TEXT_NODE) {
+    dom.permissionHint.firstChild.textContent = missingScreenPerm
+      ? "未授予录屏权限（仅能看到 NearDesk 自身窗口），请授权后重启应用："
+      : "首次被控需要系统授权：";
+  }
   dom.toggleHost.disabled = !isTauri;
   if (!isTauri) {
-    dom.hostState.textContent = "当前是浏览器预览模式，被控功能需要在 Tauri 桌面窗口中运行。";
+    dom.hostState.textContent = "浏览器预览模式，请在 Tauri 窗口中运行被控";
   }
 }
 
 function renderPeers(): void {
   dom.peerList.replaceChildren();
+  const onlineCount = peers.filter((p) => p.serving).length;
+  dom.peerCount.textContent = `${onlineCount} 台在线`;
 
   if (peers.length === 0) {
-    const empty = document.createElement("p");
+    const empty = document.createElement("div");
     empty.className = "empty";
     empty.textContent = isTauri
-      ? "没有发现设备。确认对方已开启被控，并与本机在同一网段。"
-      : "浏览器预览模式不支持设备发现，可以直接填 IP 连接测试。";
+      ? "没有发现设备。确认对方已开启被控，并与本机在同一局域网。"
+      : "浏览器预览模式不支持 UDP 发现，可在左侧通过 IP 直连测试。";
     dom.peerList.appendChild(empty);
     return;
   }
@@ -282,6 +315,7 @@ function hideOverlay(): void {
 function enterViewer(peerName: string): void {
   dom.welcome.classList.add("hidden");
   dom.viewer.classList.remove("hidden");
+  dom.textPopover.classList.add("hidden");
   dom.hudPeer.textContent = peerName;
   dom.hudCodec.textContent = "—";
   dom.hudFps.textContent = "0 fps";
@@ -291,14 +325,15 @@ function enterViewer(peerName: string): void {
 }
 
 function leaveViewer(): void {
+  void exitFullscreenIfNeeded();
   dom.viewer.classList.add("hidden");
+  dom.textPopover.classList.add("hidden");
   dom.welcome.classList.remove("hidden");
   hideOverlay();
   const canvas = dom.canvas;
   canvas.width = 0;
   canvas.height = 0;
-  const ctx = canvas.getContext("2d");
-  ctx?.clearRect(0, 0, canvas.width, canvas.height);
+  canvasCtx?.clearRect(0, 0, canvas.width, canvas.height);
 }
 
 async function connectTo(address: string, port: number, token: string, name: string): Promise<void> {
@@ -317,14 +352,16 @@ async function connectTo(address: string, port: number, token: string, name: str
       dom.hudPeer.textContent = info.host;
       dom.hudCodec.textContent = encoderLabel(info.encoder, info.format);
       dom.hudResolution.textContent = `${info.screen.width} × ${info.screen.height}`;
-      client.requestKeyframe();
     },
     onFrame: ({ source, width, height }) => {
       drawFrame(source, width, height);
     },
     onStats: (stats) => {
       dom.hudFps.textContent = `${Math.round(stats.fps)} fps`;
-      dom.hudKbps.textContent = `${Math.round(stats.kbps)} kbps`;
+      dom.hudKbps.textContent =
+        stats.kbps >= 1000
+          ? `${(stats.kbps / 1000).toFixed(1)} Mbps`
+          : `${Math.round(stats.kbps)} kbps`;
     },
     onLatency: (ms) => {
       dom.hudLatency.textContent = `${ms} ms`;
@@ -364,9 +401,9 @@ function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: numb
       canvas.width = width;
       canvas.height = height;
     }
-    const ctx = canvas.getContext("2d");
-    if (ctx && canvas.width > 0 && canvas.height > 0) {
-      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    canvasCtx ??= canvas.getContext("2d", { alpha: false, desynchronized: true });
+    if (canvasCtx && canvas.width > 0 && canvas.height > 0) {
+      canvasCtx.drawImage(source, 0, 0, canvas.width, canvas.height);
     }
   } finally {
     source.close();
@@ -531,16 +568,97 @@ function bindInputHandlers(): void {
   });
 }
 
-async function toggleFullscreen(): Promise<void> {
+function setFullscreenUi(active: boolean): void {
+  isFullscreenActive = active;
+  dom.app.classList.toggle("is-fullscreen", active);
+  dom.btnFullscreen.textContent = active ? "退出全屏" : "全屏";
+}
+
+async function exitFullscreenIfNeeded(): Promise<void> {
   try {
     if (document.fullscreenElement) {
       await document.exitFullscreen();
+    }
+  } catch {
+    /* 忽略 DOM 退出异常 */
+  }
+  if (isTauri) {
+    try {
+      const win = getCurrentWindow();
+      if (await win.isFullscreen()) {
+        await win.setFullscreen(false);
+      }
+    } catch {
+      /* 忽略窗口全屏退出异常 */
+    }
+  }
+  setFullscreenUi(false);
+}
+
+async function toggleFullscreen(): Promise<void> {
+  if (isTauri) {
+    try {
+      const win = getCurrentWindow();
+      const next = !(await win.isFullscreen());
+      await win.setFullscreen(next);
+      setFullscreenUi(next);
+      return;
+    } catch {
+      /* 回退到 DOM 全屏 */
+    }
+  }
+
+  try {
+    if (document.fullscreenElement) {
+      await document.exitFullscreen();
+      setFullscreenUi(false);
     } else {
       await dom.viewer.requestFullscreen();
+      setFullscreenUi(true);
     }
   } catch {
     toast("当前窗口不支持全屏切换", "error");
   }
+}
+
+/* ----------------------------------------------------------- 窗口控制栏 */
+
+function showWindowControls(osName: string): void {
+  if (!isTauri) return;
+  const isMac = osName === "macos";
+  dom.winControlsMac.classList.toggle("hidden", !isMac);
+  dom.winControlsWin.classList.toggle("hidden", isMac);
+}
+
+function bindWindowControls(): void {
+  if (!isTauri) return;
+  const initialOs = /mac/i.test(navigator.userAgent) ? "macos" : "windows";
+  showWindowControls(initialOs);
+
+  const win = getCurrentWindow();
+  const minimize = (): void => {
+    void win.minimize();
+  };
+  const toggleMaximize = (): void => {
+    void win.toggleMaximize();
+  };
+  const close = (): void => {
+    void win.close();
+  };
+
+  dom.btnMacMin.addEventListener("click", minimize);
+  dom.btnMacMax.addEventListener("click", toggleMaximize);
+  dom.btnMacClose.addEventListener("click", close);
+
+  dom.btnWinMin.addEventListener("click", minimize);
+  dom.btnWinMax.addEventListener("click", toggleMaximize);
+  dom.btnWinClose.addEventListener("click", close);
+
+  dom.titlebar.addEventListener("dblclick", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!target || target.closest("button, input, select, a")) return;
+    void win.toggleMaximize();
+  });
 }
 
 /* ------------------------------------------------------------- 被控开关 */
@@ -567,12 +685,33 @@ async function toggleHost(enabled: boolean): Promise<void> {
 
 /* ---------------------------------------------------------------- 设置 */
 
+function syncSlider(
+  input: HTMLInputElement,
+  label: HTMLElement,
+  format: (value: number) => string,
+): void {
+  const min = Number(input.min || "0");
+  const max = Number(input.max || "100");
+  const val = Number(input.value || min);
+  const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+  input.style.setProperty("--pct", `${Math.min(100, Math.max(0, pct))}%`);
+  label.textContent = format(val);
+}
+
+function syncAllSliders(): void {
+  syncSlider(dom.setBitrate, dom.valBitrate, (v) => `${v} Mbps`);
+  syncSlider(dom.setFps, dom.valFps, (v) => `${v} fps`);
+  syncSlider(dom.setWidth, dom.valWidth, (v) => `${v} px`);
+  syncSlider(dom.setQuality, dom.valQuality, (v) => `${v}%`);
+}
+
 async function openSettings(): Promise<void> {
   dom.setCodec.value = settings.codec;
-  dom.setBitrate.value = String(Math.round(settings.bitrate_kbps / 1000));
-  dom.setFps.value = String(settings.fps);
-  dom.setWidth.value = String(settings.max_width);
-  dom.setQuality.value = String(settings.jpeg_quality);
+  dom.setBitrate.value = String(clampNumber(String(Math.round(settings.bitrate_kbps / 1000)), 20, 2, 100));
+  dom.setFps.value = String(clampNumber(String(settings.fps), 60, 15, 60));
+  dom.setWidth.value = String(clampNumber(String(settings.max_width), 2560, 640, 3840));
+  dom.setQuality.value = String(clampNumber(String(settings.jpeg_quality), 78, 30, 95));
+  syncAllSliders();
   dom.setPort.value = String(settings.port);
   dom.setToken.value = settings.token;
   dom.setSwap.checked = settings.swap_cmd_ctrl;
@@ -617,16 +756,16 @@ async function saveSettingsFromForm(): Promise<void> {
   const bitrateMbps = clampNumber(
     dom.setBitrate.value,
     Math.round(settings.bitrate_kbps / 1000),
-    1,
-    50,
+    2,
+    100,
   );
   settings = {
     codec: parseCodecPreference(dom.setCodec.value),
     bitrate_kbps: bitrateMbps * 1000,
     port: clampNumber(dom.setPort.value, settings.port, 1024, 65535),
-    fps: clampNumber(dom.setFps.value, settings.fps, 1, 60),
-    max_width: clampNumber(dom.setWidth.value, settings.max_width, 320, 3840),
-    jpeg_quality: clampNumber(dom.setQuality.value, settings.jpeg_quality, 20, 95),
+    fps: clampNumber(dom.setFps.value, settings.fps, 15, 60),
+    max_width: clampNumber(dom.setWidth.value, settings.max_width, 640, 3840),
+    jpeg_quality: clampNumber(dom.setQuality.value, settings.jpeg_quality, 30, 95),
     token: dom.setToken.value.trim(),
     swap_cmd_ctrl: dom.setSwap.checked,
     allow_input: dom.setAllowInput.checked,
@@ -662,6 +801,7 @@ async function saveSettingsFromForm(): Promise<void> {
 /* -------------------------------------------------------------- 启动 */
 
 async function bootstrap(): Promise<void> {
+  bindWindowControls();
   bindInputHandlers();
 
   dom.btnScan.addEventListener("click", () => void refreshPeers());
@@ -675,10 +815,40 @@ async function bootstrap(): Promise<void> {
   });
   dom.btnDisconnect.addEventListener("click", () => disconnect());
   dom.btnKeyframe.addEventListener("click", () => stream?.requestKeyframe());
+  dom.btnTextToggle.addEventListener("click", () => {
+    const hidden = dom.textPopover.classList.toggle("hidden");
+    if (!hidden) dom.inputText.focus();
+  });
   dom.btnFullscreen.addEventListener("click", () => void toggleFullscreen());
+  document.addEventListener("fullscreenchange", () => {
+    if (!isTauri) {
+      setFullscreenUi(Boolean(document.fullscreenElement));
+    }
+  });
+  dom.hostAddressBtn.addEventListener("click", () => {
+    const text = dom.hostAddress.textContent;
+    if (!text || text === "—") return;
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => toast(`已复制 ${text}`))
+      .catch(() => toast("无法访问剪贴板", "error"));
+  });
   dom.toggleHost.addEventListener("change", () => void toggleHost(dom.toggleHost.checked));
   dom.btnSettings.addEventListener("click", () => void openSettings());
+  dom.btnSettingsClose.addEventListener("click", () => dom.dialog.close());
   dom.btnSettingsCancel.addEventListener("click", () => dom.dialog.close());
+  dom.setBitrate.addEventListener("input", () =>
+    syncSlider(dom.setBitrate, dom.valBitrate, (v) => `${v} Mbps`),
+  );
+  dom.setFps.addEventListener("input", () =>
+    syncSlider(dom.setFps, dom.valFps, (v) => `${v} fps`),
+  );
+  dom.setWidth.addEventListener("input", () =>
+    syncSlider(dom.setWidth, dom.valWidth, (v) => `${v} px`),
+  );
+  dom.setQuality.addEventListener("input", () =>
+    syncSlider(dom.setQuality, dom.valQuality, (v) => `${v}%`),
+  );
   dom.form.addEventListener("submit", (event) => {
     event.preventDefault();
     void saveSettingsFromForm();
@@ -696,6 +866,7 @@ async function bootstrap(): Promise<void> {
     const [info, loaded] = await Promise.all([getAppInfo(), loadSettings()]);
     appInfo = info;
     settings = loaded;
+    showWindowControls(info.os);
   } catch (error) {
     toast(`读取本机信息失败：${String(error)}`, "error");
   }
@@ -752,16 +923,16 @@ async function bootstrap(): Promise<void> {
 
 async function refreshPeers(): Promise<void> {
   dom.btnScan.disabled = true;
-  dom.btnScan.textContent = "扫描中…";
+  dom.btnScanText.textContent = "扫描中…";
   try {
     peers = await scanPeers(1200);
     renderPeers();
-    if (peers.length === 0) toast("没有发现设备，可尝试用 IP 直连");
+    if (peers.length === 0) toast("没有发现设备，可尝试在左侧通过 IP 直连");
   } catch (error) {
     toast(error instanceof Error ? error.message : String(error), "error");
   } finally {
     dom.btnScan.disabled = false;
-    dom.btnScan.textContent = "刷新";
+    dom.btnScanText.textContent = "刷新列表";
   }
 }
 

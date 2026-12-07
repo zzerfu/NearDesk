@@ -64,7 +64,7 @@ impl H264Backend {
                 "-allow_sw".into(),
                 "1".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
             ],
             H264Backend::Amf => vec![
                 "-usage".into(),
@@ -74,7 +74,7 @@ impl H264Backend {
                 "-rc".into(),
                 "cbr".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
                 "-header_spacing".into(),
                 gop_str,
                 "-forced_idr".into(),
@@ -90,7 +90,7 @@ impl H264Backend {
                 "-delay".into(),
                 "0".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
                 "-forced-idr".into(),
                 "1".into(),
             ],
@@ -100,7 +100,7 @@ impl H264Backend {
                 "-async_depth".into(),
                 "1".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
             ],
             H264Backend::MediaFoundation => vec![
                 "-rate_control".into(),
@@ -114,7 +114,7 @@ impl H264Backend {
                 "-tune".into(),
                 "zerolatency".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
             ],
         }
     }
@@ -279,7 +279,7 @@ fn build_ffmpeg_command(
 ) -> Command {
     let gop = (fps.max(1) * 2).clamp(15, 120);
     let bitrate = format!("{bitrate_kbps}k");
-    let bufsize = format!("{}k", (bitrate_kbps / 2).max(500));
+    let bufsize = format!("{}k", bitrate_kbps.max(1000));
 
     let mut cmd = base_command(ffmpeg_path);
     cmd.args([
@@ -290,6 +290,10 @@ fn build_ffmpeg_command(
         "nobuffer",
         "-flags",
         "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
         "-f",
         "rawvideo",
         "-pixel_format",
@@ -310,6 +314,9 @@ fn build_ffmpeg_command(
     }
 
     cmd.args(["-pix_fmt", backend.pixel_format()]);
+    if backend.is_hardware() {
+        cmd.args(["-threads", "1"]);
+    }
     cmd.args(["-c:v", backend.ffmpeg_name()]);
     for arg in backend.low_latency_args(gop) {
         cmd.arg(arg);
@@ -332,6 +339,10 @@ fn build_ffmpeg_command(
     }
 
     cmd.args([
+        "-muxdelay",
+        "0",
+        "-muxpreload",
+        "0",
         "-f",
         "flv",
         "-flvflags",
@@ -344,6 +355,7 @@ fn build_ffmpeg_command(
 }
 
 fn base_command(program: &Path) -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -383,6 +395,9 @@ struct EncoderProcess {
     stderr_buf: Arc<Mutex<String>>,
     emitted_frames: u64,
     last_keyframe_at: Option<Instant>,
+    in_flight: u32,
+    flush_budget: u8,
+    last_pts_ms: u64,
 }
 
 impl EncoderProcess {
@@ -430,7 +445,7 @@ impl EncoderProcess {
             })
             .ok();
 
-        let (tx, rx) = mpsc::sync_channel::<Result<FlvVideoPacket>>(8);
+        let (tx, rx) = mpsc::sync_channel::<Result<FlvVideoPacket>>(4);
         let reader_thread = std::thread::Builder::new()
             .name("neardesk-ffmpeg-flv".into())
             .spawn(move || {
@@ -465,6 +480,9 @@ impl EncoderProcess {
             stderr_buf,
             emitted_frames: 0,
             last_keyframe_at: None,
+            in_flight: 0,
+            flush_budget: 0,
+            last_pts_ms: 0,
         })
     }
 
@@ -473,6 +491,26 @@ impl EncoderProcess {
             .lock()
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
+    }
+
+    fn take_packet(&mut self, pkt: FlvVideoPacket, pts_ms: u64, sequence: u32) -> EncodedFrame {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if self.in_flight == 0 {
+            self.flush_budget = 0;
+        }
+        self.emitted_frames += 1;
+        if pkt.keyframe {
+            self.last_keyframe_at = Some(Instant::now());
+        }
+        EncodedFrame {
+            format: VideoFormat::H264,
+            keyframe: pkt.keyframe,
+            width: self.out_w,
+            height: self.out_h,
+            pts_ms,
+            sequence,
+            data: pkt.annexb,
+        }
     }
 }
 
@@ -520,9 +558,9 @@ impl FfmpegH264Encoder {
                 if proc.in_w != in_w || proc.in_h != in_h {
                     true
                 } else if force_keyframe && proc.emitted_frames > 0 {
-                    // 刚发过关键帧的 500ms 内忽略重复 PLI，避免握手首帧时反复重启编码器。
+                    // 刚发过关键帧的 1500ms 内忽略重复 PLI，避免握手/弱网时反复杀掉并重启编码器。
                     proc.last_keyframe_at
-                        .map(|t| t.elapsed() >= Duration::from_millis(500))
+                        .map(|t| t.elapsed() >= Duration::from_millis(1500))
                         .unwrap_or(true)
                 } else {
                     false
@@ -561,14 +599,89 @@ impl VideoEncoder for FfmpegH264Encoder {
         self.resolved.backend.ffmpeg_name()
     }
 
+    fn needs_flush(&self) -> bool {
+        self.process
+            .as_ref()
+            .is_some_and(|p| p.in_flight > 0 && p.flush_budget > 0)
+    }
+
+    fn drain_pending(&mut self) -> Result<Vec<EncodedFrame>> {
+        let mut out = Vec::new();
+        loop {
+            let recv = match self.process.as_mut() {
+                Some(proc) => proc.rx.try_recv(),
+                None => break,
+            };
+            match recv {
+                Ok(Ok(pkt)) => {
+                    let next_seq = self.sequence.wrapping_add(1);
+                    let proc = self.process.as_mut().expect("process checked above");
+                    let pts_ms = proc.last_pts_ms;
+                    let encoded = proc.take_packet(pkt, pts_ms, next_seq);
+                    self.sequence = next_seq;
+                    out.push(encoded);
+                }
+                Ok(Err(err)) => {
+                    let detail = self
+                        .process
+                        .as_ref()
+                        .map(EncoderProcess::last_stderr)
+                        .unwrap_or_default();
+                    self.process = None;
+                    anyhow::bail!("H.264 输出解析失败：{err:#}（{detail}）");
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let detail = self
+                        .process
+                        .as_ref()
+                        .map(EncoderProcess::last_stderr)
+                        .unwrap_or_default();
+                    self.process = None;
+                    anyhow::bail!("H.264 编码进程异常退出：{detail}");
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
         let already_emitted = self
             .process
             .as_ref()
-            .map(|p| p.emitted_frames > 0)
-            .unwrap_or(false);
+            .is_some_and(|p| p.emitted_frames > 0);
+        let has_pending_flush = self.needs_flush();
+
         if frame.unchanged && !force_keyframe && already_emitted {
-            return Ok(None);
+            if !has_pending_flush {
+                return Ok(None);
+            }
+            // 先非阻塞检查编码器是否已经吐出上一帧，避免白写一帧。
+            let next_seq = self.sequence.wrapping_add(1);
+            if let Some(proc) = self.process.as_mut() {
+                match proc.rx.try_recv() {
+                    Ok(Ok(pkt)) => {
+                        let pts_ms = proc.last_pts_ms;
+                        let encoded = proc.take_packet(pkt, pts_ms, next_seq);
+                        self.sequence = next_seq;
+                        return Ok(Some(encoded));
+                    }
+                    Ok(Err(err)) => {
+                        let detail = proc.last_stderr();
+                        self.process = None;
+                        anyhow::bail!("H.264 输出解析失败：{err:#}（{detail}）");
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let detail = proc.last_stderr();
+                        self.process = None;
+                        anyhow::bail!("H.264 编码进程异常退出：{detail}");
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if frame.rgba.is_empty() {
+                return Ok(None);
+            }
         }
 
         let expected = (frame.width as usize)
@@ -585,7 +698,16 @@ impl VideoEncoder for FfmpegH264Encoder {
             );
         }
 
+        let is_flush_write = frame.unchanged && !force_keyframe && already_emitted;
+        let next_seq = self.sequence.wrapping_add(1);
         let proc = self.ensure_process(frame.width, frame.height, force_keyframe)?;
+        if is_flush_write {
+            proc.flush_budget = proc.flush_budget.saturating_sub(1);
+        } else {
+            proc.flush_budget = 2;
+        }
+        proc.last_pts_ms = frame.pts_ms;
+
         let stdin = proc
             .stdin
             .as_mut()
@@ -595,31 +717,21 @@ impl VideoEncoder for FfmpegH264Encoder {
             self.process = None;
             anyhow::bail!("写入 H.264 编码管道失败：{err}（{detail}）");
         }
+        proc.in_flight = proc.in_flight.saturating_add(1);
 
         let wait = if proc.emitted_frames == 0 {
             Duration::from_millis(500)
+        } else if is_flush_write {
+            Duration::from_millis(40)
         } else {
-            Duration::from_millis(80)
+            Duration::from_millis(60)
         };
 
         match proc.rx.recv_timeout(wait) {
             Ok(Ok(pkt)) => {
-                proc.emitted_frames += 1;
-                if pkt.keyframe {
-                    proc.last_keyframe_at = Some(Instant::now());
-                }
-                let out_w = proc.out_w;
-                let out_h = proc.out_h;
-                self.sequence = self.sequence.wrapping_add(1);
-                Ok(Some(EncodedFrame {
-                    format: VideoFormat::H264,
-                    keyframe: pkt.keyframe,
-                    width: out_w,
-                    height: out_h,
-                    pts_ms: frame.pts_ms,
-                    sequence: self.sequence,
-                    data: pkt.annexb,
-                }))
+                let encoded = proc.take_packet(pkt, frame.pts_ms, next_seq);
+                self.sequence = next_seq;
+                Ok(Some(encoded))
             }
             Ok(Err(err)) => {
                 let detail = proc.last_stderr();
@@ -627,7 +739,7 @@ impl VideoEncoder for FfmpegH264Encoder {
                 anyhow::bail!("H.264 输出解析失败：{err:#}（{detail}）");
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // 硬件编码器首帧预热期间可能延迟一拍，留待下一帧取回而不阻塞采集线程。
+                // 硬件编码器首帧预热期间可能延迟一拍，留待下一帧或静止冲刷取回。
                 Ok(None)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -663,6 +775,35 @@ mod tests {
         {
             assert!(candidates.contains(&H264Backend::Amf));
             assert!(candidates.contains(&H264Backend::Nvenc));
+        }
+    }
+
+    #[test]
+    fn build_ffmpeg_command_sets_low_latency_flags() {
+        let cmd = build_ffmpeg_command(
+            Path::new("ffmpeg"),
+            H264Backend::VideoToolbox,
+            1600,
+            1000,
+            1600,
+            1000,
+            30,
+            8000,
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for pair in [
+            ("-probesize", "32"),
+            ("-analyzeduration", "0"),
+            ("-threads", "1"),
+            ("-muxdelay", "0"),
+            ("-muxpreload", "0"),
+        ] {
+            let pos = args.iter().position(|a| a == pair.0).expect(pair.0);
+            assert_eq!(args.get(pos + 1).map(String::as_str), Some(pair.1));
         }
     }
 }

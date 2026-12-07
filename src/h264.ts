@@ -15,6 +15,7 @@ const NALU_AUD = 9;
 export interface H264DecoderCallbacks {
   onFrame: (frame: VideoFrame) => void;
   onNeedKeyframe: () => void;
+  onAck?: (sequence: number) => void;
   onError?: (error: Error) => void;
 }
 
@@ -134,17 +135,21 @@ export class H264WebCodecsDecoder {
   private configuredKey = "";
   private waitingForKeyFrame = true;
   private lastKeyframeReqAt = 0;
+  private pendingSeqs: number[] = [];
   private closed = false;
 
   constructor(callbacks: H264DecoderCallbacks) {
     this.callbacks = callbacks;
   }
 
-  decode(annexB: Uint8Array, ptsMs: number, keyframeHint: boolean): void {
+  decode(annexB: Uint8Array, ptsMs: number, keyframeHint: boolean, sequence = 0): void {
     if (this.closed) return;
 
     const nalus = splitAnnexBNalus(annexB);
-    if (nalus.length === 0) return;
+    if (nalus.length === 0) {
+      this.ackSequence(sequence);
+      return;
+    }
 
     const slices: Uint8Array[] = [];
     let hasIdr = false;
@@ -163,7 +168,10 @@ export class H264WebCodecsDecoder {
       }
     }
 
-    if (slices.length === 0) return;
+    if (slices.length === 0) {
+      this.ackSequence(sequence);
+      return;
+    }
 
     const isKey = hasIdr || keyframeHint;
 
@@ -176,31 +184,35 @@ export class H264WebCodecsDecoder {
     }
 
     if (!this.decoder || this.decoder.state !== "configured") {
+      this.ackSequence(sequence);
       this.requestKeyframeThrottled();
       return;
     }
 
     if (this.waitingForKeyFrame) {
       if (!isKey) {
+        this.ackSequence(sequence);
         this.requestKeyframeThrottled();
         return;
       }
       this.waitingForKeyFrame = false;
     }
 
-    // 队列积压过多时避免延迟膨胀：收到新关键帧可立即重置恢复，否则请求关键帧。
-    if (this.decoder.decodeQueueSize > 6) {
+    // 队列积压过多时避免延迟膨胀：收到新关键帧可立即重置恢复，否则丢弃并请求关键帧。
+    if (this.decoder.decodeQueueSize > 3) {
       if (isKey && this.sps && this.pps) {
         this.configure(this.sps, this.pps, this.configuredKey);
         this.waitingForKeyFrame = false;
       } else {
         this.waitingForKeyFrame = true;
+        this.ackSequence(sequence);
         this.requestKeyframeThrottled();
         return;
       }
     }
 
     const avccData = packAvccNalus(slices);
+    this.pendingSeqs.push(sequence);
     try {
       const chunk = new EncodedVideoChunk({
         type: isKey ? "key" : "delta",
@@ -209,6 +221,8 @@ export class H264WebCodecsDecoder {
       });
       this.decoder.decode(chunk);
     } catch (error) {
+      this.pendingSeqs.pop();
+      this.ackSequence(sequence);
       this.waitingForKeyFrame = true;
       this.requestKeyframeThrottled();
       this.callbacks.onError?.(error instanceof Error ? error : new Error(String(error)));
@@ -220,6 +234,7 @@ export class H264WebCodecsDecoder {
     this.configuredKey = "";
     this.sps = null;
     this.pps = null;
+    this.pendingSeqs = [];
     if (this.decoder) {
       try {
         if (this.decoder.state !== "closed") {
@@ -233,6 +248,7 @@ export class H264WebCodecsDecoder {
   }
 
   private configure(sps: Uint8Array, pps: Uint8Array, key: string): void {
+    this.flushPendingAcks();
     if (this.decoder) {
       try {
         if (this.decoder.state !== "closed") {
@@ -249,6 +265,7 @@ export class H264WebCodecsDecoder {
 
     const decoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
+        const seq = this.pendingSeqs.shift() ?? 0;
         if (this.closed) {
           frame.close();
           return;
@@ -262,9 +279,11 @@ export class H264WebCodecsDecoder {
           } catch {
             /* 回调已释放 */
           }
+          this.ackSequence(seq);
         }
       },
       error: (err: DOMException) => {
+        this.flushPendingAcks();
         this.waitingForKeyFrame = true;
         this.configuredKey = "";
         this.requestKeyframeThrottled();
@@ -284,9 +303,23 @@ export class H264WebCodecsDecoder {
     this.waitingForKeyFrame = true;
   }
 
+  private ackSequence(sequence: number): void {
+    if (!this.closed && sequence > 0) {
+      this.callbacks.onAck?.(sequence);
+    }
+  }
+
+  private flushPendingAcks(): void {
+    if (this.pendingSeqs.length === 0) return;
+    const seqs = this.pendingSeqs.splice(0, this.pendingSeqs.length);
+    for (const seq of seqs) {
+      this.ackSequence(seq);
+    }
+  }
+
   private requestKeyframeThrottled(): void {
     const now = Date.now();
-    if (now - this.lastKeyframeReqAt >= 1000) {
+    if (now - this.lastKeyframeReqAt >= 1500) {
       this.lastKeyframeReqAt = now;
       this.callbacks.onNeedKeyframe();
     }

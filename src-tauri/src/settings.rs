@@ -26,10 +26,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             port: neardesk_core::protocol::CONTROL_PORT,
-            fps: 30,
-            max_width: 1600,
-            jpeg_quality: 72,
-            bitrate_kbps: 8000,
+            fps: 60,
+            max_width: 2560,
+            jpeg_quality: 78,
+            bitrate_kbps: 20_000,
             codec: VideoCodecPreference::Auto,
             token: String::new(),
             swap_cmd_ctrl: true,

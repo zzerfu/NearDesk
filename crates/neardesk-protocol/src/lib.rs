@@ -235,6 +235,8 @@ pub enum ControlMessage {
     Reject { reason: RejectReason },
     /// 主控端请求一个关键帧（画面花屏或刚切回窗口时用）。
     RequestKeyframe,
+    /// 主控端确认已收到/渲染的视频帧序号，用于端到端流控、防止 TCP 缓冲膨胀。
+    FrameAck { sequence: u32 },
     /// 一条输入事件。
     Input { event: InputEvent },
     /// 剪贴板文本同步。
@@ -476,6 +478,14 @@ mod tests {
                 codecs: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn frame_ack_json_roundtrip() {
+        let msg = ControlMessage::FrameAck { sequence: 42 };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(json, r#"{"t":"frame_ack","sequence":42}"#);
+        assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
     }
 
     #[test]
