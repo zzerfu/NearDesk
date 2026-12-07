@@ -38,9 +38,7 @@ fn build_macos_menu<R: tauri::Runtime>(
     let about = AboutMetadataBuilder::new()
         .name(Some("NearDesk"))
         .authors(Some(vec!["zzerfu".to_string()]))
-        .credits(Some(
-            "作者：zzerfu\n局域网直连、零云端中转的双向远程控制工具",
-        ))
+        .credits(Some("局域网直连、零云端中转的双向远程控制工具"))
         .copyright(Some("© 2026 zzerfu · MIT License"))
         .build();
 
