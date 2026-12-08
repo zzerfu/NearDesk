@@ -24,7 +24,7 @@ log() { printf '\n=== %s ===\n' "$*"; }
 
 log "环境"
 gcc --version | head -1
-make --version | head -1
+make --version | head -1 || true
 echo "ffmpeg version: $FFMPEG_VERSION"
 echo "prefix: $PREFIX"
 
@@ -126,7 +126,8 @@ grep -E "^# (Enabled|Disabled) (encoders|muxers|demuxers|protocols|filters)" "$S
 # ---------------------------------------------------------------- 编译
 
 log "编译"
-make -C "$SRC_DIR" -j"$(nproc)" ffmpeg.exe
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+make -C "$SRC_DIR" -j"$JOBS" ffmpeg.exe
 
 log "瘦身与产出"
 cp "$SRC_DIR/ffmpeg.exe" "$OUT_DIR/ffmpeg.exe"
