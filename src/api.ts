@@ -55,6 +55,7 @@ export interface PeerView {
 
 export interface StreamStats {
   fps: number;
+  capture_fps: number;
   kbps: number;
   frames: number;
   dropped: number;
@@ -97,6 +98,7 @@ export interface Settings {
   token: string;
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
+  enable_audio: boolean;
   display_id: number | null;
   auto_start_host: boolean;
 }
@@ -112,6 +114,7 @@ export interface HostConfig {
   token: string;
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
+  enable_audio: boolean;
 }
 
 export type SessionEvent =
@@ -134,6 +137,7 @@ export const defaultSettings: Settings = {
   token: "",
   swap_cmd_ctrl: true,
   allow_input: true,
+  enable_audio: true,
   display_id: null,
   auto_start_host: false,
 };
@@ -152,6 +156,7 @@ function readLocalSettings(): Settings {
 
 const emptyStats: StreamStats = {
   fps: 0,
+  capture_fps: 0,
   kbps: 0,
   frames: 0,
   dropped: 0,
@@ -315,5 +320,6 @@ export function toHostConfig(settings: Settings): HostConfig {
     token: settings.token,
     swap_cmd_ctrl: settings.swap_cmd_ctrl,
     allow_input: settings.allow_input,
+    enable_audio: settings.enable_audio,
   };
 }

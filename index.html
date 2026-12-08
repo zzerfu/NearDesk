@@ -140,6 +140,8 @@
               <span id="hudResolution">—</span>
               <span class="hud-sep"></span>
               <div class="hud-actions">
+                <button id="btnAudio" class="hud-btn" type="button" title="开关远程声音">声音</button>
+                <input id="audioVolume" class="hud-volume" type="range" min="0" max="100" step="1" value="100" title="音量" aria-label="远程音量" />
                 <button id="btnKeyframe" class="hud-btn" type="button">刷新画面</button>
                 <button id="btnTextToggle" class="hud-btn" type="button">输入文本</button>
                 <button id="btnFullscreen" class="hud-btn" type="button">全屏</button>
@@ -243,6 +245,7 @@
             <div class="check-list">
               <label class="check"><input id="setSwap" type="checkbox" /> 互换 ⌘ / Ctrl（mac 控制 Windows 时建议开启）</label>
               <label class="check"><input id="setAllowInput" type="checkbox" /> 允许主控端操作本机键鼠</label>
+              <label class="check"><input id="setEnableAudio" type="checkbox" /> 共享系统声音到主控端</label>
               <label class="check"><input id="setAutoStart" type="checkbox" /> 启动 NearDesk 时自动开启被控服务</label>
             </div>
           </div>

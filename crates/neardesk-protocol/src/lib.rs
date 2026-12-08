@@ -31,6 +31,12 @@ pub const FRAME_MAGIC: u16 = 0x4E44;
 pub const FRAME_HEADER_LEN: usize = 28;
 /// 单帧载荷上限，防止对端发送超大帧把内存打爆。
 pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+/// 二进制音频帧魔数 `"NA"`。
+pub const AUDIO_FRAME_MAGIC: u16 = 0x4E41;
+/// 二进制音频帧头长度。
+pub const AUDIO_FRAME_HEADER_LEN: usize = 24;
+/// 单包音频载荷上限。
+pub const MAX_AUDIO_FRAME_BYTES: usize = 512 * 1024;
 /// 单条发现回包的上限，超过即丢弃。
 pub const DISCOVERY_MAX_DATAGRAM: usize = 1400;
 
@@ -46,6 +52,8 @@ pub enum ProtocolError {
     Oversized { size: usize, limit: usize },
     #[error("未知视频格式标记：{0}")]
     UnknownFormat(u8),
+    #[error("未知音频格式标记：{0}")]
+    UnknownAudioFormat(u8),
     #[error("载荷编解码失败：{0}")]
     Codec(String),
 }
@@ -95,6 +103,37 @@ impl VideoFormat {
             VideoFormat::H264 => "video/avc",
         }
     }
+}
+
+/// 音频编码格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioFormat {
+    /// 交错小端 16 位有符号 PCM。
+    PcmS16Le,
+}
+
+impl AudioFormat {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            AudioFormat::PcmS16Le => 1,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Result<Self, ProtocolError> {
+        match value {
+            1 => Ok(AudioFormat::PcmS16Le),
+            other => Err(ProtocolError::UnknownAudioFormat(other)),
+        }
+    }
+}
+
+/// 音频流参数，由被控端在 Welcome 中下发给主控端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioStreamInfo {
+    pub format: AudioFormat,
+    pub sample_rate: u32,
+    pub channels: u8,
 }
 
 /// 屏幕逻辑尺寸与虚拟桌面原点，握手时下发给主控端做坐标换算与画布比例。
@@ -218,6 +257,9 @@ pub enum ControlMessage {
         /// 省略或为空时视为仅支持 JPEG，保持向后兼容。
         #[serde(default)]
         codecs: Vec<VideoFormat>,
+        /// 主控端是否希望接收被控端系统声音。
+        #[serde(default)]
+        audio: bool,
     },
     /// 被控端接受连接后下发的会话参数。
     Welcome {
@@ -226,11 +268,22 @@ pub enum ControlMessage {
         os: String,
         screen: ScreenInfo,
         fps: u32,
+        /// H.264 目标码率（kbps）；JPEG 模式下仅用于界面展示。
+        #[serde(default)]
+        bitrate_kbps: u32,
+        /// 编码输出宽度上限（物理像素）。
+        #[serde(default)]
+        max_width: u32,
         format: VideoFormat,
         /// 本次会话实际启用的编码后端名称（如 `h264_videotoolbox`、`h264_amf`、`jpeg`）。
         #[serde(default)]
         encoder: String,
+        /// 本次会话是否启用了系统音频推送及其格式参数。
+        #[serde(default)]
+        audio: Option<AudioStreamInfo>,
     },
+    /// 主控端动态开关音频推流（如静音/取消静音时通知被控端暂停或恢复发送）。
+    SetAudio { enabled: bool },
     /// 拒绝连接，随后被控端会关闭连接。
     Reject { reason: RejectReason },
     /// 主控端请求一个关键帧（画面花屏或刚切回窗口时用）。
@@ -243,7 +296,11 @@ pub enum ControlMessage {
     Clipboard { text: String },
     /// 被控端每秒推送一次的推流统计。
     Stats {
+        /// 实际编码并发送的帧率。
         fps: f32,
+        /// 采集循环完成速率；静止画面超时占位也计入，旧版被控端省略时默认 0。
+        #[serde(default)]
+        capture_fps: f32,
         kbps: f32,
         frames: u64,
         dropped: u64,
@@ -378,6 +435,96 @@ pub fn check_frame_size(payload_len: usize) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+/// 二进制音频帧头。
+///
+/// 布局（大端）：
+///
+/// ```text
+/// 0..2   魔数 0x4E41 ("NA")
+/// 2..4   协议版本 u16
+/// 4      音频格式 u8
+/// 5      声道数 u8
+/// 6..8   保留 u16
+/// 8..12  采样率 u32
+/// 12..16 序列号 u32
+/// 16..24 呈现时间戳（毫秒）u64
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFrameHeader {
+    pub format: AudioFormat,
+    pub channels: u8,
+    pub sample_rate: u32,
+    pub sequence: u32,
+    pub pts_ms: u64,
+}
+
+impl AudioFrameHeader {
+    pub fn new(
+        format: AudioFormat,
+        channels: u8,
+        sample_rate: u32,
+        sequence: u32,
+        pts_ms: u64,
+    ) -> Self {
+        Self {
+            format,
+            channels,
+            sample_rate,
+            sequence,
+            pts_ms,
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; AUDIO_FRAME_HEADER_LEN] {
+        let mut buf = [0u8; AUDIO_FRAME_HEADER_LEN];
+        buf[0..2].copy_from_slice(&AUDIO_FRAME_MAGIC.to_be_bytes());
+        buf[2..4].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        buf[4] = self.format.as_u8();
+        buf[5] = self.channels;
+        buf[8..12].copy_from_slice(&self.sample_rate.to_be_bytes());
+        buf[12..16].copy_from_slice(&self.sequence.to_be_bytes());
+        buf[16..24].copy_from_slice(&self.pts_ms.to_be_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < AUDIO_FRAME_HEADER_LEN {
+            return Err(ProtocolError::Truncated);
+        }
+        let magic = u16::from_be_bytes([buf[0], buf[1]]);
+        if magic != AUDIO_FRAME_MAGIC {
+            return Err(ProtocolError::BadMagic);
+        }
+        let version = u16::from_be_bytes([buf[2], buf[3]]);
+        if version != PROTOCOL_VERSION {
+            return Err(ProtocolError::VersionMismatch {
+                local: PROTOCOL_VERSION,
+                remote: version,
+            });
+        }
+        Ok(Self {
+            format: AudioFormat::from_u8(buf[4])?,
+            channels: buf[5],
+            sample_rate: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            sequence: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            pts_ms: u64::from_be_bytes([
+                buf[16], buf[17], buf[18], buf[19], buf[20], buf[21], buf[22], buf[23],
+            ]),
+        })
+    }
+}
+
+/// 校验音频帧载荷长度是否在允许范围内。
+pub fn check_audio_frame_size(payload_len: usize) -> Result<(), ProtocolError> {
+    if payload_len > MAX_AUDIO_FRAME_BYTES {
+        return Err(ProtocolError::Oversized {
+            size: payload_len,
+            limit: MAX_AUDIO_FRAME_BYTES,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,10 +605,12 @@ mod tests {
             client: "NearDesk Viewer".into(),
             token: "1234".into(),
             codecs: vec![VideoFormat::H264, VideoFormat::Jpeg],
+            audio: true,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"t\":\"hello\""));
         assert!(json.contains("\"h264\""));
+        assert!(json.contains("\"audio\":true"));
         assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
     }
 
@@ -476,8 +625,39 @@ mod tests {
                 client: "old".into(),
                 token: String::new(),
                 codecs: Vec::new(),
+                audio: false,
             }
         );
+    }
+
+    #[test]
+    fn legacy_welcome_and_stats_use_safe_defaults() {
+        let welcome = r#"{
+            "t":"welcome","version":1,"host":"old","os":"macos",
+            "screen":{"width":1920,"height":1080,"scale_factor":1},
+            "fps":60,"format":"h264"
+        }"#;
+        let parsed: ControlMessage = serde_json::from_str(welcome).unwrap();
+        match parsed {
+            ControlMessage::Welcome {
+                bitrate_kbps,
+                max_width,
+                audio,
+                ..
+            } => {
+                assert_eq!(bitrate_kbps, 0);
+                assert_eq!(max_width, 0);
+                assert_eq!(audio, None);
+            }
+            other => panic!("期望 Welcome，实际 {other:?}"),
+        }
+
+        let stats = r#"{"t":"stats","fps":20,"kbps":3000,"frames":20,"dropped":0}"#;
+        let parsed: ControlMessage = serde_json::from_str(stats).unwrap();
+        match parsed {
+            ControlMessage::Stats { capture_fps, .. } => assert_eq!(capture_fps, 0.0),
+            other => panic!("期望 Stats，实际 {other:?}"),
+        }
     }
 
     #[test]
@@ -502,5 +682,49 @@ mod tests {
     fn oversized_frame_is_rejected() {
         assert!(check_frame_size(MAX_FRAME_BYTES).is_ok());
         assert!(check_frame_size(MAX_FRAME_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn audio_frame_header_roundtrip() {
+        let header = AudioFrameHeader::new(AudioFormat::PcmS16Le, 2, 48_000, 17, 987_654);
+        let bytes = header.to_bytes();
+        assert_eq!(bytes.len(), AUDIO_FRAME_HEADER_LEN);
+        assert_eq!(AudioFrameHeader::from_bytes(&bytes).unwrap(), header);
+    }
+
+    #[test]
+    fn audio_frame_header_rejects_bad_input() {
+        assert!(matches!(
+            AudioFrameHeader::from_bytes(&[0u8; 8]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let mut bytes = AudioFrameHeader::new(AudioFormat::PcmS16Le, 2, 48_000, 1, 0).to_bytes();
+        bytes[0] = 0;
+        assert!(matches!(
+            AudioFrameHeader::from_bytes(&bytes),
+            Err(ProtocolError::BadMagic)
+        ));
+
+        let mut bad_fmt = AudioFrameHeader::new(AudioFormat::PcmS16Le, 2, 48_000, 1, 0).to_bytes();
+        bad_fmt[4] = 99;
+        assert!(matches!(
+            AudioFrameHeader::from_bytes(&bad_fmt),
+            Err(ProtocolError::UnknownAudioFormat(99))
+        ));
+    }
+
+    #[test]
+    fn set_audio_json_roundtrip() {
+        let msg = ControlMessage::SetAudio { enabled: false };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(json, r#"{"t":"set_audio","enabled":false}"#);
+        assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn oversized_audio_frame_is_rejected() {
+        assert!(check_audio_frame_size(MAX_AUDIO_FRAME_BYTES).is_ok());
+        assert!(check_audio_frame_size(MAX_AUDIO_FRAME_BYTES + 1).is_err());
     }
 }

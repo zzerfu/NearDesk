@@ -12,23 +12,43 @@ import { H264WebCodecsDecoder, supportsWebCodecsH264 } from "./h264";
 
 const FRAME_MAGIC = 0x4e44;
 const FRAME_HEADER_LEN = 28;
+const AUDIO_FRAME_MAGIC = 0x4e41;
+const AUDIO_FRAME_HEADER_LEN = 24;
 const PROTOCOL_VERSION = 1;
 const FORMAT_JPEG = 1;
 const FORMAT_H264 = 2;
+const AUDIO_FORMAT_PCM_S16LE = 1;
 const HANDSHAKE_TIMEOUT_MS = 6000;
 const PING_INTERVAL_MS = 3000;
+
+export interface AudioStreamInfo {
+  format: string;
+  sample_rate: number;
+  channels: number;
+}
+
+export interface AudioFrameInfo {
+  sampleRate: number;
+  channels: number;
+  pcm: Uint8Array;
+  ptsMs: number;
+}
 
 export interface WelcomeInfo {
   host: string;
   os: string;
   screen: { width: number; height: number; scale_factor: number };
   fps: number;
+  bitrate_kbps?: number;
+  max_width?: number;
   format: string;
   encoder: string;
+  audio?: AudioStreamInfo | null;
 }
 
 export interface WireStats {
   fps: number;
+  capture_fps?: number;
   kbps: number;
   frames: number;
   dropped: number;
@@ -44,6 +64,7 @@ export interface FrameInfo {
 export interface StreamHandlers {
   onWelcome?: (info: WelcomeInfo) => void;
   onFrame?: (frame: FrameInfo) => void;
+  onAudio?: (frame: AudioFrameInfo) => void;
   onStats?: (stats: WireStats) => void;
   onLatency?: (ms: number) => void;
   onClosed?: (reason: string) => void;
@@ -109,6 +130,7 @@ export class StreamClient {
             client: clientName,
             token,
             codecs,
+            audio: true,
           }),
         );
       };
@@ -144,6 +166,10 @@ export class StreamClient {
 
   requestKeyframe(): void {
     this.sendJson({ t: "request_keyframe" });
+  }
+
+  setAudioEnabled(enabled: boolean): void {
+    this.sendJson({ t: "set_audio", enabled });
   }
 
   private sendFrameAck(sequence: number): void {
@@ -211,8 +237,11 @@ export class StreamClient {
           os: String(message.os ?? ""),
           screen: message.screen as WelcomeInfo["screen"],
           fps: Number(message.fps ?? 30),
+          bitrate_kbps: Number(message.bitrate_kbps ?? 0),
+          max_width: Number(message.max_width ?? 0),
           format,
           encoder,
+          audio: (message.audio as AudioStreamInfo | null | undefined) ?? null,
         });
         break;
       }
@@ -229,6 +258,7 @@ export class StreamClient {
       case "stats": {
         this.handlers.onStats?.({
           fps: Number(message.fps ?? 0),
+          capture_fps: Number(message.capture_fps ?? 0),
           kbps: Number(message.kbps ?? 0),
           frames: Number(message.frames ?? 0),
           dropped: Number(message.dropped ?? 0),
@@ -280,10 +310,24 @@ export class StreamClient {
   }
 
   private handleBinaryFrame(buffer: ArrayBuffer): void {
-    if (buffer.byteLength <= FRAME_HEADER_LEN) return;
+    if (buffer.byteLength < AUDIO_FRAME_HEADER_LEN) return;
     const view = new DataView(buffer);
-    if (view.getUint16(0) !== FRAME_MAGIC) return;
+    const magic = view.getUint16(0);
     if (view.getUint16(2) !== PROTOCOL_VERSION) return;
+
+    if (magic === AUDIO_FRAME_MAGIC) {
+      if (buffer.byteLength <= AUDIO_FRAME_HEADER_LEN) return;
+      const format = view.getUint8(4);
+      if (format !== AUDIO_FORMAT_PCM_S16LE) return;
+      const channels = view.getUint8(5);
+      const sampleRate = view.getUint32(8, false);
+      const ptsMs = Number(view.getBigUint64(16, false));
+      const pcm = new Uint8Array(buffer, AUDIO_FRAME_HEADER_LEN);
+      this.handlers.onAudio?.({ sampleRate, channels, pcm, ptsMs });
+      return;
+    }
+
+    if (magic !== FRAME_MAGIC || buffer.byteLength <= FRAME_HEADER_LEN) return;
 
     const format = view.getUint8(4);
     const sequence = view.getUint32(16, false);

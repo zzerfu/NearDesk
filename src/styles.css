@@ -763,8 +763,30 @@ select:focus {
   transition: background 0.12s ease, border-color 0.12s ease;
 }
 
-.hud-btn:hover {
+.hud-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.1);
+}
+
+.hud-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hud-btn.muted {
+  color: var(--muted);
+}
+
+.hud-volume {
+  width: 64px;
+  height: 4px;
+  margin: 0 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.hud-volume:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .hud-btn.danger {

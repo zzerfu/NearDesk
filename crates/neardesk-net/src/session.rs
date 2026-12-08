@@ -15,12 +15,16 @@
 
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
-use neardesk_capture::{CaptureOptions, FrameSource, RawFrame, XcapSource};
+use neardesk_capture::{
+    is_silent_s16le, AudioSource, CaptureOptions, FrameSource, RawFrame, SystemAudioSource,
+    XcapSource,
+};
 use neardesk_codec::{select_encoder, EncodedFrame, EncoderConfig, VideoEncoder};
 use neardesk_input::InputPump;
 use neardesk_protocol::{
-    check_frame_size, ControlMessage, FrameHeader, InputEvent, PeerInfo, RejectReason, ScreenInfo,
-    VideoFormat, CONTROL_PORT, FRAME_HEADER_LEN, PROTOCOL_VERSION,
+    check_audio_frame_size, check_frame_size, AudioFormat, AudioFrameHeader, AudioStreamInfo,
+    ControlMessage, FrameHeader, InputEvent, PeerInfo, RejectReason, ScreenInfo, VideoFormat,
+    AUDIO_FRAME_HEADER_LEN, CONTROL_PORT, FRAME_HEADER_LEN, PROTOCOL_VERSION,
 };
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -41,6 +45,14 @@ pub fn default_source_factory() -> SourceFactory {
     Arc::new(|opts| Ok(Box::new(XcapSource::with_options(opts)?) as Box<dyn FrameSource>))
 }
 
+/// 音频采集源工厂。默认用系统音频，测试可替换成 [`neardesk_capture::MockAudioSource`]。
+pub type AudioSourceFactory = Arc<dyn Fn() -> Result<Box<dyn AudioSource>> + Send + Sync>;
+
+/// 默认音频采集源：真实系统音频输出。
+pub fn default_audio_source_factory() -> AudioSourceFactory {
+    Arc::new(|| Ok(Box::new(SystemAudioSource::new()?) as Box<dyn AudioSource>))
+}
+
 /// 会话参数。
 #[derive(Clone)]
 pub struct SessionOptions {
@@ -54,7 +66,10 @@ pub struct SessionOptions {
     pub swap_cmd_ctrl: bool,
     /// 是否允许主控端注入键鼠；关掉就是纯观看模式。
     pub allow_input: bool,
+    /// 是否向主控端分享系统音频。
+    pub enable_audio: bool,
     pub source_factory: SourceFactory,
+    pub audio_source_factory: AudioSourceFactory,
 }
 
 impl Default for SessionOptions {
@@ -66,7 +81,9 @@ impl Default for SessionOptions {
             token: String::new(),
             swap_cmd_ctrl: true,
             allow_input: true,
+            enable_audio: true,
             source_factory: default_source_factory(),
+            audio_source_factory: default_audio_source_factory(),
         }
     }
 }
@@ -80,6 +97,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("token_set", &!self.token.is_empty())
             .field("swap_cmd_ctrl", &self.swap_cmd_ctrl)
             .field("allow_input", &self.allow_input)
+            .field("enable_audio", &self.enable_audio)
             .finish()
     }
 }
@@ -87,7 +105,10 @@ impl std::fmt::Debug for SessionOptions {
 /// 推流统计快照。
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct StreamStats {
+    /// 实际编码并送入发送通道的帧率。
     pub fps: f32,
+    /// 采集循环完成速率；静止画面超时占位也计入，用于和编码发送帧率对照。
+    pub capture_fps: f32,
     pub kbps: f32,
     pub frames: u64,
     pub dropped: u64,
@@ -237,6 +258,7 @@ async fn reject_connection(stream: TcpStream, reason: RejectReason) {
 
 #[derive(Default)]
 struct Counters {
+    captured: AtomicU64,
     frames: AtomicU64,
     bytes: AtomicU64,
     dropped: AtomicU64,
@@ -372,13 +394,14 @@ async fn run_session(
         None => return Ok("对端在握手阶段断开".to_string()),
     };
 
-    let (version, client, token, client_codecs) = match hello {
+    let (version, client, token, client_codecs, client_audio) = match hello {
         ControlMessage::Hello {
             version,
             client,
             token,
             codecs,
-        } => (version, client, token, codecs),
+            audio,
+        } => (version, client, token, codecs, audio),
         other => {
             send_reject(&mut sink, RejectReason::VersionMismatch).await;
             return Err(anyhow::anyhow!("握手消息非法：{other:?}"));
@@ -435,14 +458,45 @@ async fn run_session(
     let video_format = encoder.format();
     let encoder_name = encoder.backend_name().to_string();
 
+    // 音频初始化失败不阻断画面控制：降级为纯画面推流并在 Welcome 中将 audio 设为 None。
+    let (audio_source, welcome_audio) = if opts.enable_audio && client_audio {
+        let audio_factory = opts.audio_source_factory.clone();
+        match tokio::task::spawn_blocking(move || audio_factory()).await {
+            Ok(Ok(src)) => {
+                let fmt = src.format();
+                (
+                    Some(src),
+                    Some(AudioStreamInfo {
+                        format: AudioFormat::PcmS16Le,
+                        sample_rate: fmt.sample_rate,
+                        channels: fmt.channels,
+                    }),
+                )
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "系统音频采集不可用，本次会话仅推流画面");
+                (None, None)
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "系统音频采集初始化任务失败，本次会话仅推流画面");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     let welcome = ControlMessage::Welcome {
         version: PROTOCOL_VERSION,
         host: host_name(),
         os: std::env::consts::OS.to_string(),
         screen,
         fps: config.fps,
+        bitrate_kbps: config.bitrate_kbps,
+        max_width: config.max_width,
         format: video_format,
         encoder: encoder_name.clone(),
+        audio: welcome_audio,
     };
     sink.send(Message::Text(serde_json::to_string(&welcome)?.into()))
         .await
@@ -459,9 +513,10 @@ async fn run_session(
         encoder: encoder_name,
     });
 
-    // ---- 双通道分离：高优先级控制信令 + 浅缓冲视频流（防止缓冲膨胀） ----
+    // ---- 三通道分离：高优先级控制信令 + 低延迟音频流 + 浅缓冲视频流 ----
     let video_cap = if video_format == VideoFormat::H264 { 6 } else { 2 };
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
+    let (audio_tx, audio_rx) = mpsc::channel::<Message>(16);
     let (video_tx, video_rx) = mpsc::channel::<Message>(video_cap);
     let (capture_done_tx, mut capture_done_rx) = oneshot::channel::<String>();
 
@@ -469,18 +524,33 @@ async fn run_session(
     let input_tx = input.tx.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let keyframe_request = Arc::new(AtomicBool::new(true));
+    let audio_enabled = Arc::new(AtomicBool::new(true));
     let counters = Arc::new(Counters::default());
     let flow = Arc::new(FlowControl::new());
 
-    let mut writer = tokio::spawn(writer_loop(ctrl_rx, video_rx, sink));
+    let mut writer = tokio::spawn(writer_loop(ctrl_rx, audio_rx, video_rx, sink));
     let mut reader = tokio::spawn(reader_loop(
         incoming,
         input_tx,
         ctrl_tx.clone(),
         keyframe_request.clone(),
+        audio_enabled.clone(),
         flow.clone(),
         events.clone(),
     ));
+
+    let audio_handle = if let Some(src) = audio_source {
+        Some(spawn_audio(
+            src,
+            audio_tx,
+            shutdown.clone(),
+            audio_enabled,
+            counters.clone(),
+        ))
+    } else {
+        drop(audio_tx);
+        None
+    };
 
     let capture = spawn_capture(
         source,
@@ -535,6 +605,9 @@ async fn run_session(
     stats_task.abort();
     reader.abort();
     writer.abort();
+    if let Some(handle) = audio_handle {
+        let _ = handle.join();
+    }
     drop(capture);
     drop(input);
     *stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = StreamStats {
@@ -580,18 +653,27 @@ where
 
 async fn writer_loop(
     mut ctrl_rx: mpsc::Receiver<Message>,
+    mut audio_rx: mpsc::Receiver<Message>,
     mut video_rx: mpsc::Receiver<Message>,
     mut sink: futures_util::stream::SplitSink<
         tokio_tungstenite::WebSocketStream<TcpStream>,
         Message,
     >,
 ) -> String {
+    let mut audio_open = true;
     loop {
         let message = tokio::select! {
             biased;
             msg = ctrl_rx.recv() => match msg {
                 Some(m) => m,
                 None => break,
+            },
+            msg = audio_rx.recv(), if audio_open => match msg {
+                Some(m) => m,
+                None => {
+                    audio_open = false;
+                    continue;
+                }
             },
             msg = video_rx.recv() => match msg {
                 Some(m) => m,
@@ -611,6 +693,7 @@ async fn reader_loop(
     input_tx: mpsc::Sender<InputEvent>,
     ctrl_tx: mpsc::Sender<Message>,
     keyframe_request: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
     flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
 ) -> String {
@@ -638,6 +721,9 @@ async fn reader_loop(
                     }
                     ControlMessage::RequestKeyframe => {
                         keyframe_request.store(true, Ordering::SeqCst);
+                    }
+                    ControlMessage::SetAudio { enabled } => {
+                        audio_enabled.store(enabled, Ordering::Release);
                     }
                     ControlMessage::FrameAck { sequence } => {
                         flow.ack(sequence);
@@ -726,6 +812,65 @@ fn dispatch_encoded_frame(
     }
 }
 
+fn spawn_audio(
+    mut source: Box<dyn AudioSource>,
+    audio_tx: mpsc::Sender<Message>,
+    shutdown: Arc<AtomicBool>,
+    audio_enabled: Arc<AtomicBool>,
+    counters: Arc<Counters>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("neardesk-audio".into())
+        .spawn(move || {
+            let mut sequence = 0u32;
+            let mut silent_streak = 0u32;
+            while !shutdown.load(Ordering::SeqCst) {
+                match source.next_chunk(Duration::from_millis(50)) {
+                    Ok(None) => continue,
+                    Ok(Some(chunk)) => {
+                        if !audio_enabled.load(Ordering::Acquire) {
+                            silent_streak = 0;
+                            continue;
+                        }
+                        if is_silent_s16le(&chunk.pcm_s16le) {
+                            silent_streak = silent_streak.saturating_add(1);
+                            // 连续静音超过约 500ms 后暂停发送静音帧，节省局域网带宽。
+                            if silent_streak > 25 {
+                                continue;
+                            }
+                        } else {
+                            silent_streak = 0;
+                        }
+                        if check_audio_frame_size(chunk.pcm_s16le.len()).is_err() {
+                            continue;
+                        }
+                        sequence = sequence.wrapping_add(1);
+                        let header = AudioFrameHeader::new(
+                            AudioFormat::PcmS16Le,
+                            chunk.channels,
+                            chunk.sample_rate,
+                            sequence,
+                            chunk.pts_ms,
+                        );
+                        let mut buffer =
+                            Vec::with_capacity(AUDIO_FRAME_HEADER_LEN + chunk.pcm_s16le.len());
+                        buffer.extend_from_slice(&header.to_bytes());
+                        buffer.extend_from_slice(&chunk.pcm_s16le);
+                        let len = buffer.len();
+                        if audio_tx.try_send(Message::Binary(buffer)).is_ok() {
+                            counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "系统音频采集已停止，本次会话继续仅推流画面");
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("创建音频采集线程失败")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_capture(
     mut source: Box<dyn FrameSource>,
@@ -773,6 +918,9 @@ fn spawn_capture(
 
                 match source.next_frame() {
                     Ok(frame) => {
+                        // 每次采集循环完成都计数：静止超时占位说明采集管线仍在按目标频率运行，
+                        // 实际编码发送帧率则由 counters.frames 单独统计。
+                        counters.captured.fetch_add(1, Ordering::Relaxed);
                         let encoded = if !frame.unchanged && !frame.rgba.is_empty() {
                             let res = encoder.encode(&frame, force_keyframe);
                             last_frame = Some(frame);
@@ -861,6 +1009,7 @@ async fn stats_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
     let mut last_frames = 0u64;
+    let mut last_captured = 0u64;
     let mut last_bytes = 0u64;
 
     loop {
@@ -870,15 +1019,19 @@ async fn stats_loop(
         }
 
         let frames = counters.frames.load(Ordering::Relaxed);
+        let captured = counters.captured.load(Ordering::Relaxed);
         let bytes = counters.bytes.load(Ordering::Relaxed);
         let dropped = counters.dropped.load(Ordering::Relaxed);
         let delta_frames = frames.saturating_sub(last_frames);
+        let delta_captured = captured.saturating_sub(last_captured);
         let delta_bytes = bytes.saturating_sub(last_bytes);
         last_frames = frames;
+        last_captured = captured;
         last_bytes = bytes;
 
         let snapshot = StreamStats {
             fps: delta_frames as f32,
+            capture_fps: delta_captured as f32,
             kbps: delta_bytes as f32 * 8.0 / 1000.0,
             frames,
             dropped,
@@ -891,6 +1044,7 @@ async fn stats_loop(
 
         let message = ControlMessage::Stats {
             fps: snapshot.fps,
+            capture_fps: snapshot.capture_fps,
             kbps: snapshot.kbps,
             frames: snapshot.frames,
             dropped: snapshot.dropped,

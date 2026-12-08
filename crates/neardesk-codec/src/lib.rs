@@ -39,7 +39,7 @@ pub struct EncoderConfig {
     pub max_width: u32,
     /// JPEG 质量（20-95）。
     pub jpeg_quality: u8,
-    /// H.264 目标码率（kbps），局域网默认 8000 kbps（8 Mbps）。
+    /// H.264 目标码率（kbps），局域网默认 20000 kbps（20 Mbps）。
     pub bitrate_kbps: u32,
     /// 编码格式偏好。
     pub codec: VideoCodecPreference,

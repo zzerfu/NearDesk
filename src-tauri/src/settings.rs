@@ -17,6 +17,7 @@ pub struct Settings {
     pub token: String,
     pub swap_cmd_ctrl: bool,
     pub allow_input: bool,
+    pub enable_audio: bool,
     pub display_id: Option<u32>,
     /// 启动应用后自动开启被控服务。
     pub auto_start_host: bool,
@@ -34,6 +35,7 @@ impl Default for Settings {
             token: String::new(),
             swap_cmd_ctrl: true,
             allow_input: true,
+            enable_audio: true,
             display_id: None,
             auto_start_host: false,
         }

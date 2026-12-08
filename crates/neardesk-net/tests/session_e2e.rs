@@ -4,12 +4,13 @@
 //! 直接连本地随机端口。验证握手、鉴权、推流、输入与断线重连这五条主路径。
 
 use futures_util::{SinkExt, StreamExt};
-use neardesk_capture::MockFrameSource;
+use neardesk_capture::{MockAudioSource, MockFrameSource};
 use neardesk_codec::{EncoderConfig, VideoCodecPreference};
-use neardesk_net::{HostServer, SessionEvent, SessionOptions, SourceFactory};
+use neardesk_net::{AudioSourceFactory, HostServer, SessionEvent, SessionOptions, SourceFactory};
 use neardesk_protocol::{
-    ControlMessage, FrameHeader, InputEvent, MouseBtn, RejectReason, VideoFormat,
-    FRAME_HEADER_LEN, PROTOCOL_VERSION,
+    AudioFormat, AudioFrameHeader, AudioStreamInfo, ControlMessage, FrameHeader, InputEvent,
+    MouseBtn, RejectReason, VideoFormat, AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_MAGIC,
+    FRAME_HEADER_LEN, FRAME_MAGIC, PROTOCOL_VERSION,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,8 @@ type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 fn mock_options(token: &str) -> SessionOptions {
     let factory: SourceFactory =
         Arc::new(|_| Ok(Box::new(MockFrameSource::new(320, 200)) as Box<_>));
+    let audio_factory: AudioSourceFactory =
+        Arc::new(|| Ok(Box::new(MockAudioSource::new()) as Box<_>));
     SessionOptions {
         port: 0, // 交给系统分配空闲端口，避免测试之间抢占
         display_id: None,
@@ -37,7 +40,9 @@ fn mock_options(token: &str) -> SessionOptions {
         swap_cmd_ctrl: true,
         // 测试不碰系统辅助功能接口，避免 macOS 权限弹窗把用例挂住
         allow_input: false,
+        enable_audio: false,
         source_factory: factory,
+        audio_source_factory: audio_factory,
     }
 }
 
@@ -107,6 +112,7 @@ async fn streams_frames_and_accepts_input() {
             client: "integration-test".into(),
             token: String::new(),
             codecs: vec![VideoFormat::Jpeg],
+            audio: false,
         },
     )
     .await;
@@ -206,6 +212,7 @@ async fn rejects_wrong_token_and_frees_slot_for_next_client() {
             client: "intruder".into(),
             token: "wrong".into(),
             codecs: vec![],
+            audio: false,
         },
     )
     .await;
@@ -224,6 +231,7 @@ async fn rejects_wrong_token_and_frees_slot_for_next_client() {
             client: "owner".into(),
             token: "s3cret".into(),
             codecs: vec![],
+            audio: false,
         },
     )
     .await;
@@ -247,6 +255,7 @@ async fn rejects_mismatched_protocol_version() {
             client: "future".into(),
             token: String::new(),
             codecs: vec![],
+            audio: false,
         },
     )
     .await;
@@ -254,6 +263,61 @@ async fn rejects_mismatched_protocol_version() {
         ControlMessage::Reject { reason } => assert_eq!(reason, RejectReason::VersionMismatch),
         other => panic!("期望 Reject(VersionMismatch)，实际 {other:?}"),
     }
+    server.stop();
+}
+
+#[tokio::test]
+async fn stats_report_capture_and_encoded_fps() {
+    let (server, port, _events) = start_host("").await;
+    let mut client = connect(port).await;
+
+    send_json(
+        &mut client,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "stats-test".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+            audio: false,
+        },
+    )
+    .await;
+
+    match next_control(&mut client, Duration::from_secs(3)).await {
+        ControlMessage::Welcome {
+            fps,
+            bitrate_kbps,
+            max_width,
+            ..
+        } => {
+            assert_eq!(fps, 20);
+            assert_eq!(bitrate_kbps, 4000);
+            assert_eq!(max_width, 320);
+        }
+        other => panic!("期望 Welcome，实际 {other:?}"),
+    }
+
+    let mut saw_stats = false;
+    for _ in 0..3 {
+        match next_control(&mut client, Duration::from_secs(3)).await {
+            ControlMessage::Stats {
+                fps,
+                capture_fps,
+                ..
+            } => {
+                // tokio interval 的首个 tick 可能早于采集线程启动，先等待有统计数据的窗口。
+                if fps > 0.0 && capture_fps > 0.0 {
+                    saw_stats = true;
+                    break;
+                }
+            }
+            ControlMessage::Pong { .. } => {}
+            other => panic!("期望 Stats，实际 {other:?}"),
+        }
+    }
+    assert!(saw_stats, "三个统计窗口内应收到采集和编码发送帧率");
+
+    drop(client);
     server.stop();
 }
 
@@ -269,6 +333,7 @@ async fn frame_ack_flow_control_keeps_stream_flowing() {
             client: "ack-test".into(),
             token: String::new(),
             codecs: vec![VideoFormat::Jpeg],
+            audio: false,
         },
     )
     .await;
@@ -292,6 +357,96 @@ async fn frame_ack_flow_control_keeps_stream_flowing() {
         )
         .await;
     }
+
+    drop(client);
+    server.stop();
+}
+
+#[tokio::test]
+async fn streams_audio_and_honors_set_audio_toggle() {
+    let mut opts = mock_options("");
+    opts.enable_audio = true;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let server = HostServer::start(opts, tx).await.expect("启动被控端失败");
+    let port = server.addr().port();
+
+    let mut client = connect(port).await;
+    send_json(
+        &mut client,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "audio-test".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+            audio: true,
+        },
+    )
+    .await;
+
+    match next_control(&mut client, Duration::from_secs(3)).await {
+        ControlMessage::Welcome { audio, .. } => {
+            assert_eq!(
+                audio,
+                Some(AudioStreamInfo {
+                    format: AudioFormat::PcmS16Le,
+                    sample_rate: 48_000,
+                    channels: 2,
+                })
+            );
+        }
+        other => panic!("期望 Welcome，实际 {other:?}"),
+    }
+
+    // 等待收到至少一包二进制音频帧，同时确认视频帧也能正常解码
+    let mut saw_audio = false;
+    let mut saw_video = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while (!saw_audio || !saw_video) && tokio::time::Instant::now() < deadline {
+        let bin = next_binary(&mut client, Duration::from_secs(2)).await;
+        let magic = u16::from_be_bytes([bin[0], bin[1]]);
+        if magic == AUDIO_FRAME_MAGIC {
+            let hdr = AudioFrameHeader::from_bytes(&bin[..AUDIO_FRAME_HEADER_LEN])
+                .expect("音频帧头解析失败");
+            assert_eq!(hdr.format, AudioFormat::PcmS16Le);
+            assert_eq!(hdr.sample_rate, 48_000);
+            assert_eq!(hdr.channels, 2);
+            assert_eq!(bin.len() - AUDIO_FRAME_HEADER_LEN, 960 * 4);
+            saw_audio = true;
+        } else if magic == FRAME_MAGIC {
+            saw_video = true;
+        }
+    }
+    assert!(saw_audio && saw_video, "应同时收到音频帧和视频帧");
+
+    // 暂停音频推流后，排空已在途缓冲，随后不应再收到新的音频帧
+    send_json(&mut client, &ControlMessage::SetAudio { enabled: false }).await;
+    let drain_until = tokio::time::Instant::now() + Duration::from_millis(120);
+    while tokio::time::Instant::now() < drain_until {
+        let _ = tokio::time::timeout(Duration::from_millis(20), client.next()).await;
+    }
+
+    let quiet_until = tokio::time::Instant::now() + Duration::from_millis(160);
+    while tokio::time::Instant::now() < quiet_until {
+        if let Ok(Some(Ok(Message::Binary(bin)))) =
+            tokio::time::timeout(Duration::from_millis(40), client.next()).await
+        {
+            let magic = u16::from_be_bytes([bin[0], bin[1]]);
+            assert_ne!(magic, AUDIO_FRAME_MAGIC, "SetAudio(false) 后不应再发送音频帧");
+        }
+    }
+
+    // 恢复音频推流后应能继续收到音频帧
+    send_json(&mut client, &ControlMessage::SetAudio { enabled: true }).await;
+    let mut resumed = false;
+    let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < resume_deadline {
+        let bin = next_binary(&mut client, Duration::from_secs(2)).await;
+        if u16::from_be_bytes([bin[0], bin[1]]) == AUDIO_FRAME_MAGIC {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(resumed, "SetAudio(true) 后应恢复音频推流");
 
     drop(client);
     server.stop();

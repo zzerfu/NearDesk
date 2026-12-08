@@ -5,8 +5,8 @@ mod session;
 
 pub use discovery::{scan_peers, spawn_responder, DiscoveredPeer, DiscoveryResponder};
 pub use session::{
-    advertise, default_source_factory, HostServer, SessionEvent, SessionOptions, SourceFactory,
-    StreamStats,
+    advertise, default_audio_source_factory, default_source_factory, AudioSourceFactory,
+    HostServer, SessionEvent, SessionOptions, SourceFactory, StreamStats,
 };
 
 use std::net::UdpSocket;

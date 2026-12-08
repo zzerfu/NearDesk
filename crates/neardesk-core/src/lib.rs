@@ -30,6 +30,10 @@ fn default_bitrate_kbps() -> u32 {
     20_000
 }
 
+fn default_enable_audio() -> bool {
+    true
+}
+
 /// 被控端启动参数（对应前端「本机被控」面板）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostConfig {
@@ -53,6 +57,9 @@ pub struct HostConfig {
     pub swap_cmd_ctrl: bool,
     /// 是否允许主控端操作本机。
     pub allow_input: bool,
+    /// 是否向主控端共享系统声音。
+    #[serde(default = "default_enable_audio")]
+    pub enable_audio: bool,
 }
 
 impl Default for HostConfig {
@@ -68,6 +75,7 @@ impl Default for HostConfig {
             token: String::new(),
             swap_cmd_ctrl: true,
             allow_input: true,
+            enable_audio: default_enable_audio(),
         }
     }
 }
@@ -187,7 +195,9 @@ impl Engine {
             token: config.token.clone(),
             swap_cmd_ctrl: config.swap_cmd_ctrl,
             allow_input: config.allow_input,
+            enable_audio: config.enable_audio,
             source_factory: neardesk_net::default_source_factory(),
+            audio_source_factory: neardesk_net::default_audio_source_factory(),
         };
 
         let server = HostServer::start(options, self.events_tx.clone())

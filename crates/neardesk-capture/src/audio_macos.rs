@@ -1,0 +1,378 @@
+//! macOS 系统音频采集：基于 ScreenCaptureKit (`SCStream`) 独立音频流。
+
+use crate::audio::{
+    mix_interleaved_f32_to_stereo_s16le, mix_interleaved_i16_to_stereo_s16le,
+    mix_planar_f32_to_stereo_s16le, AudioChunk, AudioFormatInfo,
+};
+use anyhow::{anyhow, Result};
+use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchQueueAttr};
+use objc2::rc::Retained;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+use objc2_core_audio_types::{
+    kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsSignedInteger,
+    AudioBuffer, AudioBufferList,
+};
+use objc2_core_foundation::CFRetained;
+use objc2_core_media::{
+    CMAudioFormatDescriptionGetStreamBasicDescription, CMBlockBuffer, CMSampleBuffer, CMTime,
+};
+use objc2_foundation::{NSArray, NSError, NSObject};
+use objc2_screen_capture_kit::{
+    SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamOutput,
+    SCStreamOutputType, SCWindow,
+};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+const TARGET_SAMPLE_RATE: u32 = 48_000;
+const TARGET_CHANNELS: u8 = 2;
+
+fn error_message(error: &NSError) -> String {
+    error.localizedDescription().to_string()
+}
+
+fn shareable_content() -> Result<Retained<SCShareableContent>> {
+    let (tx, rx) = sync_channel::<std::result::Result<Retained<SCShareableContent>, String>>(1);
+    let handler = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            let result = if !error.is_null() {
+                Err(error_message(unsafe { &*error }))
+            } else if content.is_null() {
+                Err("ScreenCaptureKit 未返回可共享内容".into())
+            } else {
+                Ok(unsafe { Retained::retain(content) }.expect("shareable content is not null"))
+            };
+            let _ = tx.send(result);
+        },
+    );
+    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&handler) };
+
+    match rx.recv_timeout(START_TIMEOUT) {
+        Ok(Ok(content)) => Ok(content),
+        Ok(Err(message)) => Err(anyhow!("获取 ScreenCaptureKit 共享内容失败：{message}")),
+        Err(_) => Err(anyhow!("等待 ScreenCaptureKit 共享内容超时")),
+    }
+}
+
+struct AudioOutputVars {
+    tx: SyncSender<AudioChunk>,
+    running: Arc<AtomicBool>,
+    started: Instant,
+    accumulator: Mutex<Vec<u8>>,
+}
+
+impl AudioOutputVars {
+    unsafe fn handle_audio_sample_buffer(&self, sample_buffer: &CMSampleBuffer) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+
+        let Some(fmt_desc) = (unsafe { sample_buffer.format_description() }) else {
+            return;
+        };
+        let asbd_ptr = unsafe { CMAudioFormatDescriptionGetStreamBasicDescription(&fmt_desc) };
+        if asbd_ptr.is_null() {
+            return;
+        }
+        let asbd = unsafe { *asbd_ptr };
+        let sample_rate = if asbd.mSampleRate > 0.0 {
+            asbd.mSampleRate.round() as u32
+        } else {
+            TARGET_SAMPLE_RATE
+        };
+        let src_channels = (asbd.mChannelsPerFrame as usize).max(1);
+        let flags = asbd.mFormatFlags;
+        let is_float = (flags & kAudioFormatFlagIsFloat) != 0;
+        let is_non_interleaved = (flags & kAudioFormatFlagIsNonInterleaved) != 0;
+        let is_signed_int = (flags & kAudioFormatFlagIsSignedInteger) != 0;
+        let bits = asbd.mBitsPerChannel;
+
+        let mut needed_size = 0usize;
+        let size_status = unsafe {
+            sample_buffer.audio_buffer_list_with_retained_block_buffer(
+                &mut needed_size,
+                std::ptr::null_mut(),
+                0,
+                None,
+                None,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if size_status != 0 || needed_size < std::mem::size_of::<AudioBufferList>() {
+            return;
+        }
+
+        let words = needed_size.div_ceil(std::mem::size_of::<u64>());
+        let mut storage = vec![0u64; words];
+        let abl_ptr = storage.as_mut_ptr().cast::<AudioBufferList>();
+        let mut block_buf_ptr: *mut CMBlockBuffer = std::ptr::null_mut();
+
+        // kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment = 1
+        let status = unsafe {
+            sample_buffer.audio_buffer_list_with_retained_block_buffer(
+                std::ptr::null_mut(),
+                abl_ptr,
+                needed_size,
+                None,
+                None,
+                1,
+                &mut block_buf_ptr,
+            )
+        };
+        let _retained_block = NonNull::new(block_buf_ptr).map(|p| unsafe { CFRetained::from_raw(p) });
+        if status != 0 {
+            return;
+        }
+
+        let num_buffers = unsafe { (*abl_ptr).mNumberBuffers as usize };
+        if num_buffers == 0 {
+            return;
+        }
+        let buffers = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::addr_of!((*abl_ptr).mBuffers).cast::<AudioBuffer>(),
+                num_buffers,
+            )
+        };
+
+        let mut converted = Vec::new();
+        if is_float && bits == 32 {
+            if is_non_interleaved {
+                let mut owned_planes: Vec<Vec<f32>> = Vec::with_capacity(num_buffers.min(2));
+                for buf in buffers.iter().take(2) {
+                    if buf.mData.is_null() || buf.mDataByteSize < 4 {
+                        continue;
+                    }
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            buf.mData.cast::<u8>(),
+                            buf.mDataByteSize as usize,
+                        )
+                    };
+                    let floats: Vec<f32> = bytes
+                        .chunks_exact(4)
+                        .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    owned_planes.push(floats);
+                }
+                let refs: Vec<&[f32]> = owned_planes.iter().map(Vec::as_slice).collect();
+                mix_planar_f32_to_stereo_s16le(&refs, &mut converted);
+            } else {
+                let buf = &buffers[0];
+                if buf.mData.is_null() || buf.mDataByteSize < 4 {
+                    return;
+                }
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(buf.mData.cast::<u8>(), buf.mDataByteSize as usize)
+                };
+                let floats: Vec<f32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                mix_interleaved_f32_to_stereo_s16le(&floats, src_channels, &mut converted);
+            }
+        } else if is_signed_int && bits == 16 && !is_non_interleaved {
+            let buf = &buffers[0];
+            if buf.mData.is_null() || buf.mDataByteSize < 2 {
+                return;
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(buf.mData.cast::<u8>(), buf.mDataByteSize as usize)
+            };
+            let ints: Vec<i16> = bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_ne_bytes([c[0], c[1]]))
+                .collect();
+            mix_interleaved_i16_to_stereo_s16le(&ints, src_channels, &mut converted);
+        } else {
+            return;
+        }
+
+        if converted.is_empty() || !self.running.load(Ordering::Acquire) {
+            return;
+        }
+
+        // 每 20ms（48kHz 下 960 帧 = 3840 字节）切成固定小包，兼顾低延迟与吞吐。
+        let chunk_bytes = ((sample_rate as usize / 50).max(1)) * usize::from(TARGET_CHANNELS) * 2;
+        let Ok(mut acc) = self.accumulator.lock() else {
+            return;
+        };
+        acc.extend_from_slice(&converted);
+        while acc.len() >= chunk_bytes {
+            let tail = acc.split_off(chunk_bytes);
+            let pcm_s16le = std::mem::replace(&mut *acc, tail);
+            let _ = self.tx.try_send(AudioChunk {
+                sample_rate,
+                channels: TARGET_CHANNELS,
+                pcm_s16le,
+                pts_ms: self.started.elapsed().as_millis() as u64,
+            });
+        }
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "NearDeskAudioStreamOutput"]
+    #[ivars = AudioOutputVars]
+    struct AudioStreamOutput;
+
+    unsafe impl NSObjectProtocol for AudioStreamOutput {}
+
+    unsafe impl SCStreamOutput for AudioStreamOutput {
+        #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
+        #[allow(non_snake_case)]
+        unsafe fn stream_didOutputSampleBuffer_ofType(
+            &self,
+            _stream: &SCStream,
+            sample_buffer: &CMSampleBuffer,
+            of_type: SCStreamOutputType,
+        ) {
+            if of_type == SCStreamOutputType::Audio {
+                unsafe { self.ivars().handle_audio_sample_buffer(sample_buffer) };
+            }
+        }
+    }
+);
+
+impl AudioStreamOutput {
+    fn new(tx: SyncSender<AudioChunk>, running: Arc<AtomicBool>, started: Instant) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(AudioOutputVars {
+            tx,
+            running,
+            started,
+            accumulator: Mutex::new(Vec::with_capacity(8192)),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+pub(crate) struct PlatformAudioSource {
+    stream: Retained<SCStream>,
+    _output: Retained<AudioStreamOutput>,
+    _queue: Retained<DispatchQueue>,
+    running: Arc<AtomicBool>,
+    rx: Receiver<AudioChunk>,
+    format: AudioFormatInfo,
+}
+
+unsafe impl Send for PlatformAudioSource {}
+
+impl PlatformAudioSource {
+    pub fn new() -> Result<Self> {
+        let content = shareable_content()?;
+        let display = unsafe {
+            content
+                .displays()
+                .iter()
+                .next()
+                .ok_or_else(|| anyhow!("没有可用于音频采集的显示器"))?
+        };
+        let excluded: Retained<NSArray<SCWindow>> = NSArray::from_retained_slice(&[]);
+        let (tx, rx) = sync_channel(16);
+        let running = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let output = AudioStreamOutput::new(tx, running.clone(), started);
+        let queue = DispatchQueue::new("NearDeskAudioStreamOutput", DispatchQueueAttr::SERIAL);
+
+        let stream = unsafe {
+            let filter = SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                &display,
+                &excluded,
+            );
+            let config = SCStreamConfiguration::new();
+            config.setCapturesAudio(true);
+            config.setExcludesCurrentProcessAudio(true);
+            config.setSampleRate(TARGET_SAMPLE_RATE as isize);
+            config.setChannelCount(isize::from(TARGET_CHANNELS));
+            // 仅注册音频输出，把视频最小参数压到最低以减小系统开销。
+            config.setWidth(2);
+            config.setHeight(2);
+            config.setMinimumFrameInterval(CMTime::new(1, 1));
+
+            let stream = SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &config,
+                None,
+            );
+            let protocol: &ProtocolObject<dyn SCStreamOutput> = ProtocolObject::from_ref(&*output);
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    protocol,
+                    SCStreamOutputType::Audio,
+                    Some(&queue),
+                )
+                .map_err(|err| anyhow!("注册 ScreenCaptureKit 音频输出失败：{}", error_message(&err)))?;
+            stream
+        };
+
+        running.store(true, Ordering::Release);
+        let (start_tx, start_rx) = sync_channel::<std::result::Result<(), String>>(1);
+        let start_handler = RcBlock::new(move |error: *mut NSError| {
+            let res = if error.is_null() {
+                Ok(())
+            } else {
+                Err(error_message(unsafe { &*error }))
+            };
+            let _ = start_tx.send(res);
+        });
+        unsafe { stream.startCaptureWithCompletionHandler(Some(&start_handler)) };
+
+        match start_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                running.store(false, Ordering::Release);
+                return Err(anyhow!("启动系统音频采集失败：{msg}"));
+            }
+            Err(_) => {
+                running.store(false, Ordering::Release);
+                return Err(anyhow!("启动系统音频采集超时"));
+            }
+        }
+
+        Ok(Self {
+            stream,
+            _output: output,
+            _queue: queue.into(),
+            running,
+            rx,
+            format: AudioFormatInfo {
+                sample_rate: TARGET_SAMPLE_RATE,
+                channels: TARGET_CHANNELS,
+            },
+        })
+    }
+
+    pub fn format(&self) -> AudioFormatInfo {
+        self.format
+    }
+
+    pub fn next_chunk(&mut self, timeout: Duration) -> Result<Option<AudioChunk>> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(anyhow!("系统音频采集流已中断")),
+        }
+    }
+}
+
+impl Drop for PlatformAudioSource {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+        let (tx, rx) = sync_channel(1);
+        let handler = RcBlock::new(move |_: *mut NSError| {
+            let _ = tx.send(());
+        });
+        unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&handler)) };
+        let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+}

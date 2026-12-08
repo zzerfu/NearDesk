@@ -34,6 +34,7 @@ import {
   toHostConfig,
   uninstallInputService,
 } from "./api";
+import { PcmAudioPlayer } from "./audio";
 import { StreamClient, type WelcomeInfo } from "./stream";
 
 function el<T extends HTMLElement>(id: string): T {
@@ -86,6 +87,8 @@ const dom = {
   hudKbps: el<HTMLSpanElement>("hudKbps"),
   hudLatency: el<HTMLSpanElement>("hudLatency"),
   hudResolution: el<HTMLSpanElement>("hudResolution"),
+  btnAudio: el<HTMLButtonElement>("btnAudio"),
+  audioVolume: el<HTMLInputElement>("audioVolume"),
   btnKeyframe: el<HTMLButtonElement>("btnKeyframe"),
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
   textPopover: el<HTMLDivElement>("textPopover"),
@@ -113,6 +116,7 @@ const dom = {
   setToken: el<HTMLInputElement>("setToken"),
   setSwap: el<HTMLInputElement>("setSwap"),
   setAllowInput: el<HTMLInputElement>("setAllowInput"),
+  setEnableAudio: el<HTMLInputElement>("setEnableAudio"),
   setAutoStart: el<HTMLInputElement>("setAutoStart"),
 };
 
@@ -121,6 +125,9 @@ let appInfo: AppInfo | null = null;
 let snapshot: HostSnapshot | null = null;
 let peers: PeerView[] = [];
 let stream: StreamClient | null = null;
+let audioPlayer: PcmAudioPlayer | null = null;
+let audioAvailable = false;
+let audioMuted = false;
 let displays: DisplayDto[] = [];
 let canvasCtx: CanvasRenderingContext2D | null = null;
 let isFullscreenActive = false;
@@ -419,13 +426,35 @@ function enterViewer(peerName: string): void {
   dom.hudPeer.textContent = peerName;
   dom.hudCodec.textContent = "—";
   dom.hudFps.textContent = "0 fps";
+  dom.hudFps.title = "编码发送帧率 / 采集帧率";
   dom.hudKbps.textContent = "0 kbps";
+  dom.hudKbps.title = "实际码率 / 目标码率";
   dom.hudLatency.textContent = "— ms";
   dom.hudResolution.textContent = "—";
+  audioAvailable = false;
+  audioMuted = false;
+  renderAudioControls();
+}
+
+function renderAudioControls(): void {
+  dom.btnAudio.disabled = !audioAvailable;
+  dom.audioVolume.disabled = !audioAvailable;
+  dom.btnAudio.classList.toggle("muted", !audioAvailable || audioMuted);
+  dom.btnAudio.textContent = !audioAvailable ? "无声音" : audioMuted ? "已静音" : "声音";
+  dom.btnAudio.title = !audioAvailable
+    ? "被控端未开启声音共享"
+    : audioMuted
+      ? "点击取消静音"
+      : "点击静音";
 }
 
 function leaveViewer(): void {
   void exitFullscreenIfNeeded();
+  audioPlayer?.close();
+  audioPlayer = null;
+  audioAvailable = false;
+  audioMuted = false;
+  renderAudioControls();
   dom.viewer.classList.add("hidden");
   dom.textPopover.classList.add("hidden");
   dom.welcome.classList.remove("hidden");
@@ -442,26 +471,78 @@ async function connectTo(address: string, port: number, token: string, name: str
     return;
   }
   stream?.disconnect("切换设备");
+  audioPlayer?.close();
+  audioPlayer = new PcmAudioPlayer();
+  audioPlayer.setVolume(clampNumber(dom.audioVolume.value, 100, 0, 100) / 100);
+  audioPlayer.resume();
 
   enterViewer(name);
   showOverlay(`正在连接 ${name}（${address}:${port}）…`);
+
+  const remote = {
+    format: "",
+    bitrateKbps: 0,
+    screenWidth: 0,
+    screenHeight: 0,
+    encodedWidth: 0,
+    encodedHeight: 0,
+  };
+  const renderResolution = (): void => {
+    if (remote.screenWidth <= 0 || remote.screenHeight <= 0) return;
+    const source = `${remote.screenWidth} × ${remote.screenHeight}`;
+    dom.hudResolution.textContent =
+      remote.encodedWidth > 0 &&
+      (remote.encodedWidth !== remote.screenWidth || remote.encodedHeight !== remote.screenHeight)
+        ? `${source} → ${remote.encodedWidth} × ${remote.encodedHeight}`
+        : source;
+  };
 
   const client = new StreamClient({
     onWelcome: (info: WelcomeInfo) => {
       hideOverlay();
       dom.hudPeer.textContent = info.host;
       dom.hudCodec.textContent = encoderLabel(info.encoder, info.format);
-      dom.hudResolution.textContent = `${info.screen.width} × ${info.screen.height}`;
+      remote.format = info.format;
+      remote.bitrateKbps = info.bitrate_kbps ?? 0;
+      remote.screenWidth = info.screen.width;
+      remote.screenHeight = info.screen.height;
+      audioAvailable = Boolean(info.audio);
+      renderAudioControls();
+      if (audioAvailable) {
+        audioPlayer?.resume();
+      }
+      renderResolution();
     },
     onFrame: ({ source, width, height }) => {
+      if (width > 0 && height > 0) {
+        remote.encodedWidth = width;
+        remote.encodedHeight = height;
+        renderResolution();
+      }
       drawFrame(source, width, height);
     },
+    onAudio: (frame) => {
+      if (!audioMuted) {
+        audioPlayer?.feed(frame.pcm, frame.sampleRate, frame.channels);
+      }
+    },
     onStats: (stats) => {
-      dom.hudFps.textContent = `${Math.round(stats.fps)} fps`;
+      const sentFps = Math.max(0, stats.fps);
+      const captureFps = Math.max(sentFps, stats.capture_fps ?? 0);
+      dom.hudFps.textContent =
+        captureFps > sentFps + 0.5
+          ? `${Math.round(sentFps)} / ${Math.round(captureFps)} fps`
+          : `${Math.round(sentFps)} fps`;
+      dom.hudFps.title = "编码发送帧率 / 采集循环帧率（静止画面会跳帧）";
+
+      const targetMbps = remote.format === "h264" ? remote.bitrateKbps / 1000 : 0;
       dom.hudKbps.textContent =
-        stats.kbps >= 1000
-          ? `${(stats.kbps / 1000).toFixed(1)} Mbps`
-          : `${Math.round(stats.kbps)} kbps`;
+        targetMbps > 0
+          ? `${(stats.kbps / 1000).toFixed(1)} / ${targetMbps.toFixed(0)} Mbps`
+          : stats.kbps >= 1000
+            ? `${(stats.kbps / 1000).toFixed(1)} Mbps`
+            : `${Math.round(stats.kbps)} kbps`;
+      dom.hudKbps.title = "实际码率 / 目标码率（实际码率随画面内容变化）";
     },
     onLatency: (ms) => {
       dom.hudLatency.textContent = `${ms} ms`;
@@ -567,6 +648,7 @@ function bindInputHandlers(): void {
 
   canvas.addEventListener("mousedown", (event) => {
     if (!stream) return;
+    audioPlayer?.resume();
     canvas.focus();
     // 点击前先立即同步鼠标坐标，防止 rAF 节流导致点在上一帧位置。
     sendExactPosition(event);
@@ -817,6 +899,7 @@ async function openSettings(): Promise<void> {
   dom.setToken.value = settings.token;
   dom.setSwap.checked = settings.swap_cmd_ctrl;
   dom.setAllowInput.checked = settings.allow_input;
+  dom.setEnableAudio.checked = settings.enable_audio;
   dom.setAutoStart.checked = settings.auto_start_host;
 
   dom.setDisplay.replaceChildren();
@@ -870,6 +953,7 @@ async function saveSettingsFromForm(): Promise<void> {
     token: dom.setToken.value.trim(),
     swap_cmd_ctrl: dom.setSwap.checked,
     allow_input: dom.setAllowInput.checked,
+    enable_audio: dom.setEnableAudio.checked,
     display_id: dom.setDisplay.value ? Number(dom.setDisplay.value) : null,
     auto_start_host: dom.setAutoStart.checked,
   };
@@ -915,6 +999,27 @@ async function bootstrap(): Promise<void> {
     void connectTo(parsed.host, parsed.port, dom.inputToken.value.trim(), parsed.host);
   });
   dom.btnDisconnect.addEventListener("click", () => disconnect());
+  dom.btnAudio.addEventListener("click", () => {
+    if (!audioAvailable || !stream) return;
+    audioMuted = !audioMuted;
+    audioPlayer?.setMuted(audioMuted);
+    if (!audioMuted) {
+      audioPlayer?.resume();
+    }
+    stream.setAudioEnabled(!audioMuted);
+    renderAudioControls();
+  });
+  dom.audioVolume.addEventListener("input", () => {
+    const vol = clampNumber(dom.audioVolume.value, 100, 0, 100) / 100;
+    if (vol > 0 && audioMuted && audioAvailable && stream) {
+      audioMuted = false;
+      audioPlayer?.setMuted(false);
+      audioPlayer?.resume();
+      stream.setAudioEnabled(true);
+      renderAudioControls();
+    }
+    audioPlayer?.setVolume(vol);
+  });
   dom.btnKeyframe.addEventListener("click", () => stream?.requestKeyframe());
   dom.btnTextToggle.addEventListener("click", () => {
     const hidden = dom.textPopover.classList.toggle("hidden");

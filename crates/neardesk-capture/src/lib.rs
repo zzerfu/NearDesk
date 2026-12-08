@@ -20,7 +20,14 @@ use std::time::Instant;
 #[cfg(feature = "test-util")]
 mod mock;
 #[cfg(feature = "test-util")]
-pub use mock::MockFrameSource;
+pub use mock::{MockAudioSource, MockFrameSource};
+
+mod audio;
+pub use audio::{
+    f32_to_i16, is_silent_s16le, mix_interleaved_f32_to_stereo_s16le,
+    mix_interleaved_i16_to_stereo_s16le, mix_planar_f32_to_stereo_s16le, AudioChunk,
+    AudioFormatInfo, AudioSource, SystemAudioSource,
+};
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -352,7 +359,6 @@ impl Drop for StreamRecorder {
 pub struct XcapSource {
     info: DisplayInfo,
     started: Instant,
-    last_signature: u64,
     last_seq: u64,
     last_width: u32,
     last_height: u32,
@@ -433,7 +439,6 @@ impl XcapSource {
             Ok(Self {
                 info,
                 started: Instant::now(),
-                last_signature: 0,
                 last_seq: 0,
                 last_width: 0,
                 last_height: 0,
@@ -530,16 +535,14 @@ impl FrameSource for XcapSource {
                     self.last_seq = seq;
                     self.last_width = frame.width;
                     self.last_height = frame.height;
-                    let signature = frame_signature(&frame.raw);
-                    let unchanged = !is_first && signature == self.last_signature;
-                    self.last_signature = signature;
-
+                    // ScreenCaptureKit 只在有新画面时回调。这里不再做稀疏抽样指纹：
+                    // 抽样会漏掉光标、文字闪烁等小幅变化，把真实更新误判为静止。
                     Ok(RawFrame {
                         width: frame.width,
                         height: frame.height,
                         rgba: frame.raw,
                         pts_ms: self.started.elapsed().as_millis() as u64,
-                        unchanged,
+                        unchanged: false,
                     })
                 }
                 StreamWaitResult::Closed => {
@@ -575,21 +578,22 @@ impl FrameSource for XcapSource {
                         self.last_seq = seq;
                         self.last_width = frame.width;
                         self.last_height = frame.height;
-                        let signature = frame_signature(&frame.raw);
-                        let unchanged = self.has_first_frame && signature == self.last_signature;
-                        self.last_signature = signature;
                         self.has_first_frame = true;
 
+                        // DXGI VideoRecorder 只在桌面产生新帧时回调；抽样指纹可能漏掉
+                        // 局部像素变化，因此流式路径直接交给编码器，轮询回退仍做去重。
                         return Ok(RawFrame {
                             width: frame.width,
                             height: frame.height,
                             rgba: frame.raw,
                             pts_ms: self.started.elapsed().as_millis() as u64,
-                            unchanged,
+                            unchanged: false,
                         });
                     }
                     StreamWaitResult::Closed => {
                         // DXGI 会话因 UAC/锁屏/分辨率切换中断时，回落到单帧抓图保持连接不断开。
+                        // 重置首帧标记，避免轮询首帧与流式路径的旧指纹比较而被误判为静止。
+                        self.has_first_frame = false;
                         self.stream = None;
                         return self.capture_polling();
                     }

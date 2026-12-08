@@ -90,6 +90,8 @@ impl H264Backend {
                 "1".into(),
                 "-delay".into(),
                 "0".into(),
+                "-rc".into(),
+                "cbr".into(),
                 "-profile:v".into(),
                 "main".into(),
                 "-forced-idr".into(),
@@ -100,6 +102,8 @@ impl H264Backend {
                 "veryfast".into(),
                 "-async_depth".into(),
                 "1".into(),
+                "-rc".into(),
+                "cbr".into(),
                 "-profile:v".into(),
                 "main".into(),
             ],
@@ -801,6 +805,18 @@ mod tests {
         {
             assert!(candidates.contains(&H264Backend::Amf));
             assert!(candidates.contains(&H264Backend::Nvenc));
+        }
+    }
+
+    #[test]
+    fn nvenc_and_qsv_use_cbr_to_honor_target_bitrate() {
+        for backend in [H264Backend::Nvenc, H264Backend::Qsv] {
+            let args = backend.low_latency_args(60);
+            let rc = args
+                .windows(2)
+                .find(|pair| pair[0] == "-rc")
+                .map(|pair| pair[1].as_str());
+            assert_eq!(rc, Some("cbr"), "{} 应使用 CBR", backend.ffmpeg_name());
         }
     }
 
