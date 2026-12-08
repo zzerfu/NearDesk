@@ -18,7 +18,8 @@ NearDesk/
 │   ├── neardesk-protocol/          # 通信协议、帧头与统一键码定义
 │   ├── neardesk-capture/           # 屏幕采集层 (DXGI / ScreenCaptureKit)
 │   ├── neardesk-codec/             # H.264 软/硬编解码抽象层
-│   ├── neardesk-input/             # 底层键鼠注入 (SendInput / CGEvent)
+│   ├── neardesk-input/             # 底层键鼠注入 (SendInput / CGEvent) 与服务 IPC
+│   ├── neardesk-service/           # Windows SYSTEM 输入服务（Session 0 调度 + Session N 注入代理）
 │   ├── neardesk-net/               # 局域网发现、TCP 控制通道、本地 WS 推流
 │   └── neardesk-core/              # Host / Viewer 会话编排核心
 ├── src-tauri/                      # Tauri v2 桌面宿主与平台权限清单
@@ -50,7 +51,9 @@ npm run tauri dev
 ## 平台权限说明
 
 - **macOS**：运行被控端（Host）时，需在「系统设置 → 隐私与安全性」中授予应用 **录屏与系统录音** 及 **辅助功能** 权限。
-- **Windows**：已通过 `app.manifest` 声明 `PerMonitorV2` DPI 感知，确保高分屏缩放下鼠标坐标精准对齐；首次运行请允许局域网防火墙放行端口 `9527` (TCP) 与 `9528` (UDP)。
+- **Windows**：
+  - `NearDesk.exe` 保持 `asInvoker` 非特权运行；通过独立的 `neardesk-service.exe`（Windows 服务 `NearDeskInput`，Session 0 调度 + 当前桌面会话 `SYSTEM` 输入代理）绕过 UIPI 限制，支持控制管理员权限窗口与 UAC 对话框（NSIS 安装时自动注册并启动，亦可在界面内一键安装/启动/卸载）。
+  - 已通过 `app.manifest` 声明 `PerMonitorV2` DPI 感知，确保高分屏缩放下鼠标坐标精准对齐；首次运行请允许局域网防火墙放行端口 `9527` (TCP) 与 `9528` (UDP)。
 
 ## License
 

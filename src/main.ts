@@ -11,12 +11,15 @@ import {
   type AppInfo,
   type DisplayDto,
   type HostSnapshot,
+  type InputServiceStatus,
   type PeerView,
   type Settings,
   type VideoCodecPreference,
   defaultSettings,
   getAppInfo,
+  getInputServiceStatus,
   hostStatus,
+  installInputService,
   isTauri,
   listDisplays,
   loadSettings,
@@ -26,8 +29,10 @@ import {
   saveSettings,
   scanPeers,
   startHost,
+  startInputService,
   stopHost,
   toHostConfig,
+  uninstallInputService,
 } from "./api";
 import { StreamClient, type WelcomeInfo } from "./stream";
 
@@ -60,6 +65,11 @@ const dom = {
   permissionHint: el<HTMLParagraphElement>("permissionHint"),
   linkScreen: el<HTMLAnchorElement>("linkScreen"),
   linkAccess: el<HTMLAnchorElement>("linkAccess"),
+  winServiceHint: el<HTMLParagraphElement>("winServiceHint"),
+  winServiceText: el<HTMLSpanElement>("winServiceText"),
+  linkWinServiceAction: el<HTMLAnchorElement>("linkWinServiceAction"),
+  winServiceSep: el<HTMLSpanElement>("winServiceSep"),
+  linkWinServiceUninstall: el<HTMLAnchorElement>("linkWinServiceUninstall"),
   peerCount: el<HTMLSpanElement>("peerCount"),
   peerList: el<HTMLDivElement>("peerList"),
   btnScan: el<HTMLButtonElement>("btnScan"),
@@ -114,6 +124,8 @@ let stream: StreamClient | null = null;
 let displays: DisplayDto[] = [];
 let canvasCtx: CanvasRenderingContext2D | null = null;
 let isFullscreenActive = false;
+let winServiceBusy = false;
+let winServiceMode: "install" | "start" = "install";
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -216,6 +228,94 @@ function renderHost(): void {
   dom.toggleHost.disabled = !isTauri;
   if (!isTauri) {
     dom.hostState.textContent = "浏览器预览模式，请在 Tauri 窗口中运行被控";
+  }
+  renderWinServiceHint();
+}
+
+function renderWinServiceHint(): void {
+  const show = isTauri && appInfo?.os === "windows";
+  dom.winServiceHint.classList.toggle("hidden", !show);
+  if (!show || !appInfo) return;
+
+  const svc: InputServiceStatus = appInfo.input_service;
+  dom.winServiceHint.classList.toggle("ok", svc.agent_ready);
+  dom.linkWinServiceAction.classList.toggle("disabled", winServiceBusy);
+  dom.linkWinServiceUninstall.classList.toggle("disabled", winServiceBusy);
+
+  if (svc.agent_ready) {
+    dom.winServiceText.textContent = "系统服务运行中（支持管理员窗口）· ";
+    dom.linkWinServiceAction.classList.add("hidden");
+    dom.winServiceSep.classList.add("hidden");
+    dom.linkWinServiceUninstall.classList.remove("hidden");
+  } else if (svc.installed && !svc.running) {
+    winServiceMode = "start";
+    dom.winServiceText.textContent = "系统服务未启动（无法控制管理员窗口）：";
+    dom.linkWinServiceAction.textContent = "启动服务";
+    dom.linkWinServiceAction.classList.remove("hidden");
+    dom.winServiceSep.classList.remove("hidden");
+    dom.linkWinServiceUninstall.classList.remove("hidden");
+  } else if (svc.installed && svc.running) {
+    winServiceMode = "install";
+    dom.winServiceText.textContent = "系统服务正在启动输入代理，如持续不可用可尝试：";
+    dom.linkWinServiceAction.textContent = "修复安装";
+    dom.linkWinServiceAction.classList.remove("hidden");
+    dom.winServiceSep.classList.remove("hidden");
+    dom.linkWinServiceUninstall.classList.remove("hidden");
+  } else if (svc.process_elevated) {
+    winServiceMode = "install";
+    dom.winServiceText.textContent = "当前以管理员权限运行：";
+    dom.linkWinServiceAction.textContent = "安装系统服务";
+    dom.linkWinServiceAction.classList.remove("hidden");
+    dom.winServiceSep.classList.add("hidden");
+    dom.linkWinServiceUninstall.classList.add("hidden");
+  } else {
+    winServiceMode = "install";
+    dom.winServiceText.textContent = "未安装系统服务（管理员窗口下键鼠无效）：";
+    dom.linkWinServiceAction.textContent = "安装系统服务";
+    dom.linkWinServiceAction.classList.remove("hidden");
+    dom.winServiceSep.classList.add("hidden");
+    dom.linkWinServiceUninstall.classList.add("hidden");
+  }
+}
+
+async function refreshWinServiceStatus(): Promise<void> {
+  if (!isTauri || appInfo?.os !== "windows") return;
+  try {
+    const status = await getInputServiceStatus();
+    if (appInfo) {
+      appInfo.input_service = status;
+      renderWinServiceHint();
+    }
+  } catch {
+    /* 忽略状态轮询错误 */
+  }
+}
+
+async function handleWinServiceAction(kind: "action" | "uninstall"): Promise<void> {
+  if (winServiceBusy) return;
+  winServiceBusy = true;
+  renderWinServiceHint();
+  try {
+    let next: InputServiceStatus;
+    if (kind === "uninstall") {
+      next = await uninstallInputService();
+      toast("已卸载系统输入服务");
+    } else if (winServiceMode === "start") {
+      next = await startInputService();
+      toast(next.agent_ready ? "系统输入服务已启动" : "已发送启动指令，代理准备中");
+    } else {
+      next = await installInputService();
+      toast(next.agent_ready ? "系统输入服务已安装并启动" : "系统输入服务已安装");
+    }
+    if (appInfo) {
+      appInfo.input_service = next;
+    }
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error), "error");
+    await refreshWinServiceStatus();
+  } finally {
+    winServiceBusy = false;
+    renderWinServiceHint();
   }
 }
 
@@ -680,6 +780,7 @@ async function toggleHost(enabled: boolean): Promise<void> {
   } finally {
     dom.toggleHost.disabled = !isTauri;
     renderHost();
+    void refreshWinServiceStatus();
   }
 }
 
@@ -860,6 +961,14 @@ async function bootstrap(): Promise<void> {
   dom.linkAccess.addEventListener("click", (event) => {
     event.preventDefault();
     void openSystemSettings("accessibility");
+  });
+  dom.linkWinServiceAction.addEventListener("click", (event) => {
+    event.preventDefault();
+    void handleWinServiceAction("action");
+  });
+  dom.linkWinServiceUninstall.addEventListener("click", (event) => {
+    event.preventDefault();
+    void handleWinServiceAction("uninstall");
   });
 
   try {

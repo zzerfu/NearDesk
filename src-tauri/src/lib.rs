@@ -128,6 +128,10 @@ pub fn run() {
             commands::load_settings,
             commands::save_settings,
             commands::open_system_settings,
+            commands::get_input_service_status,
+            commands::install_input_service,
+            commands::start_input_service,
+            commands::uninstall_input_service,
         ])
         .run(tauri::generate_context!())
         .expect("NearDesk 启动失败");

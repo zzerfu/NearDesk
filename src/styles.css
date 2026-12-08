@@ -401,6 +401,17 @@ select {
   text-underline-offset: 2px;
 }
 
+.hint.ok {
+  background: rgba(34, 197, 94, 0.1);
+  border-color: rgba(34, 197, 94, 0.28);
+  color: #b7f2c9;
+}
+
+.hint a.disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
 .connect-form {
   display: grid;
   gap: 8px;

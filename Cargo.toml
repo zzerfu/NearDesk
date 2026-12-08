@@ -5,6 +5,7 @@ members = [
     "crates/neardesk-capture",
     "crates/neardesk-codec",
     "crates/neardesk-input",
+    "crates/neardesk-service",
     "crates/neardesk-net",
     "crates/neardesk-core",
     "src-tauri",

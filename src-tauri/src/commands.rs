@@ -2,6 +2,9 @@
 
 use crate::settings::Settings;
 use crate::AppState;
+use neardesk_core::input::{
+    query_service_status, run_elevated_service_action, InputServiceStatus, ServiceAction,
+};
 use neardesk_core::{capture, HostConfig, HostSnapshot, PeerView};
 use serde::Serialize;
 use std::time::Duration;
@@ -18,6 +21,7 @@ pub struct AppInfo {
     pub hostname: String,
     pub hw_encoder: Option<String>,
     pub screen_capture_granted: bool,
+    pub input_service: InputServiceStatus,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +49,9 @@ pub async fn get_app_info(app: AppHandle) -> AppInfo {
         .ok()
         .flatten()
         .map(str::to_string);
+    let input_service = tokio::task::spawn_blocking(query_service_status)
+        .await
+        .unwrap_or_default();
 
     AppInfo {
         name: product,
@@ -56,6 +63,7 @@ pub async fn get_app_info(app: AppHandle) -> AppInfo {
         hostname: neardesk_core::system_name(),
         hw_encoder,
         screen_capture_granted: capture::has_screen_capture_permission(),
+        input_service,
     }
 }
 
@@ -121,6 +129,37 @@ pub fn load_settings(app: AppHandle) -> Settings {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
     settings.save(&app)
+}
+
+#[tauri::command]
+pub async fn get_input_service_status() -> InputServiceStatus {
+    tokio::task::spawn_blocking(query_service_status)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn install_input_service() -> Result<InputServiceStatus, String> {
+    tokio::task::spawn_blocking(|| run_elevated_service_action(ServiceAction::InstallAndStart))
+        .await
+        .map_err(|err| format!("安装输入服务任务失败：{err}"))?
+        .map_err(to_error)
+}
+
+#[tauri::command]
+pub async fn start_input_service() -> Result<InputServiceStatus, String> {
+    tokio::task::spawn_blocking(|| run_elevated_service_action(ServiceAction::Start))
+        .await
+        .map_err(|err| format!("启动输入服务任务失败：{err}"))?
+        .map_err(to_error)
+}
+
+#[tauri::command]
+pub async fn uninstall_input_service() -> Result<InputServiceStatus, String> {
+    tokio::task::spawn_blocking(|| run_elevated_service_action(ServiceAction::Uninstall))
+        .await
+        .map_err(|err| format!("卸载输入服务任务失败：{err}"))?
+        .map_err(to_error)
 }
 
 /// 打开系统的隐私设置页面，省得用户自己在一堆开关里翻。

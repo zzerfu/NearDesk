@@ -3,6 +3,12 @@
 //! 主控端只发送「相对屏幕的比例坐标」，由这里换算成被控端的绝对坐标并注入，
 //! 因此两端 DPI / Retina 缩放不一致也不会出现偏移。
 
+pub mod ipc;
+pub mod service_client;
+
+pub use ipc::InputServiceStatus;
+pub use service_client::{query_service_status, run_elevated_service_action, ServiceAction};
+
 use anyhow::{Context, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use neardesk_protocol::{InputEvent, MouseBtn, ScreenInfo};
@@ -94,6 +100,10 @@ impl InputInjector {
 
     pub fn pointer(&self) -> PointerSpace {
         self.pointer
+    }
+
+    pub fn has_held_inputs(&self) -> bool {
+        !self.held_keys.is_empty() || self.held_buttons.iter().any(|&held| held)
     }
 
     /// 释放所有当前仍处于按下状态的按键与鼠标按钮，防止窗口失焦或断连时卡键。
@@ -394,24 +404,160 @@ impl InputPump {
                     while rx.blocking_recv().is_some() {}
                     return;
                 }
-                let mut injector = match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
-                    Ok(injector) => injector,
-                    Err(err) => {
-                        tracing::error!(error = %err, "输入注入初始化失败，本次会话只读");
-                        while rx.blocking_recv().is_some() {}
-                        return;
-                    }
-                };
-                let mut pending: Option<InputEvent> = None;
-                while let Some(event) = next_coalesced_event(&mut rx, &mut pending) {
-                    if let Err(err) = injector.apply(&event) {
-                        tracing::warn!(error = %err, "输入事件注入失败");
-                    }
+                #[cfg(windows)]
+                {
+                    run_windows_pump(&mut rx, screen, swap_cmd_ctrl, allow_input);
                 }
-                injector.release_all();
+                #[cfg(not(windows))]
+                {
+                    run_local_pump(&mut rx, screen, swap_cmd_ctrl, allow_input);
+                }
             })
             .expect("创建输入注入线程失败");
         Self { tx }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_local_pump(
+    rx: &mut tokio::sync::mpsc::Receiver<InputEvent>,
+    screen: ScreenInfo,
+    swap_cmd_ctrl: bool,
+    allow_input: bool,
+) {
+    let mut injector = match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
+        Ok(injector) => injector,
+        Err(err) => {
+            tracing::error!(error = %err, "输入注入初始化失败，本次会话只读");
+            while rx.blocking_recv().is_some() {}
+            return;
+        }
+    };
+    let mut pending: Option<InputEvent> = None;
+    while let Some(event) = next_coalesced_event(rx, &mut pending) {
+        if let Err(err) = injector.apply(&event) {
+            tracing::warn!(error = %err, "输入事件注入失败");
+        }
+    }
+    injector.release_all();
+}
+
+#[cfg(windows)]
+fn try_connect_service_client(
+    screen: &ScreenInfo,
+    swap_cmd_ctrl: bool,
+    allow_input: bool,
+) -> Result<service_client::ServiceInputClient> {
+    let mut client = service_client::ServiceInputClient::connect(250)?;
+    client.configure(*screen, swap_cmd_ctrl, allow_input)?;
+    Ok(client)
+}
+
+#[cfg(windows)]
+fn run_windows_pump(
+    rx: &mut tokio::sync::mpsc::Receiver<InputEvent>,
+    screen: ScreenInfo,
+    swap_cmd_ctrl: bool,
+    allow_input: bool,
+) {
+    enum Backend {
+        Service(service_client::ServiceInputClient),
+        Local(InputInjector),
+    }
+
+    let mut backend = match try_connect_service_client(&screen, swap_cmd_ctrl, allow_input) {
+        Ok(client) => {
+            tracing::info!("已连接到 Windows SYSTEM 输入服务代理");
+            Backend::Service(client)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "未连接到 SYSTEM 输入服务，将回退到进程内注入（管理员权限窗口下可能无效）"
+            );
+            match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
+                Ok(injector) => Backend::Local(injector),
+                Err(local_err) => {
+                    tracing::error!(error = %local_err, "本地输入注入初始化失败，本次会话只读");
+                    while rx.blocking_recv().is_some() {}
+                    return;
+                }
+            }
+        }
+    };
+
+    let mut last_service_retry = std::time::Instant::now();
+    let mut pending: Option<InputEvent> = None;
+
+    while let Some(event) = next_coalesced_event(rx, &mut pending) {
+        if let Backend::Local(injector) = &backend {
+            if !injector.has_held_inputs()
+                && last_service_retry.elapsed() >= std::time::Duration::from_secs(5)
+            {
+                last_service_retry = std::time::Instant::now();
+                if let Ok(client) = try_connect_service_client(&screen, swap_cmd_ctrl, allow_input)
+                {
+                    tracing::info!("已恢复连接到 Windows SYSTEM 输入服务代理");
+                    backend = Backend::Service(client);
+                }
+            }
+        }
+
+        match &mut backend {
+            Backend::Service(client) => {
+                let send_res = match &event {
+                    InputEvent::ReleaseModifiers => client.release_all(),
+                    other => client.send_input(other),
+                };
+                if let Err(err) = send_res {
+                    tracing::warn!(error = %err, "向 SYSTEM 输入服务发送事件失败，尝试重连");
+                    match try_connect_service_client(&screen, swap_cmd_ctrl, allow_input) {
+                        Ok(mut reconnected) => {
+                            let retry_res = match &event {
+                                InputEvent::ReleaseModifiers => reconnected.release_all(),
+                                other => reconnected.send_input(other),
+                            };
+                            if let Err(retry_err) = retry_res {
+                                tracing::warn!(error = %retry_err, "重连后发送输入失败，回退到本地注入");
+                                if let Ok(mut local) =
+                                    InputInjector::new(&screen, swap_cmd_ctrl, allow_input)
+                                {
+                                    let _ = local.apply(&event);
+                                    backend = Backend::Local(local);
+                                    last_service_retry = std::time::Instant::now();
+                                }
+                            } else {
+                                backend = Backend::Service(reconnected);
+                            }
+                        }
+                        Err(reconnect_err) => {
+                            tracing::warn!(error = %reconnect_err, "重连 SYSTEM 输入服务失败，回退到本地注入");
+                            if let Ok(mut local) =
+                                InputInjector::new(&screen, swap_cmd_ctrl, allow_input)
+                            {
+                                let _ = local.apply(&event);
+                                backend = Backend::Local(local);
+                                last_service_retry = std::time::Instant::now();
+                            }
+                        }
+                    }
+                }
+            }
+            Backend::Local(injector) => {
+                if let Err(err) = injector.apply(&event) {
+                    tracing::warn!(error = %err, "输入事件注入失败");
+                }
+            }
+        }
+    }
+
+    match &mut backend {
+        Backend::Service(client) => {
+            let _ = client.release_all();
+        }
+        Backend::Local(injector) => {
+            injector.release_all();
+        }
     }
 }
 

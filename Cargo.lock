@@ -2463,8 +2463,11 @@ dependencies = [
  "anyhow",
  "enigo",
  "neardesk-protocol",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2493,6 +2496,19 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "neardesk-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "neardesk-input",
+ "neardesk-protocol",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

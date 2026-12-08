@@ -20,6 +20,15 @@ export interface ScreenInfo {
   origin_y?: number;
 }
 
+export interface InputServiceStatus {
+  supported: boolean;
+  installed: boolean;
+  running: boolean;
+  agent_ready: boolean;
+  process_elevated: boolean;
+  binary_found: boolean;
+}
+
 export interface AppInfo {
   name: string;
   os: string;
@@ -30,6 +39,7 @@ export interface AppInfo {
   hostname: string;
   hw_encoder: string | null;
   screen_capture_granted: boolean;
+  input_service: InputServiceStatus;
 }
 
 export interface PeerView {
@@ -175,6 +185,14 @@ export async function getAppInfo(): Promise<AppInfo> {
     hostname: "浏览器预览",
     hw_encoder: null,
     screen_capture_granted: true,
+    input_service: {
+      supported: false,
+      installed: false,
+      running: false,
+      agent_ready: false,
+      process_elevated: false,
+      binary_found: false,
+    },
   };
 }
 
@@ -249,6 +267,35 @@ export async function saveSettings(settings: Settings): Promise<void> {
 export async function openSystemSettings(kind: "screen" | "accessibility"): Promise<void> {
   if (!isTauri) return;
   await invoke("open_system_settings", { kind });
+}
+
+const emptyInputService: InputServiceStatus = {
+  supported: false,
+  installed: false,
+  running: false,
+  agent_ready: false,
+  process_elevated: false,
+  binary_found: false,
+};
+
+export async function getInputServiceStatus(): Promise<InputServiceStatus> {
+  if (!isTauri) return { ...emptyInputService };
+  return invoke<InputServiceStatus>("get_input_service_status");
+}
+
+export async function installInputService(): Promise<InputServiceStatus> {
+  if (!isTauri) return { ...emptyInputService };
+  return invoke<InputServiceStatus>("install_input_service");
+}
+
+export async function startInputService(): Promise<InputServiceStatus> {
+  if (!isTauri) return { ...emptyInputService };
+  return invoke<InputServiceStatus>("start_input_service");
+}
+
+export async function uninstallInputService(): Promise<InputServiceStatus> {
+  if (!isTauri) return { ...emptyInputService };
+  return invoke<InputServiceStatus>("uninstall_input_service");
 }
 
 export async function onSessionEvent(handler: (event: SessionEvent) => void): Promise<UnlistenFn> {
