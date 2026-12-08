@@ -17,10 +17,13 @@ jobs:
         include:
           - platform: macos-latest
             args: '--target aarch64-apple-darwin'
+            apple_signing_identity: '-'
           - platform: macos-latest
             args: '--target x86_64-apple-darwin'
+            apple_signing_identity: '-'
           - platform: windows-latest
             args: ''
+            apple_signing_identity: ''
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -48,6 +51,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # ad-hoc 签名：Apple 芯片要求 .app 的签名覆盖资源目录，否则 Gatekeeper 会报「已损坏」
+          APPLE_SIGNING_IDENTITY: ${{ matrix.apple_signing_identity }}
         with:
           tagName: v__VERSION__
           releaseName: 'NearDesk v__VERSION__'
