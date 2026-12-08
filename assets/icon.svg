@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="plate" gradientUnits="userSpaceOnUse" x1="102.5" y1="102.5" x2="921.5" y2="921.5">
+      <stop offset="0%" stop-color="#FEFDFE"/>
+      <stop offset="100%" stop-color="#D4E4FF"/>
+    </linearGradient>
+    <linearGradient id="glyph" gradientUnits="userSpaceOnUse" x1="200" y1="260" x2="830" y2="780">
+      <stop offset="0%" stop-color="#2D7BFF"/>
+      <stop offset="48%" stop-color="#22B9EC"/>
+      <stop offset="100%" stop-color="#35D69A"/>
+    </linearGradient>
+  </defs>
+  <rect x="102.5" y="102.5" width="819" height="819" rx="183" ry="183" fill="url(#plate)"/>
+  <g fill="url(#glyph)" stroke="url(#glyph)" stroke-width="14" stroke-linejoin="round">
+    <path d="M 310,300 H 406 V 698 A 26,26 0 0 1 380,724 H 336 A 26,26 0 0 1 310,698 Z"/>
+    <path d="M 618,326 A 26,26 0 0 1 644,300 H 688 A 26,26 0 0 1 714,326 V 724 H 618 Z"/>
+    <polygon points="310.00,300.00 425.00,300.00 714.00,704.45 714.00,724.00 603.00,724.00 310.00,319.55" stroke="none"/>
+    <polygon points="236,300 480,300 358,180"/>
+    <polygon points="544,724 788,724 666,844"/>
+  </g>
+</svg>
