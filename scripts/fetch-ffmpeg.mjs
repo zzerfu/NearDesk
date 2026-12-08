@@ -10,12 +10,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-if (process.platform !== "win32") {
+// 非 Windows 不需要该边车；NEARDESK_FORCE_FETCH=1 可强制拉取用于验证链路。
+if (process.platform !== "win32" && !process.env.NEARDESK_FORCE_FETCH) {
   process.exit(0);
 }
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const version = process.env.NEARDESK_FFMPEG_VERSION ?? "7.1.1";
+const version = process.env.NEARDESK_FFMPEG_VERSION ?? "8.1.4";
 const cacheDir = path.join(rootDir, "vendor", "ffmpeg");
 const cachedExe = path.join(cacheDir, "ffmpeg.exe");
 const binariesDir = path.join(rootDir, "src-tauri", "binaries");
