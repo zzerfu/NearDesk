@@ -96,7 +96,7 @@ CONFIGURE_BASE=(
     --enable-muxer=flv
     --enable-mediafoundation
     --enable-d3d11va
-    --extra-cflags=-O2
+    --extra-cflags=-O2 -I"$MINGW_PREFIX/include/vpl"
     --extra-ldflags=-static
 )
 
