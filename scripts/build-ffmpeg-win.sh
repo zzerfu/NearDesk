@@ -96,13 +96,16 @@ CONFIGURE_BASE=(
     --enable-muxer=flv
     --enable-mediafoundation
     --enable-d3d11va
-    --extra-cflags=-O2 -I"$MINGW_PREFIX/include/vpl"
+    --enable-d3d12va
+    # MSYS2 把 oneVPL 头文件放在 include/vpl/，而 configure 直接找 mfxvideo.h
+    --extra-cflags="-O2 -I$MINGW_PREFIX/include/vpl"
     --extra-ldflags=-static
 )
 
-ENCODERS_FULL="h264_nvenc,h264_amf,h264_qsv,h264_mf"
-ENCODERS_NO_QSV="h264_nvenc,h264_amf,h264_mf"
-ENCODERS_NO_AMF="h264_nvenc,h264_qsv,h264_mf"
+ENCODERS_FULL="h264_nvenc,h264_amf,h264_qsv,h264_mf,h264_d3d12va"
+ENCODERS_NO_QSV="h264_nvenc,h264_amf,h264_mf,h264_d3d12va"
+ENCODERS_CORE="h264_nvenc,h264_amf,h264_mf"
+ENCODERS_NO_AMF="h264_nvenc,h264_mf"
 ENCODERS_MF_ONLY="h264_mf"
 
 log "pkg-config 可用依赖"
@@ -120,14 +123,17 @@ if ! configure_with "$ENCODERS_FULL" --enable-ffnvcodec --enable-nvenc --enable-
     log "全量配置失败，回退：去掉 QSV"
     tail -40 "$WORK_DIR/configure.log" || true
     grep -A20 "libvpl" "$SRC_DIR/ffbuild/config.log" 2>/dev/null | head -40 || true
-    ls -la "$MINGW_PREFIX/lib"/libvpl* 2>/dev/null || true
     if ! configure_with "$ENCODERS_NO_QSV" --enable-ffnvcodec --enable-nvenc --enable-amf; then
-        log "再次回退：去掉 AMF"
+        log "再次回退：去掉 D3D12 编码器"
         tail -40 "$WORK_DIR/configure.log" || true
-        if ! configure_with "$ENCODERS_NO_AMF" --enable-ffnvcodec --enable-nvenc --enable-libvpl; then
-            log "最终回退：仅 MediaFoundation"
+        if ! configure_with "$ENCODERS_CORE" --enable-ffnvcodec --enable-nvenc --enable-amf; then
+            log "再次回退：去掉 AMF"
             tail -40 "$WORK_DIR/configure.log" || true
-            configure_with "$ENCODERS_MF_ONLY"
+            if ! configure_with "$ENCODERS_NO_AMF" --enable-ffnvcodec --enable-nvenc; then
+                log "最终回退：仅 MediaFoundation"
+                tail -40 "$WORK_DIR/configure.log" || true
+                configure_with "$ENCODERS_MF_ONLY"
+            fi
         fi
     fi
 fi
