@@ -17,6 +17,8 @@ ROOT_DIR="${ROOT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 WORK_DIR="${WORK_DIR:-$ROOT_DIR/build-ffmpeg}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/vendor/ffmpeg}"
 PREFIX="${PREFIX:-$WORK_DIR/prefix}"
+# 头文件与 pkg-config 必须装进工具链前缀，configure 才会找到 ffnvcodec / AMF
+MINGW_PREFIX="${MINGW_PREFIX:-/mingw64}"
 
 mkdir -p "$WORK_DIR" "$OUT_DIR"
 
@@ -36,15 +38,18 @@ if [ ! -d "$WORK_DIR/nv-codec-headers" ]; then
         "$WORK_DIR/nv-codec-headers" ||
         git clone --depth 1 https://github.com/FFmpeg/nv-codec-headers.git "$WORK_DIR/nv-codec-headers"
 fi
-make -C "$WORK_DIR/nv-codec-headers" install PREFIX="$PREFIX" >/dev/null
+make -C "$WORK_DIR/nv-codec-headers" install PREFIX="$MINGW_PREFIX" >/dev/null
+test -f "$MINGW_PREFIX/lib/pkgconfig/ffnvcodec.pc" && echo "ffnvcodec.pc 就绪"
 
 log "安装 AMF 头文件（AMD 编织器编译期头文件，运行时由驱动提供 DLL）"
 if [ ! -d "$WORK_DIR/AMF" ]; then
     git clone --depth 1 https://github.com/GPUOpen-LibrariesAndSDKs/AMF.git "$WORK_DIR/AMF"
 fi
-mkdir -p "$PREFIX/include"
-cp -r "$WORK_DIR/AMF/amf/public/include/." "$PREFIX/include/"
-test -f "$PREFIX/include/AMF/core/Version.h" && echo "AMF 头文件就绪"
+# FFmpeg 以 "AMF/core/Version.h" 查找，因此目录名必须是 AMF
+mkdir -p "$MINGW_PREFIX/include"
+rm -rf "$MINGW_PREFIX/include/AMF"
+cp -r "$WORK_DIR/AMF/amf/public/include" "$MINGW_PREFIX/include/AMF"
+test -f "$MINGW_PREFIX/include/AMF/core/Version.h" && echo "AMF 头文件就绪"
 
 # ---------------------------------------------------------------- 源码
 
@@ -89,6 +94,7 @@ CONFIGURE_BASE=(
     --enable-avfilter
     --enable-filter=scale,format,null
     --enable-muxer=flv
+    --enable-mediafoundation
     --extra-cflags=-O2
     --extra-ldflags=-static
 )
@@ -97,6 +103,10 @@ ENCODERS_FULL="h264_nvenc,h264_amf,h264_qsv,h264_mf"
 ENCODERS_NO_QSV="h264_nvenc,h264_amf,h264_mf"
 ENCODERS_NO_AMF="h264_nvenc,h264_qsv,h264_mf"
 ENCODERS_MF_ONLY="h264_mf"
+
+log "pkg-config 可用依赖"
+pkg-config --list-all 2>/dev/null | grep -Ei "vpl|ffnvcodec|amf" || echo "(无匹配)"
+pkg-config --libs --static vpl 2>/dev/null || echo "vpl 静态链接信息不可用"
 
 configure_with() {
     local encoders="$1"; shift
