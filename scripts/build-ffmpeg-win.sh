@@ -95,6 +95,7 @@ CONFIGURE_BASE=(
     --enable-filter=scale,format,null
     --enable-muxer=flv
     --enable-mediafoundation
+    --enable-d3d11va
     --extra-cflags=-O2
     --extra-ldflags=-static
 )
@@ -118,7 +119,7 @@ configure_with() {
 if ! configure_with "$ENCODERS_FULL" --enable-ffnvcodec --enable-nvenc --enable-amf --enable-libvpl; then
     log "全量配置失败，回退：去掉 QSV"
     tail -40 "$WORK_DIR/configure.log" || true
-    grep -B4 -A12 "libvpl" "$SRC_DIR/ffbuild/config.log" 2>/dev/null | head -30 || true
+    grep -A20 "libvpl" "$SRC_DIR/ffbuild/config.log" 2>/dev/null | head -40 || true
     ls -la "$MINGW_PREFIX/lib"/libvpl* 2>/dev/null || true
     if ! configure_with "$ENCODERS_NO_QSV" --enable-ffnvcodec --enable-nvenc --enable-amf; then
         log "再次回退：去掉 AMF"
