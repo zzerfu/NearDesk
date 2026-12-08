@@ -1,7 +1,8 @@
 {
   "bundle": {
     "externalBin": [
-      "binaries/neardesk-service"
+      "binaries/neardesk-service",
+      "binaries/ffmpeg"
     ],
     "windows": {
       "nsis": {

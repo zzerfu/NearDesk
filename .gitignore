@@ -8,6 +8,10 @@ dist/
 dist-ssr/
 *.local
 
+# 本地构建缓存（iCloud 同步目录下避免生成数 GB 产物）
+build-ffmpeg/
+vendor/ffmpeg/
+
 # Tauri
 src-tauri/target/
 src-tauri/gen/

@@ -1,0 +1,106 @@
+name: Build ffmpeg sidecar
+
+# 构建 NearDesk 专用的裁剪版 FFmpeg（Windows x64 / LGPL，约 10 MB）。
+# 产物发布到 ffmpeg-sidecar-<版本> 这个 Release，供本仓库的 Windows 打包流程下载复用。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ffmpeg_version:
+        description: '要构建的 FFmpeg 版本'
+        required: false
+        default: '7.1.1'
+      publish:
+        description: '发布到 Release（取消勾选则只上传 Actions artifact）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            git
+            curl
+            tar
+            zip
+            unzip
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-nasm
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-pkgconf
+
+      - name: Optional oneVPL for QSV
+        continue-on-error: true
+        run: pacman -S --noconfirm --needed mingw-w64-x86_64-libvpl
+
+      - name: Build trimmed ffmpeg
+        env:
+          FFMPEG_VERSION: ${{ inputs.ffmpeg_version }}
+        run: bash scripts/build-ffmpeg-win.sh
+
+      - name: Verify encoders and muxer
+        run: |
+          set -e
+          ./vendor/ffmpeg/ffmpeg.exe -hide_banner -version | head -3
+          echo "----- H.264 encoders -----"
+          ./vendor/ffmpeg/ffmpeg.exe -hide_banner -encoders | grep -E "h264_(nvenc|amf|qsv|mf)" | tee encoders.txt || true
+          echo "----- flv muxer -----"
+          ./vendor/ffmpeg/ffmpeg.exe -hide_banner -muxers | grep -E " flv " || true
+          echo "----- DLL dependencies -----"
+          objdump -p ./vendor/ffmpeg/ffmpeg.exe | grep "DLL Name" | sort -u
+          echo "----- size -----"
+          ls -la ./vendor/ffmpeg/ffmpeg.exe
+          test -s ./vendor/ffmpeg/ffmpeg.exe
+          test -s encoders.txt
+
+      - name: Package
+        run: |
+          set -e
+          cd vendor/ffmpeg
+          zip -9 -r ../../ffmpeg-win64-lgpl.zip ffmpeg.exe LICENSE.txt SOURCE.txt
+          cd ../..
+          sha256sum ffmpeg-win64-lgpl.zip | awk '{print $1}' > ffmpeg-win64-lgpl.zip.sha256
+          cat ffmpeg-win64-lgpl.zip.sha256
+          ls -la ffmpeg-win64-lgpl.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-win64-lgpl
+          path: |
+            ffmpeg-win64-lgpl.zip
+            ffmpeg-win64-lgpl.zip.sha256
+          retention-days: 90
+
+      - name: Publish release asset
+        if: ${{ inputs.publish }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ffmpeg-sidecar-${{ inputs.ffmpeg_version }}
+          name: FFmpeg sidecar ${{ inputs.ffmpeg_version }} (Windows x64, LGPL)
+          body: |
+            供 NearDesk Windows 安装包使用的裁剪版 FFmpeg。
+
+            - 仅含 `h264_nvenc` / `h264_amf` / `h264_qsv` / `h264_mf` 编码器、`flv` 封装、`rawvideo` 输入与 `scale` 滤镜
+            - LGPL-2.1-or-later，不含 GPL 组件
+            - 构建脚本：[scripts/build-ffmpeg-win.sh](https://github.com/zzerfu/NearDesk/blob/main/scripts/build-ffmpeg-win.sh)
+          files: |
+            ffmpeg-win64-lgpl.zip
+            ffmpeg-win64-lgpl.zip.sha256
+          fail_on_unmatched_files: true

@@ -10,7 +10,7 @@
     "dev:tauri": "node scripts/build-win-service.mjs && vite",
     "build:win-service": "node scripts/build-win-service.mjs --release",
     "typecheck": "tsc --noEmit",
-    "build": "node scripts/build-win-service.mjs --release && tsc && vite build",
+    "build": "node scripts/build-win-service.mjs --release && node scripts/fetch-ffmpeg.mjs && tsc && vite build",
     "tauri": "tauri",
     "icon": "tauri icon assets/icon.png -o src-tauri/icons"
   },

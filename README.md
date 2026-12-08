@@ -55,6 +55,17 @@ npm run tauri dev
   - `NearDesk.exe` 保持 `asInvoker` 非特权运行；通过独立的 `neardesk-service.exe`（Windows 服务 `NearDeskInput`，Session 0 调度 + 当前桌面会话 `SYSTEM` 输入代理）绕过 UIPI 限制，支持控制管理员权限窗口与 UAC 对话框（NSIS 安装时自动注册并启动，亦可在界面内一键安装/启动/卸载）。
   - 已通过 `app.manifest` 声明 `PerMonitorV2` DPI 感知，确保高分屏缩放下鼠标坐标精准对齐；首次运行请允许局域网防火墙放行端口 `9527` (TCP) 与 `9528` (UDP)。
 
+## 编码后端与 FFmpeg 边车
+
+- **macOS**：走原生 VideoToolbox（`neardesk-codec/src/videotoolbox.rs`），不依赖 FFmpeg。
+- **Windows**：通过随包的 `ffmpeg.exe` 边车调用 GPU 编码器，优先级 `h264_amf` → `h264_nvenc` → `h264_qsv` → `h264_mf`（MediaFoundation 软件编码兜底）；全部不可用时回落到 JPEG。
+
+该边车是**自行裁剪编译**的 FFmpeg，只保留 `rawvideo` 输入、`scale` 缩放、上述四个 H.264 编码器与 `flv` 封装，体积约 10 MB，授权 LGPL-2.1-or-later（不含 GPL 组件）。构建脚本见 [`scripts/build-ffmpeg-win.sh`](scripts/build-ffmpeg-win.sh)，CI 工作流为 `Build ffmpeg sidecar`，产物发布在 `ffmpeg-sidecar-<版本>` 这个 Release 上。
+
+Windows 打包时 `npm run build` 会调用 [`scripts/fetch-ffmpeg.mjs`](scripts/fetch-ffmpeg.mjs) 下载并校验该边车，放入 `src-tauri/binaries/ffmpeg-<target>.exe`，再由 Tauri 作为 `externalBin` 打进安装包。需要用本地自编译版本时，直接把它放到 `vendor/ffmpeg/ffmpeg.exe` 即可跳过下载。
+
+第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+
 ## License
 
 MIT
