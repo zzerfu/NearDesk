@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "neardesk-capture",
@@ -2422,15 +2422,24 @@ dependencies = [
 
 [[package]]
 name = "neardesk-capture"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
+ "block2",
+ "dispatch2",
+ "objc2",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-foundation",
+ "objc2-screen-capture-kit",
+ "windows 0.62.2",
  "xcap",
 ]
 
 [[package]]
 name = "neardesk-codec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "image",
@@ -2442,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "neardesk-capture",
@@ -2458,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-input"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "enigo",
@@ -2472,7 +2481,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2490,7 +2499,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bincode",
  "serde",
@@ -2500,7 +2509,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "neardesk-input",
