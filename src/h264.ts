@@ -27,6 +27,7 @@ export async function supportsWebCodecsH264(): Promise<boolean> {
   const probeConfigs: VideoDecoderConfig[] = [
     { codec: "avc1.4D4029", hardwareAcceleration: "prefer-hardware", optimizeForLatency: true },
     { codec: "avc1.42E028", hardwareAcceleration: "no-preference", optimizeForLatency: true },
+    { codec: "avc1.42E028" },
   ];
   for (const config of probeConfigs) {
     try {
@@ -199,7 +200,7 @@ export class H264WebCodecsDecoder {
     }
 
     // 队列积压过多时避免延迟膨胀：收到新关键帧可立即重置恢复，否则丢弃并请求关键帧。
-    if (this.decoder.decodeQueueSize > 3) {
+    if (this.decoder.decodeQueueSize > 8) {
       if (isKey && this.sps && this.pps) {
         this.configure(this.sps, this.pps, this.configuredKey);
         this.waitingForKeyFrame = false;
@@ -212,7 +213,10 @@ export class H264WebCodecsDecoder {
     }
 
     const avccData = packAvccNalus(slices);
-    this.pendingSeqs.push(sequence);
+    // 队列健康时立即回执 FrameAck，仅在解码队列积压时推迟到 output 回调施加背压，
+    // 避免硬件解码器内部 DPB 缓冲 2~4 帧导致服务端信用窗口停顿。
+    const ackOnOutput = this.decoder.decodeQueueSize > 4;
+    this.pendingSeqs.push(ackOnOutput ? sequence : 0);
     try {
       const chunk = new EncodedVideoChunk({
         type: isKey ? "key" : "delta",
@@ -220,6 +224,9 @@ export class H264WebCodecsDecoder {
         data: avccData,
       });
       this.decoder.decode(chunk);
+      if (!ackOnOutput) {
+        this.ackSequence(sequence);
+      }
     } catch (error) {
       this.pendingSeqs.pop();
       this.ackSequence(sequence);

@@ -163,7 +163,7 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
-    static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
+    static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
@@ -523,7 +523,7 @@ impl VtSession {
             self.set_prop(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
             self.set_prop(
                 kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_High_AutoLevel,
+                kVTProfileLevel_H264_Main_AutoLevel,
             );
 
             if let Some(delay) = cf_number_i32(0) {

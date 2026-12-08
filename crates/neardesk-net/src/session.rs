@@ -460,7 +460,7 @@ async fn run_session(
     });
 
     // ---- 双通道分离：高优先级控制信令 + 浅缓冲视频流（防止缓冲膨胀） ----
-    let video_cap = if video_format == VideoFormat::H264 { 3 } else { 2 };
+    let video_cap = if video_format == VideoFormat::H264 { 6 } else { 2 };
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
     let (video_tx, video_rx) = mpsc::channel::<Message>(video_cap);
     let (capture_done_tx, mut capture_done_rx) = oneshot::channel::<String>();
@@ -740,7 +740,7 @@ fn spawn_capture(
     capture_done_tx: oneshot::Sender<String>,
 ) -> std::thread::JoinHandle<()> {
     let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
-    let max_in_flight = if encoder.format() == VideoFormat::H264 { 4 } else { 3 };
+    let max_in_flight = if encoder.format() == VideoFormat::H264 { 8 } else { 3 };
 
     std::thread::Builder::new()
         .name("neardesk-capture".into())
