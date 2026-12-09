@@ -15,6 +15,403 @@ pub const NALU_SPS: u8 = 7;
 pub const NALU_PPS: u8 = 8;
 pub const NALU_AUD: u8 = 9;
 
+/// SPS VUI 中的色彩描述与量化范围元数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpsColorVui {
+    pub video_full_range_flag: bool,
+    pub colour_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+}
+
+const TARGET_COLOUR_PRIMARIES_BT709: u8 = 1;
+const TARGET_TRANSFER_SRGB: u8 = 13;
+const TARGET_MATRIX_BT709: u8 = 1;
+
+fn unescape_rbsp(nalu_body: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(nalu_body.len());
+    let mut zeros = 0u8;
+    for &b in nalu_body {
+        if zeros == 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        if b == 0 {
+            zeros = zeros.saturating_add(1).min(2);
+        } else {
+            zeros = 0;
+        }
+    }
+    rbsp
+}
+
+fn escape_rbsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut escaped = Vec::with_capacity(rbsp.len() + 4);
+    let mut zeros = 0u8;
+    for &b in rbsp {
+        if zeros == 2 && b <= 0x03 {
+            escaped.push(0x03);
+            zeros = 0;
+        }
+        escaped.push(b);
+        if b == 0 {
+            zeros = zeros.saturating_add(1).min(2);
+        } else {
+            zeros = 0;
+        }
+    }
+    escaped
+}
+
+fn find_rbsp_stop_bit(rbsp: &[u8]) -> Option<usize> {
+    let last_nz = rbsp.iter().rposition(|&b| b != 0)?;
+    let trailing_zeros = rbsp[last_nz].trailing_zeros() as usize;
+    Some(last_nz * 8 + (7 - trailing_zeros))
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+    bit_limit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8], bit_limit: usize) -> Self {
+        Self {
+            data,
+            bit_pos: 0,
+            bit_limit: bit_limit.min(data.len() * 8),
+        }
+    }
+
+    fn pos(&self) -> usize {
+        self.bit_pos
+    }
+
+    fn read_bit(&mut self) -> Option<u8> {
+        if self.bit_pos >= self.bit_limit {
+            return None;
+        }
+        let byte = self.data[self.bit_pos >> 3];
+        let bit = (byte >> (7 - (self.bit_pos & 7))) & 1;
+        self.bit_pos += 1;
+        Some(bit)
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 || self.bit_pos + n > self.bit_limit {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | u32::from(self.read_bit()?);
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0usize;
+        while self.read_bit()? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return None;
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        Some(((1u32 << leading_zeros) - 1).checked_add(suffix)?)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let code = self.read_ue()?;
+        if code == 0 {
+            return Some(0);
+        }
+        let mag = ((code + 1) >> 1) as i32;
+        if (code & 1) != 0 {
+            Some(mag)
+        } else {
+            Some(-mag)
+        }
+    }
+}
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit_len: usize,
+}
+
+impl BitWriter {
+    fn new(capacity_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity_bytes),
+            bit_len: 0,
+        }
+    }
+
+    fn push_bit(&mut self, bit: u8) {
+        let byte_idx = self.bit_len >> 3;
+        if byte_idx >= self.bytes.len() {
+            self.bytes.push(0);
+        }
+        if (bit & 1) != 0 {
+            self.bytes[byte_idx] |= 1 << (7 - (self.bit_len & 7));
+        }
+        self.bit_len += 1;
+    }
+
+    fn push_bits(&mut self, val: u32, count: usize) {
+        for shift in (0..count).rev() {
+            self.push_bit(((val >> shift) & 1) as u8);
+        }
+    }
+
+    fn copy_bits_from(&mut self, src: &[u8], start_bit: usize, end_bit: usize) {
+        for pos in start_bit..end_bit {
+            let bit = (src[pos >> 3] >> (7 - (pos & 7))) & 1;
+            self.push_bit(bit);
+        }
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.push_bit(1);
+        self.bytes
+    }
+}
+
+fn skip_scaling_list(reader: &mut BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = reader.read_se()?;
+            next_scale = (last_scale + delta + 256).rem_euclid(256);
+        }
+        last_scale = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
+    }
+    Some(())
+}
+
+struct ParsedSpsVuiOffsets {
+    rbsp: Vec<u8>,
+    stop_bit_pos: usize,
+    vui_flag_pos: usize,
+    vui_present: bool,
+    vst_pos: usize,
+    after_vst_pos: usize,
+    color: Option<SpsColorVui>,
+}
+
+fn inspect_sps_rbsp(sps_nalu: &[u8]) -> Option<ParsedSpsVuiOffsets> {
+    if sps_nalu.len() < 4 || (sps_nalu[0] & 0x1F) != NALU_SPS {
+        return None;
+    }
+    let rbsp = unescape_rbsp(&sps_nalu[1..]);
+    let stop_bit_pos = find_rbsp_stop_bit(&rbsp)?;
+    let mut r = BitReader::new(&rbsp, stop_bit_pos);
+
+    let profile_idc = r.read_bits(8)?;
+    let _constraint_and_reserved = r.read_bits(8)?;
+    let _level_idc = r.read_bits(8)?;
+    let _sps_id = r.read_ue()?;
+
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = r.read_ue()?;
+        if chroma_format_idc == 3 {
+            let _separate_colour_plane_flag = r.read_bit()?;
+        }
+        let _bit_depth_luma_minus8 = r.read_ue()?;
+        let _bit_depth_chroma_minus8 = r.read_ue()?;
+        let _qpprime_y_zero = r.read_bit()?;
+        if r.read_bit()? == 1 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if r.read_bit()? == 1 {
+                    skip_scaling_list(&mut r, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+
+    let _log2_max_frame_num_minus4 = r.read_ue()?;
+    let pic_order_cnt_type = r.read_ue()?;
+    match pic_order_cnt_type {
+        0 => {
+            let _log2_max_poc_lsb_minus4 = r.read_ue()?;
+        }
+        1 => {
+            let _delta_poc_always_zero = r.read_bit()?;
+            let _offset_non_ref = r.read_se()?;
+            let _offset_top_to_bottom = r.read_se()?;
+            let cycle_len = r.read_ue()?;
+            for _ in 0..cycle_len {
+                let _offset = r.read_se()?;
+            }
+        }
+        2 => {}
+        _ => return None,
+    }
+
+    let _max_num_ref_frames = r.read_ue()?;
+    let _gaps_in_frame_num = r.read_bit()?;
+    let _pic_width_in_mbs_minus1 = r.read_ue()?;
+    let _pic_height_in_map_units_minus1 = r.read_ue()?;
+    let frame_mbs_only_flag = r.read_bit()?;
+    if frame_mbs_only_flag == 0 {
+        let _mb_adaptive_ff = r.read_bit()?;
+    }
+    let _direct_8x8 = r.read_bit()?;
+    if r.read_bit()? == 1 {
+        let _crop_left = r.read_ue()?;
+        let _crop_right = r.read_ue()?;
+        let _crop_top = r.read_ue()?;
+        let _crop_bottom = r.read_ue()?;
+    }
+
+    let vui_flag_pos = r.pos();
+    let vui_present = r.read_bit()? == 1;
+    if !vui_present {
+        return Some(ParsedSpsVuiOffsets {
+            rbsp,
+            stop_bit_pos,
+            vui_flag_pos,
+            vui_present: false,
+            vst_pos: vui_flag_pos,
+            after_vst_pos: vui_flag_pos,
+            color: None,
+        });
+    }
+
+    // Annex E.1.1：aspect_ratio_info + overscan_info
+    if r.read_bit()? == 1 {
+        let aspect_ratio_idc = r.read_bits(8)?;
+        if aspect_ratio_idc == 255 {
+            let _sar_width = r.read_bits(16)?;
+            let _sar_height = r.read_bits(16)?;
+        }
+    }
+    if r.read_bit()? == 1 {
+        let _overscan_appropriate = r.read_bit()?;
+    }
+
+    let vst_pos = r.pos();
+    let vst_present = r.read_bit()? == 1;
+    let color = if vst_present {
+        let _video_format = r.read_bits(3)?;
+        let video_full_range_flag = r.read_bit()? == 1;
+        let colour_desc_present = r.read_bit()? == 1;
+        if colour_desc_present {
+            let colour_primaries = Some(r.read_bits(8)? as u8);
+            let transfer_characteristics = Some(r.read_bits(8)? as u8);
+            let matrix_coefficients = Some(r.read_bits(8)? as u8);
+            Some(SpsColorVui {
+                video_full_range_flag,
+                colour_primaries,
+                transfer_characteristics,
+                matrix_coefficients,
+            })
+        } else {
+            Some(SpsColorVui {
+                video_full_range_flag,
+                colour_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: None,
+            })
+        }
+    } else {
+        None
+    };
+    let after_vst_pos = r.pos();
+
+    Some(ParsedSpsVuiOffsets {
+        rbsp,
+        stop_bit_pos,
+        vui_flag_pos,
+        vui_present: true,
+        vst_pos,
+        after_vst_pos,
+        color,
+    })
+}
+
+/// 解析单个 H.264 SPS NALU 中的 VUI 色彩描述。
+///
+/// - 返回 `None`：不是有效或可完整解析的 SPS NALU（例如短测试片段）；
+/// - 返回 `Some(None)`：SPS 有效，但未携带 `video_signal_type`；
+/// - 返回 `Some(Some(vui))`：已解析出 `SpsColorVui`。
+pub fn parse_sps_vui(sps_nalu: &[u8]) -> Option<Option<SpsColorVui>> {
+    inspect_sps_rbsp(sps_nalu).map(|parsed| parsed.color)
+}
+
+/// 将 SPS 的 VUI 色彩信息补丁为 `BT.709 primaries (1) + sRGB transfer (13) + BT.709 matrix (1) + Limited range (0)`。
+///
+/// 若 `sps_nalu` 不可解析（例如短测试向量）或 VUI 已是目标值，则返回 `None` 表示无需改写。
+pub fn patch_sps_vui_srgb_bt709_limited(sps_nalu: &[u8]) -> Option<Vec<u8>> {
+    let parsed = inspect_sps_rbsp(sps_nalu)?;
+    if matches!(
+        parsed.color,
+        Some(SpsColorVui {
+            video_full_range_flag: false,
+            colour_primaries: Some(TARGET_COLOUR_PRIMARIES_BT709),
+            transfer_characteristics: Some(TARGET_TRANSFER_SRGB),
+            matrix_coefficients: Some(TARGET_MATRIX_BT709),
+        })
+    ) {
+        return None;
+    }
+
+    let mut w = BitWriter::new(parsed.rbsp.len() + 8);
+    if !parsed.vui_present {
+        w.copy_bits_from(&parsed.rbsp, 0, parsed.vui_flag_pos);
+        w.push_bit(1); // vui_parameters_present_flag
+        w.push_bit(0); // aspect_ratio_info_present_flag
+        w.push_bit(0); // overscan_info_present_flag
+        write_target_video_signal_type(&mut w);
+        w.push_bit(0); // chroma_loc_info_present_flag
+        w.push_bit(0); // timing_info_present_flag
+        w.push_bit(0); // nal_hrd_parameters_present_flag
+        w.push_bit(0); // vcl_hrd_parameters_present_flag
+        w.push_bit(0); // pic_struct_present_flag
+        w.push_bit(0); // bitstream_restriction_flag
+    } else {
+        w.copy_bits_from(&parsed.rbsp, 0, parsed.vst_pos);
+        write_target_video_signal_type(&mut w);
+        w.copy_bits_from(&parsed.rbsp, parsed.after_vst_pos, parsed.stop_bit_pos);
+    }
+
+    let patched_rbsp = w.finish_rbsp();
+    let escaped = escape_rbsp(&patched_rbsp);
+    let mut out = Vec::with_capacity(1 + escaped.len());
+    out.push(sps_nalu[0]);
+    out.extend_from_slice(&escaped);
+    Some(out)
+}
+
+fn write_target_video_signal_type(w: &mut BitWriter) {
+    w.push_bit(1); // video_signal_type_present_flag
+    w.push_bits(5, 3); // video_format = 5 (Unspecified)
+    w.push_bit(0); // video_full_range_flag = 0 (Limited 16..235)
+    w.push_bit(1); // colour_description_present_flag
+    w.push_bits(u32::from(TARGET_COLOUR_PRIMARIES_BT709), 8);
+    w.push_bits(u32::from(TARGET_TRANSFER_SRGB), 8);
+    w.push_bits(u32::from(TARGET_MATRIX_BT709), 8);
+}
+
+/// 返回规范化后的 SPS NALU（若需要补丁则返回补丁副本，否则原样拷贝）。
+pub fn normalize_sps_color_vui(sps_nalu: &[u8]) -> Vec<u8> {
+    patch_sps_vui_srgb_bt709_limited(sps_nalu).unwrap_or_else(|| sps_nalu.to_vec())
+}
+
 /// 从 FLV `AVCPacketType = 0` 中提取的 `AVCDecoderConfigurationRecord` 参数集。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvccParameterSets {
@@ -51,7 +448,7 @@ pub fn parse_avcc_record(record: &[u8]) -> Result<AvccParameterSets> {
         if pos + len > record.len() {
             bail!("avcC SPS 数据截断");
         }
-        sps.push(record[pos..pos + len].to_vec());
+        sps.push(normalize_sps_color_vui(&record[pos..pos + len]));
         pos += len;
     }
 
@@ -139,7 +536,7 @@ pub fn avcc_to_annexb(
             cached.sps = nalus
                 .iter()
                 .filter(|n| (n[0] & 0x1F) == NALU_SPS)
-                .map(|n| n.to_vec())
+                .map(|n| normalize_sps_color_vui(n))
                 .collect();
         }
         if has_pps {
@@ -165,7 +562,11 @@ pub fn avcc_to_annexb(
 
     for nalu in nalus {
         out.extend_from_slice(&ANNEXB_START_CODE);
-        out.extend_from_slice(nalu);
+        if (nalu[0] & 0x1F) == NALU_SPS {
+            out.extend_from_slice(&normalize_sps_color_vui(nalu));
+        } else {
+            out.extend_from_slice(nalu);
+        }
     }
 
     Ok((out, is_keyframe))
@@ -229,5 +630,155 @@ mod tests {
         let (annexb, is_key) = avcc_to_annexb(&avcc_frame, 4, Some(&mut params), false).unwrap();
         assert!(!is_key);
         assert_eq!(annexb, vec![0, 0, 0, 1, 0x41, 0x9A, 0x11]);
+    }
+
+    fn write_ue(w: &mut BitWriter, val: u32) {
+        let code = val + 1;
+        let bits = 32 - code.leading_zeros() as usize;
+        for _ in 0..(bits - 1) {
+            w.push_bit(0);
+        }
+        w.push_bits(code, bits);
+    }
+
+    fn build_high_profile_sps(
+        with_vui: bool,
+        with_aspect_ratio: bool,
+        with_video_signal_type: bool,
+        full_range: bool,
+        primaries_transfer_matrix: Option<(u8, u8, u8)>,
+        tail_bits: &[u8],
+    ) -> Vec<u8> {
+        let mut w = BitWriter::new(32);
+        w.push_bits(100, 8); // High profile
+        w.push_bits(0x00, 8);
+        w.push_bits(41, 8); // L4.1
+        write_ue(&mut w, 0); // seq_parameter_set_id
+        write_ue(&mut w, 1); // chroma_format_idc = 4:2:0
+        write_ue(&mut w, 0); // bit_depth_luma_minus8
+        write_ue(&mut w, 0); // bit_depth_chroma_minus8
+        w.push_bit(0); // qpprime_y_zero_transform_bypass_flag
+        w.push_bit(0); // seq_scaling_matrix_present_flag
+        write_ue(&mut w, 0); // log2_max_frame_num_minus4
+        write_ue(&mut w, 2); // pic_order_cnt_type = 2
+        write_ue(&mut w, 1); // max_num_ref_frames
+        w.push_bit(0); // gaps_in_frame_num_value_allowed_flag
+        write_ue(&mut w, 119); // pic_width_in_mbs_minus1 (1920)
+        write_ue(&mut w, 67); // pic_height_in_map_units_minus1 (1088)
+        w.push_bit(1); // frame_mbs_only_flag
+        w.push_bit(1); // direct_8x8_inference_flag
+        w.push_bit(1); // frame_cropping_flag
+        write_ue(&mut w, 0);
+        write_ue(&mut w, 0);
+        write_ue(&mut w, 0);
+        write_ue(&mut w, 4); // crop bottom 8px -> 1080
+
+        if !with_vui {
+            w.push_bit(0);
+        } else {
+            w.push_bit(1);
+            if with_aspect_ratio {
+                w.push_bit(1); // aspect_ratio_info_present_flag
+                w.push_bits(1, 8); // 1:1
+            } else {
+                w.push_bit(0);
+            }
+            w.push_bit(0); // overscan_info_present_flag
+            if with_video_signal_type {
+                w.push_bit(1);
+                w.push_bits(5, 3);
+                w.push_bit(if full_range { 1 } else { 0 });
+                if let Some((p, t, m)) = primaries_transfer_matrix {
+                    w.push_bit(1);
+                    w.push_bits(u32::from(p), 8);
+                    w.push_bits(u32::from(t), 8);
+                    w.push_bits(u32::from(m), 8);
+                } else {
+                    w.push_bit(0);
+                }
+            } else {
+                w.push_bit(0);
+            }
+            for &b in tail_bits {
+                w.push_bit(b);
+            }
+        }
+
+        let rbsp = w.finish_rbsp();
+        let escaped = escape_rbsp(&rbsp);
+        let mut sps = Vec::with_capacity(1 + escaped.len());
+        sps.push(0x67);
+        sps.extend_from_slice(&escaped);
+        sps
+    }
+
+    #[test]
+    fn patches_sps_without_vui_to_bt709_srgb_limited() {
+        let sps = build_high_profile_sps(false, false, false, false, None, &[]);
+        assert_eq!(parse_sps_vui(&sps), Some(None));
+
+        let patched = patch_sps_vui_srgb_bt709_limited(&sps).expect("应注入 VUI");
+        assert_eq!(
+            parse_sps_vui(&patched),
+            Some(Some(SpsColorVui {
+                video_full_range_flag: false,
+                colour_primaries: Some(1),
+                transfer_characteristics: Some(13),
+                matrix_coefficients: Some(1),
+            }))
+        );
+        assert!(
+            patch_sps_vui_srgb_bt709_limited(&patched).is_none(),
+            "二次补丁应幂等直通"
+        );
+    }
+
+    #[test]
+    fn patches_existing_vui_and_preserves_aspect_ratio_and_tail_bits() {
+        let tail = [0, 1, 0, 1, 1, 0, 0, 0, 1];
+        let sps = build_high_profile_sps(true, true, true, true, Some((1, 1, 1)), &tail);
+        assert_eq!(
+            parse_sps_vui(&sps),
+            Some(Some(SpsColorVui {
+                video_full_range_flag: true,
+                colour_primaries: Some(1),
+                transfer_characteristics: Some(1),
+                matrix_coefficients: Some(1),
+            }))
+        );
+
+        let patched = patch_sps_vui_srgb_bt709_limited(&sps).expect("应重写为 sRGB + limited");
+        assert_eq!(
+            parse_sps_vui(&patched),
+            Some(Some(SpsColorVui {
+                video_full_range_flag: false,
+                colour_primaries: Some(1),
+                transfer_characteristics: Some(13),
+                matrix_coefficients: Some(1),
+            }))
+        );
+
+        let parsed = inspect_sps_rbsp(&patched).unwrap();
+        let mut r = BitReader::new(&parsed.rbsp, parsed.stop_bit_pos);
+        r.bit_pos = parsed.vui_flag_pos + 1;
+        assert_eq!(r.read_bit(), Some(1), "应保留 aspect_ratio_info_present_flag");
+        assert_eq!(r.read_bits(8), Some(1), "应保留 aspect_ratio_idc");
+        assert_eq!(r.read_bit(), Some(0), "应保留 overscan_info_present_flag");
+
+        let mut extracted_tail = Vec::new();
+        for pos in parsed.after_vst_pos..parsed.stop_bit_pos {
+            extracted_tail.push((parsed.rbsp[pos >> 3] >> (7 - (pos & 7))) & 1);
+        }
+        assert_eq!(extracted_tail, tail, "应逐 bit 保留 VUI 尾部字段");
+        assert!(patch_sps_vui_srgb_bt709_limited(&patched).is_none());
+    }
+
+    #[test]
+    fn rbsp_emulation_prevention_roundtrips() {
+        let raw = vec![0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x03, 0x04];
+        let escaped = escape_rbsp(&raw);
+        assert_ne!(escaped, raw);
+        let unescaped = unescape_rbsp(&escaped);
+        assert_eq!(unescaped, raw);
     }
 }

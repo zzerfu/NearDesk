@@ -348,7 +348,7 @@ fn build_ffmpeg_command(
         "-color_primaries",
         "bt709",
         "-color_trc",
-        "bt709",
+        "iec61966-2-1",
         "-i",
         "pipe:0",
     ]);
@@ -361,7 +361,7 @@ fn build_ffmpeg_command(
         "-color_primaries",
         "bt709",
         "-color_trc",
-        "bt709",
+        "iec61966-2-1",
         "-color_range",
         "tv",
     ]);
@@ -952,12 +952,23 @@ mod tests {
             ("-pixel_format", "nv12"),
             ("-profile:v", "high"),
             ("-colorspace", "bt709"),
+            ("-color_trc", "iec61966-2-1"),
             ("-muxdelay", "0"),
             ("-muxpreload", "0"),
         ] {
             let pos = args.iter().position(|a| a == pair.0).expect(pair.0);
             assert_eq!(args.get(pos + 1).map(String::as_str), Some(pair.1));
         }
+        let trc_values: Vec<Option<&str>> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, a)| (a == "-color_trc").then(|| args.get(idx + 1).map(String::as_str)))
+            .collect();
+        assert_eq!(
+            trc_values,
+            vec![Some("iec61966-2-1"), Some("iec61966-2-1")],
+            "输入与输出 -color_trc 均应声明为 sRGB (iec61966-2-1)"
+        );
         assert!(
             !args.iter().any(|a| a == "-vf"),
             "应直接输入预转换的 YUV 平面，避免启用 swscale -vf 滤镜：{args:?}"

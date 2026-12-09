@@ -12,6 +12,15 @@ const NALU_SPS = 7;
 const NALU_PPS = 8;
 const NALU_AUD = 9;
 
+// 编码端统一输出 BT.709 矩阵 + Limited 量化，但像素保持桌面 sRGB 伽马（transfer=13），
+// 与编码端 SPS VUI（1-13-1 / limited）一致，避免浏览器按 BT.709 OETF⁻¹ 拉亮中间调发白。
+const STREAM_COLOR_SPACE: VideoColorSpaceInit = {
+  primaries: "bt709",
+  transfer: "iec61966-2-1",
+  matrix: "bt709",
+  fullRange: false,
+};
+
 export interface H264DecoderCallbacks {
   /**
    * 解码产出的画面。**所有权转移给回调**：回调必须负责 `frame.close()`。
@@ -308,12 +317,20 @@ export class H264WebCodecsDecoder {
       },
     });
 
-    decoder.configure({
+    const baseConfig: VideoDecoderConfig = {
       codec,
       description,
       optimizeForLatency: true,
       hardwareAcceleration: "prefer-hardware",
-    });
+    };
+    try {
+      decoder.configure({
+        ...baseConfig,
+        colorSpace: STREAM_COLOR_SPACE,
+      });
+    } catch {
+      decoder.configure(baseConfig);
+    }
 
     this.decoder = decoder;
     this.configuredKey = key;

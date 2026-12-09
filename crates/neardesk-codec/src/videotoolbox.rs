@@ -3,7 +3,7 @@
 //! 直接调用 Apple `VideoToolbox.framework`、`CoreVideo.framework`、`CoreMedia.framework`，
 //! 无需外部 `ffmpeg` 进程与管道拷贝即可在 Apple Silicon / Intel Mac 上以 60fps 低延迟硬编码。
 
-use crate::annexb::{ANNEXB_START_CODE, NALU_AUD};
+use crate::annexb::{normalize_sps_color_vui, ANNEXB_START_CODE, NALU_AUD, NALU_SPS};
 use crate::h264::scaled_even_size;
 use crate::yuv;
 use crate::{EncodedFrame, EncoderConfig, VideoEncoder};
@@ -38,6 +38,7 @@ type VTEncodeInfoFlags = u32;
 
 const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
 const K_CV_PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
+const K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE: u32 = 1;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
@@ -111,9 +112,19 @@ unsafe extern "C" {
     static kCVPixelBufferWidthKey: CFStringRef;
     static kCVPixelBufferHeightKey: CFStringRef;
     static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+    static kCVImageBufferColorPrimariesKey: CFStringRef;
+    static kCVImageBufferTransferFunctionKey: CFStringRef;
+    static kCVImageBufferYCbCrMatrixKey: CFStringRef;
     static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
-    static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferTransferFunction_sRGB: CFStringRef;
     static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
+
+    fn CVBufferSetAttachment(
+        buffer: CVPixelBufferRef,
+        key: CFStringRef,
+        value: CFTypeRef,
+        attachment_mode: u32,
+    );
 
     fn CVPixelBufferPoolCreatePixelBuffer(
         allocator: CFAllocatorRef,
@@ -130,8 +141,6 @@ unsafe extern "C" {
     ) -> i32;
     fn CVPixelBufferLockBaseAddress(pixel_buffer: CVPixelBufferRef, lock_flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVPixelBufferRef, unlock_flags: u64) -> i32;
-    fn CVPixelBufferGetBaseAddress(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
-    fn CVPixelBufferGetBytesPerRow(pixel_buffer: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetPlaneCount(pixel_buffer: CVPixelBufferRef) -> usize;
     fn CVPixelBufferGetBaseAddressOfPlane(pixel_buffer: CVPixelBufferRef, plane: usize)
         -> *mut c_void;
@@ -292,6 +301,29 @@ fn create_mutable_dict(capacity: isize) -> Option<OwnedCf> {
     }
 }
 
+unsafe fn attach_srgb_bt709_color_attachments(pxbuf: CVPixelBufferRef) {
+    unsafe {
+        CVBufferSetAttachment(
+            pxbuf,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2,
+            K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+        );
+        CVBufferSetAttachment(
+            pxbuf,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_sRGB,
+            K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+        );
+        CVBufferSetAttachment(
+            pxbuf,
+            kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+        );
+    }
+}
+
 struct VtPacket {
     annexb: Vec<u8>,
     keyframe: bool,
@@ -407,7 +439,11 @@ unsafe extern "C" fn vt_output_callback(
     if is_keyframe {
         for ps in param_sets {
             annexb.extend_from_slice(&ANNEXB_START_CODE);
-            annexb.extend_from_slice(ps);
+            if !ps.is_empty() && (ps[0] & 0x1F) == NALU_SPS {
+                annexb.extend_from_slice(&normalize_sps_color_vui(ps));
+            } else {
+                annexb.extend_from_slice(ps);
+            }
         }
     }
 
@@ -578,7 +614,7 @@ impl VtSession {
             );
             self.set_prop(
                 kVTCompressionPropertyKey_TransferFunction,
-                kCVImageBufferTransferFunction_ITU_R_709_2,
+                kCVImageBufferTransferFunction_sRGB,
             );
             self.set_prop(
                 kVTCompressionPropertyKey_YCbCrMatrix,
@@ -641,6 +677,7 @@ impl VtSession {
                 CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &raw mut pxbuf)
             };
             if st == 0 && !pxbuf.is_null() {
+                unsafe { attach_srgb_bt709_color_attachments(pxbuf) };
                 return unsafe { OwnedCf::from_create(pxbuf.cast()) }
                     .context("获取池化 CVPixelBuffer 失败");
             }
@@ -659,6 +696,7 @@ impl VtSession {
         if st != 0 || pxbuf.is_null() {
             anyhow::bail!("CVPixelBufferCreate 失败（CVReturn={st}）");
         }
+        unsafe { attach_srgb_bt709_color_attachments(pxbuf) };
         unsafe { OwnedCf::from_create(pxbuf.cast()) }.context("创建 CVPixelBuffer 失败")
     }
 
@@ -1068,14 +1106,36 @@ mod tests {
         assert!(out.keyframe);
         assert!(has_nalu_type(&out.data, 7));
 
-        let sps_start = out
+        let sps_pos = out
             .data
             .windows(5)
             .position(|w| w[0..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 7)
             .expect("应包含 SPS 起始码");
-        let sps = &out.data[sps_start..];
-        assert_eq!(sps[4] & 0x1F, 7, "应为 SPS NALU");
-        // NAL 头之后是 profile_idc，确认仍是 High profile（VUI 里的 BT.709/limited 由属性设置保证）。
-        assert_eq!(sps[5], 0x64, "应为 High profile");
+        let sps_body_start = sps_pos + 4;
+        let sps_end = out.data[sps_body_start..]
+            .windows(3)
+            .position(|w| w == [0, 0, 1])
+            .map(|p| {
+                let raw_end = sps_body_start + p;
+                if raw_end > sps_body_start && out.data[raw_end - 1] == 0 {
+                    raw_end - 1
+                } else {
+                    raw_end
+                }
+            })
+            .unwrap_or(out.data.len());
+        let sps = &out.data[sps_body_start..sps_end];
+        assert_eq!(sps[0] & 0x1F, NALU_SPS, "应为 SPS NALU");
+        assert_eq!(sps[1], 0x64, "应为 High profile");
+        assert_eq!(
+            crate::annexb::parse_sps_vui(sps),
+            Some(Some(crate::annexb::SpsColorVui {
+                video_full_range_flag: false,
+                colour_primaries: Some(1),
+                transfer_characteristics: Some(13),
+                matrix_coefficients: Some(1),
+            })),
+            "SPS VUI 应精确声明为 BT.709 primaries + sRGB transfer (13) + BT.709 matrix + Limited"
+        );
     }
 }
