@@ -1,7 +1,7 @@
 {
   "name": "neardesk",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "局域网直连、零云端中转的双向远程控制工具",
   "license": "MIT",
   "type": "module",

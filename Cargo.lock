@@ -2405,7 +2405,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "neardesk-capture",
@@ -2422,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-capture"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "block2",
@@ -2439,7 +2439,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-codec"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "image",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "neardesk-capture",
@@ -2468,7 +2468,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-input"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "enigo",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-net"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-protocol"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bincode",
  "serde",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-service"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "neardesk-input",
