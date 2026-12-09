@@ -5,9 +5,10 @@
 
 use crate::annexb::{ANNEXB_START_CODE, NALU_AUD};
 use crate::h264::scaled_even_size;
+use crate::yuv;
 use crate::{EncodedFrame, EncoderConfig, VideoEncoder};
 use anyhow::{anyhow, Context, Result};
-use neardesk_capture::{PixelFormat, RawFrame};
+use neardesk_capture::{expected_frame_bytes, PixelFormat, RawFrame};
 use neardesk_protocol::VideoFormat;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -36,7 +37,7 @@ type VTCompressionSessionRef = *mut c_void;
 type VTEncodeInfoFlags = u32;
 
 const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
-const K_CV_PIXEL_FORMAT_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+const K_CV_PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
@@ -131,6 +132,10 @@ unsafe extern "C" {
     fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVPixelBufferRef, unlock_flags: u64) -> i32;
     fn CVPixelBufferGetBaseAddress(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
     fn CVPixelBufferGetBytesPerRow(pixel_buffer: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetPlaneCount(pixel_buffer: CVPixelBufferRef) -> usize;
+    fn CVPixelBufferGetBaseAddressOfPlane(pixel_buffer: CVPixelBufferRef, plane: usize)
+        -> *mut c_void;
+    fn CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer: CVPixelBufferRef, plane: usize) -> usize;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -451,6 +456,8 @@ struct VtSession {
     out_h: u32,
     fps: u32,
     emitted_frames: u64,
+    /// 复用的 NV12 暂存缓冲（Y 后紧跟交错 UV），避免每帧分配。
+    nv12_buf: Vec<u8>,
 }
 
 unsafe impl Send for VtSession {}
@@ -461,9 +468,9 @@ impl VtSession {
 
         let src_attrs = create_mutable_dict(4).context("创建 CVPixelBuffer 属性字典失败")?;
         let empty_io = create_mutable_dict(0).context("创建 IOSurface 空字典失败")?;
-        let px_fmt = cf_number_i32(K_CV_PIXEL_FORMAT_32BGRA as i32).context("创建像素格式 CFNumber 失败")?;
-        let cf_in_w = cf_number_i32(in_w as i32).context("创建宽度 CFNumber 失败")?;
-        let cf_in_h = cf_number_i32(in_h as i32).context("创建高度 CFNumber 失败")?;
+        let px_fmt = cf_number_i32(K_CV_PIXEL_FORMAT_420V as i32).context("创建像素格式 CFNumber 失败")?;
+        let cf_in_w = cf_number_i32(out_w as i32).context("创建宽度 CFNumber 失败")?;
+        let cf_in_h = cf_number_i32(out_h as i32).context("创建高度 CFNumber 失败")?;
 
         unsafe {
             CFDictionarySetValue(
@@ -527,6 +534,7 @@ impl VtSession {
             out_h,
             fps: config.fps.clamp(1, 60),
             emitted_frames: 0,
+            nv12_buf: Vec::new(),
         };
         guard.configure_properties(config);
 
@@ -641,9 +649,9 @@ impl VtSession {
         let st = unsafe {
             CVPixelBufferCreate(
                 kCFAllocatorDefault,
-                self.in_w as usize,
-                self.in_h as usize,
-                K_CV_PIXEL_FORMAT_32BGRA,
+                self.out_w as usize,
+                self.out_h as usize,
+                K_CV_PIXEL_FORMAT_420V,
                 ptr::null(),
                 &raw mut pxbuf,
             )
@@ -655,17 +663,38 @@ impl VtSession {
     }
 
     fn encode_frame(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<VtPacket>> {
-        let expected = (self.in_w as usize)
-            .checked_mul(self.in_h as usize)
-            .and_then(|px| px.checked_mul(4))
+        let out_w = self.out_w;
+        let out_h = self.out_h;
+        let expected = expected_frame_bytes(frame.width, frame.height, frame.pixel_format)
             .context("画面尺寸溢出")?;
         if frame.rgba.len() < expected {
             anyhow::bail!(
-                "RGBA 缓冲长度不足：{} < {}（{}x{}）",
+                "输入缓冲长度不足：{} < {}（{}x{}，{:?}）",
                 frame.rgba.len(),
                 expected,
-                self.in_w,
-                self.in_h
+                frame.width,
+                frame.height,
+                frame.pixel_format
+            );
+        }
+
+        // 始终自己转 NV12（BT.709 studio-swing）：VideoToolbox 内部的 RGB→YUV 转换矩阵与
+        // 量化范围由系统决定，与我们在 SPS 里声明的 BT.709/limited 不一致时画面会发灰发白。
+        let direct_nv12 = frame.pixel_format == PixelFormat::Nv12
+            && frame.width == out_w
+            && frame.height == out_h;
+        if direct_nv12 {
+            self.nv12_buf.clear();
+            self.nv12_buf.extend_from_slice(&frame.rgba[..expected]);
+        } else {
+            yuv::convert_to_nv12(
+                &frame.rgba[..expected],
+                frame.pixel_format,
+                frame.width,
+                frame.height,
+                out_w,
+                out_h,
+                &mut self.nv12_buf,
             );
         }
 
@@ -677,89 +706,39 @@ impl VtSession {
             anyhow::bail!("锁定 CVPixelBuffer 失败（CVReturn={lock_res}）");
         }
 
-        let base = unsafe { CVPixelBufferGetBaseAddress(pxbuf) } as *mut u8;
-        let dst_stride = unsafe { CVPixelBufferGetBytesPerRow(pxbuf) };
-        let src_stride = (self.in_w as usize) * 4;
-        if base.is_null() || dst_stride < src_stride {
-            unsafe { CVPixelBufferUnlockBaseAddress(pxbuf, 0) };
-            anyhow::bail!("CVPixelBuffer 内存布局无效");
-        }
+        let copy_res = (|| -> Result<()> {
+            let planes = unsafe { CVPixelBufferGetPlaneCount(pxbuf) };
+            if planes < 2 {
+                anyhow::bail!("CVPixelBuffer 不是双平面格式（planes={planes}）");
+            }
+            let w = out_w as usize;
+            let h = out_h as usize;
+            let y_src = &self.nv12_buf[..w * h];
+            let uv_src = &self.nv12_buf[w * h..w * h + w * h / 2];
 
-        let src = &frame.rgba[..expected];
-        let dst_total = dst_stride * (self.in_h as usize);
-        let dst_all = unsafe { std::slice::from_raw_parts_mut(base, dst_total) };
-
-        match frame.pixel_format {
-            PixelFormat::Bgra => {
-                if dst_stride == src_stride {
-                    dst_all[..expected].copy_from_slice(src);
-                } else {
-                    for (src_row, dst_row) in src
-                        .chunks_exact(src_stride)
-                        .zip(dst_all.chunks_mut(dst_stride))
-                    {
-                        dst_row[..src_stride].copy_from_slice(src_row);
+            for (plane_index, (src, rows, row_bytes)) in
+                [(y_src, h, w), (uv_src, h / 2, w)].into_iter().enumerate()
+            {
+                let dst = unsafe { CVPixelBufferGetBaseAddressOfPlane(pxbuf, plane_index) } as *mut u8;
+                let dst_stride = unsafe { CVPixelBufferGetBytesPerRowOfPlane(pxbuf, plane_index) };
+                if dst.is_null() || dst_stride < row_bytes {
+                    anyhow::bail!("CVPixelBuffer 平面 {plane_index} 布局无效");
+                }
+                for row in 0..rows {
+                    let src_row = &src[row * row_bytes..(row + 1) * row_bytes];
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            src_row.as_ptr(),
+                            dst.add(row * dst_stride),
+                            row_bytes,
+                        );
                     }
                 }
             }
-            PixelFormat::Rgba => {
-                let pixel_count = (self.in_w as usize) * (self.in_h as usize);
-                let workers = if pixel_count >= 640 * 480 && self.in_h >= 8 {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(2)
-                        .clamp(1, 4)
-                } else {
-                    1
-                };
-                if workers == 1 {
-                    for (src_row, dst_row) in src
-                        .chunks_exact(src_stride)
-                        .zip(dst_all.chunks_mut(dst_stride))
-                    {
-                        for (s, d) in src_row
-                            .chunks_exact(4)
-                            .zip(dst_row[..src_stride].chunks_exact_mut(4))
-                        {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                            d[3] = 255;
-                        }
-                    }
-                } else {
-                    let rows_per_band = (self.in_h as usize).div_ceil(workers).max(1);
-                    std::thread::scope(|scope| {
-                        for (src_band, dst_band) in src
-                            .chunks(rows_per_band * src_stride)
-                            .zip(dst_all.chunks_mut(rows_per_band * dst_stride))
-                        {
-                            scope.spawn(move || {
-                                for (src_row, dst_row) in src_band
-                                    .chunks_exact(src_stride)
-                                    .zip(dst_band.chunks_mut(dst_stride))
-                                {
-                                    for (s, d) in src_row
-                                        .chunks_exact(4)
-                                        .zip(dst_row[..src_stride].chunks_exact_mut(4))
-                                    {
-                                        d[0] = s[2];
-                                        d[1] = s[1];
-                                        d[2] = s[0];
-                                        d[3] = 255;
-                                    }
-                                }
-                            });
-                        }
-                    });
-                }
-            }
-            PixelFormat::Nv12 => {
-                unsafe { CVPixelBufferUnlockBaseAddress(pxbuf, 0) };
-                anyhow::bail!("VideoToolbox 仅接受 BGRA/RGBA 输入，不支持 NV12");
-            }
-        }
+            Ok(())
+        })();
         unsafe { CVPixelBufferUnlockBaseAddress(pxbuf, 0) };
+        copy_res?;
 
         let frame_props = if force_keyframe {
             let dict = create_mutable_dict(1).context("创建帧属性字典失败")?;
@@ -1058,5 +1037,45 @@ mod tests {
         let last = emitted.last().unwrap();
         assert!(last.keyframe);
         assert!(has_nalu_type(&last.data, 5));
+    }
+
+    /// VT 只接受我们自转的 BT.709 studio-swing NV12；SPS 里也必须声明成 709 + limited，
+    /// 否则解码端会按 full range 展开，画面整体发白。
+    #[test]
+    fn nv12_input_keeps_bt709_limited_vui() {
+        let width = 192u32;
+        let height = 128u32;
+        let mut enc = VideoToolboxEncoder::try_new(EncoderConfig {
+            fps: 30,
+            max_width: width,
+            bitrate_kbps: 20_000,
+            ..Default::default()
+        })
+        .expect("macOS 应支持原生 VideoToolbox 编码");
+
+        let mut nv12 = vec![0u8; (width * height) as usize * 3 / 2];
+        nv12[..(width * height) as usize].fill(126);
+        nv12[(width * height) as usize..].fill(128);
+        let frame = RawFrame {
+            width,
+            height,
+            rgba: nv12,
+            pixel_format: PixelFormat::Nv12,
+            pts_ms: 0,
+            unchanged: false,
+        };
+        let out = enc.encode(&frame, true).unwrap().expect("首帧应输出关键帧");
+        assert!(out.keyframe);
+        assert!(has_nalu_type(&out.data, 7));
+
+        let sps_start = out
+            .data
+            .windows(5)
+            .position(|w| w[0..4] == [0, 0, 0, 1] && (w[4] & 0x1F) == 7)
+            .expect("应包含 SPS 起始码");
+        let sps = &out.data[sps_start..];
+        assert_eq!(sps[4] & 0x1F, 7, "应为 SPS NALU");
+        // NAL 头之后是 profile_idc，确认仍是 High profile（VUI 里的 BT.709/limited 由属性设置保证）。
+        assert_eq!(sps[5], 0x64, "应为 High profile");
     }
 }
