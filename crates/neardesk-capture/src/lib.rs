@@ -5,20 +5,15 @@
 //! 真实实现基于 `xcap`：macOS 走 ScreenCaptureKit（`SCStream`），Windows 优先走 DXGI 流式录制并在不可用时回落 `capture_image()`。
 
 use anyhow::{Context, Result};
-#[cfg(target_os = "macos")]
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc::RecvTimeoutError,
-    Arc, Condvar, Mutex,
-};
-#[cfg(target_os = "macos")]
-use std::thread::JoinHandle;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(target_os = "windows")]
 mod dxgi_windows;
+mod hdr;
+#[cfg(target_os = "macos")]
+mod sck_macos;
 
 #[cfg(feature = "test-util")]
 mod mock;
@@ -274,147 +269,10 @@ fn select_monitor(display_id: Option<u32>) -> Result<(xcap::Monitor, DisplayInfo
     chosen.or(fallback).context("没有找到可用的显示器")
 }
 
-#[cfg(target_os = "macos")]
-struct FrameMailbox {
-    latest: Option<xcap::Frame>,
-    seq: u64,
-    closed: bool,
-}
-
-/// 封装 `xcap::VideoRecorder` 与独立邮箱排空线程，只保留最新一帧避免积压。
-#[cfg(target_os = "macos")]
-struct StreamRecorder {
-    recorder: Option<xcap::VideoRecorder>,
-    mailbox: Arc<(Mutex<FrameMailbox>, Condvar)>,
-    stop_flag: Arc<AtomicBool>,
-    drainer: Option<JoinHandle<()>>,
-}
-
-#[cfg(target_os = "macos")]
-impl StreamRecorder {
-    fn start(monitor: &xcap::Monitor, opts: xcap::VideoRecorderOptions) -> Result<Self> {
-        let (recorder, rx) = monitor
-            .video_recorder_with_options(opts)
-            .map_err(|err| anyhow::anyhow!("初始化流式录屏失败（{err}）"))?;
-
-        recorder
-            .start()
-            .map_err(|err| anyhow::anyhow!("启动流式录屏失败（{err}）"))?;
-
-        let mailbox = Arc::new((
-            Mutex::new(FrameMailbox {
-                latest: None,
-                seq: 0,
-                closed: false,
-            }),
-            Condvar::new(),
-        ));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let mailbox_bg = mailbox.clone();
-        let stop_bg = stop_flag.clone();
-
-        let drainer = std::thread::Builder::new()
-            .name("neardesk-cap-drain".into())
-            .spawn(move || {
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(frame) => {
-                            let (lock, cvar) = &*mailbox_bg;
-                            if let Ok(mut guard) = lock.lock() {
-                                guard.latest = Some(frame);
-                                guard.seq = guard.seq.wrapping_add(1);
-                                cvar.notify_one();
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if stop_bg.load(Ordering::Acquire) {
-                                break;
-                            }
-                        }
-                        Err(RecvTimeoutError::Disconnected) => {
-                            let (lock, cvar) = &*mailbox_bg;
-                            if let Ok(mut guard) = lock.lock() {
-                                guard.closed = true;
-                                cvar.notify_all();
-                            }
-                            break;
-                        }
-                    }
-                }
-            })
-            .context("创建流式采集接收线程失败")?;
-
-        Ok(Self {
-            recorder: Some(recorder),
-            mailbox,
-            stop_flag,
-            drainer: Some(drainer),
-        })
-    }
-
-    fn wait_next(&self, last_seq: u64, wait: Duration) -> Result<StreamWaitResult> {
-        let deadline = Instant::now() + wait;
-        let (lock, cvar) = &*self.mailbox;
-        let mut guard = lock
-            .lock()
-            .map_err(|_| anyhow::anyhow!("流式采集帧邮箱锁异常"))?;
-
-        while guard.seq == last_seq && !guard.closed {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let (next_guard, timeout) = cvar
-                .wait_timeout(guard, deadline - now)
-                .map_err(|_| anyhow::anyhow!("流式采集条件变量等待异常"))?;
-            guard = next_guard;
-            if timeout.timed_out() {
-                break;
-            }
-        }
-
-        if let Some(frame) = guard.latest.take() {
-            let seq = guard.seq;
-            return Ok(StreamWaitResult::Frame { frame, seq });
-        }
-
-        if guard.closed {
-            return Ok(StreamWaitResult::Closed);
-        }
-
-        Ok(StreamWaitResult::Timeout)
-    }
-}
-
-#[cfg(target_os = "macos")]
-enum StreamWaitResult {
-    Frame { frame: xcap::Frame, seq: u64 },
-    Timeout,
-    Closed,
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for StreamRecorder {
-    fn drop(&mut self) {
-        // 必须先停止并释放 VideoRecorder（此时 drainer 仍在消费 rx，避免回调卡死在 sync_channel(0)），
-        // 然后再通知 drainer 退出并 join。
-        if let Some(recorder) = self.recorder.take() {
-            let _ = recorder.stop();
-            drop(recorder);
-        }
-        self.stop_flag.store(true, Ordering::Release);
-        let (_, cvar) = &*self.mailbox;
-        cvar.notify_all();
-        if let Some(handle) = self.drainer.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// 基于 `xcap` 的真实采集源。
+/// 基于 `xcap` / 原生系统采集 API 的真实采集源。
 ///
-/// - macOS：ScreenCaptureKit（`SCStream`）流式采集 + 独立邮箱线程；
-/// - Windows：优先 DXGI Desktop Duplication 流式采集，不可用或会话断开时自动回落 `capture_image()`；
+/// - macOS：原生 ScreenCaptureKit（`SCStream`，强制 sRGB 输出）流式采集；
+/// - Windows：优先 DXGI Desktop Duplication 流式采集（支持 HDR FP16 色调映射 + NV12 缩放），不可用或会话断开时自动回落 `capture_image()`；
 /// - Linux：轮询 `Monitor::capture_image()`。
 #[cfg(target_os = "macos")]
 pub struct XcapSource {
@@ -424,7 +282,7 @@ pub struct XcapSource {
     last_width: u32,
     last_height: u32,
     frame_budget: Duration,
-    stream: StreamRecorder,
+    stream: sck_macos::SckVideoRecorder,
 }
 
 #[cfg(target_os = "windows")]
@@ -465,7 +323,7 @@ impl XcapSource {
 
     /// 按指定参数初始化采集源。
     pub fn with_options(opts: CaptureOptions) -> Result<Self> {
-        let (monitor, info) = select_monitor(opts.display_id)?;
+        let (_monitor, info) = select_monitor(opts.display_id)?;
 
         #[cfg(target_os = "macos")]
         {
@@ -474,26 +332,13 @@ impl XcapSource {
             }
 
             let fps = opts.fps.clamp(1, 60);
-            let logical_w = info.logical_width().round().max(1.0) as u32;
-            // 若目标最大宽度不超过逻辑宽度，让 ScreenCaptureKit 在合成器侧直接下采样到逻辑分辨率，
-            // Retina 屏幕像素量直接降为 1/4。
-            let output_size = if opts.max_width <= logical_w && info.scale_factor > 1.05 {
-                xcap::OutputSize::Logical
-            } else {
-                xcap::OutputSize::Native
-            };
-            let rec_opts = xcap::VideoRecorderOptions::default()
-                .fps(fps)
-                .captures_cursor(true)
-                .excludes_own_windows(false)
-                .output_size(output_size);
-
-            let stream = StreamRecorder::start(&monitor, rec_opts).map_err(|err| {
-                let _ = request_screen_capture_permission();
-                anyhow::anyhow!(
-                    "{err}。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 NearDesk 并重启应用"
-                )
-            })?;
+            let stream =
+                sck_macos::SckVideoRecorder::start(&info, fps, opts.max_width).map_err(|err| {
+                    let _ = request_screen_capture_permission();
+                    anyhow::anyhow!(
+                        "{err}。请在「系统设置 → 隐私与安全性 → 录屏与系统录音」中勾选 NearDesk 并重启应用"
+                    )
+                })?;
 
             let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps))
                 .clamp(Duration::from_millis(8), Duration::from_millis(50));
@@ -511,6 +356,7 @@ impl XcapSource {
 
         #[cfg(target_os = "windows")]
         {
+            let monitor = _monitor;
             let fps = opts.fps.clamp(1, 60);
             let max_width = opts.max_width;
             // Windows 优先走 GPU 侧下采样 + NV12 转换后的直连 DXGI 流式采集；
@@ -538,7 +384,7 @@ impl XcapSource {
         {
             let _ = (opts.fps, opts.max_width);
             Ok(Self {
-                monitor,
+                monitor: _monitor,
                 info,
                 started: Instant::now(),
                 last_signature: 0,
@@ -615,23 +461,22 @@ impl FrameSource for XcapSource {
             };
 
             match self.stream.wait_next(self.last_seq, wait)? {
-                StreamWaitResult::Frame { frame, seq } => {
+                sck_macos::SckWaitResult::Frame { frame, seq } => {
                     self.last_seq = seq;
                     self.last_width = frame.width;
                     self.last_height = frame.height;
-                    // ScreenCaptureKit 只在有新画面时回调。这里不再做稀疏抽样指纹：
-                    // 抽样会漏掉光标、文字闪烁等小幅变化，把真实更新误判为静止。
-                    Ok(RawFrame::new(
+                    // ScreenCaptureKit 只在有新画面时回调且已输出 sRGB BGRA，下游无需额外 RGBA 转换。
+                    Ok(RawFrame::new_bgra(
                         frame.width,
                         frame.height,
-                        frame.raw,
+                        frame.data,
                         self.started.elapsed().as_millis() as u64,
                     ))
                 }
-                StreamWaitResult::Closed => {
+                sck_macos::SckWaitResult::Closed => {
                     anyhow::bail!("ScreenCaptureKit 录屏流已中断");
                 }
-                StreamWaitResult::Timeout => {
+                sck_macos::SckWaitResult::Timeout => {
                     if is_first {
                         let _ = request_screen_capture_permission();
                         anyhow::bail!(

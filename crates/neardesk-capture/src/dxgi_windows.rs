@@ -9,6 +9,7 @@
 
 use crate::{scaled_capture_size, DisplayInfo, PixelFormat};
 use anyhow::{anyhow, Context, Result};
+use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -16,31 +17,47 @@ use std::sync::{
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::Interface;
-use windows::Win32::Foundation::{HMODULE, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::core::{Interface, PCSTR};
+use windows::Win32::Devices::Display::{
+    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
+    DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+    DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SDR_WHITE_LEVEL, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+};
+use windows::Win32::Foundation::{HMODULE, RECT, WIN32_ERROR};
+use windows::Win32::Graphics::Direct3D::{
+    ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE_HARDWARE,
+};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11DepthStencilView,
+    ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+    ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
+    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
+    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_FLAG, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput,
-    IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 
 pub struct DxgiFrame {
@@ -105,8 +122,8 @@ fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     }
 }
 
-fn find_matching_output(adapter: &IDXGIAdapter, info: &DisplayInfo) -> Result<IDXGIOutput> {
-    let mut first_output: Option<IDXGIOutput> = None;
+fn find_matching_output(adapter: &IDXGIAdapter, info: &DisplayInfo) -> Result<(IDXGIOutput, [u16; 32])> {
+    let mut first_output: Option<(IDXGIOutput, [u16; 32])> = None;
     let mut idx = 0u32;
     loop {
         let Ok(output) = (unsafe { adapter.EnumOutputs(idx) }) else {
@@ -118,16 +135,105 @@ fn find_matching_output(adapter: &IDXGIAdapter, info: &DisplayInfo) -> Result<ID
             let w = (r.right - r.left).max(0) as u32;
             let h = (r.bottom - r.top).max(0) as u32;
             if r.left == info.x && r.top == info.y && w == info.width && h == info.height {
-                return Ok(output);
+                return Ok((output, desc.DeviceName));
             }
             if first_output.is_none() {
-                first_output = Some(output);
+                first_output = Some((output, desc.DeviceName));
             }
         } else if first_output.is_none() {
-            first_output = Some(output);
+            first_output = Some((output, [0u16; 32]));
         }
     }
     first_output.ok_or_else(|| anyhow!("未找到可用的 DXGI 显示输出"))
+}
+
+fn device_name_matches(a: &[u16], b: &[u16]) -> bool {
+    let len_a = a.iter().position(|&c| c == 0).unwrap_or(a.len());
+    let len_b = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    len_a > 0 && a[..len_a] == b[..len_b]
+}
+
+/// 查询当前显示器在 Windows HDR 模式下的 SDR 内容白点倍率（`SDRWhiteLevel / 1000.0`）。
+///
+/// 例如 Windows「SDR 内容亮度」设在约 200 nits 时，系统返回 `2500`，对应 2.5 倍线性亮度。
+fn query_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
+    if device_name[0] == 0 {
+        return 1.0;
+    }
+    let mut num_paths = 0u32;
+    let mut num_modes = 0u32;
+    let size_res = unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+    };
+    if size_res != WIN32_ERROR(0) || num_paths == 0 {
+        return 1.0;
+    }
+
+    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+    let query_res = unsafe {
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut num_paths,
+            paths.as_mut_ptr(),
+            &mut num_modes,
+            modes.as_mut_ptr(),
+            None,
+        )
+    };
+    if query_res != WIN32_ERROR(0) {
+        return 1.0;
+    }
+
+    for path in &paths[..num_paths as usize] {
+        let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+        src_name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+            adapterId: path.sourceInfo.adapterId,
+            id: path.sourceInfo.id,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut src_name.header) } != 0 {
+            continue;
+        }
+        if !device_name_matches(&src_name.viewGdiDeviceName, device_name) {
+            continue;
+        }
+
+        let mut white_level = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+                size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+                adapterId: path.targetInfo.adapterId,
+                id: path.targetInfo.id,
+            },
+            SDRWhiteLevel: 1000,
+        };
+        if unsafe { DisplayConfigGetDeviceInfo(&mut white_level.header) } == 0
+            && white_level.SDRWhiteLevel > 0
+        {
+            return (white_level.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 12.5);
+        }
+        break;
+    }
+    1.0
+}
+
+fn duplicate_output_hdr_aware(
+    output: &IDXGIOutput,
+    dxgi_device: &IDXGIDevice,
+) -> Result<IDXGIOutputDuplication> {
+    if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+        let formats = [
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ];
+        if let Ok(dup) = unsafe { output5.DuplicateOutput1(dxgi_device, 0, &formats) } {
+            return Ok(dup);
+        }
+    }
+    let output1: IDXGIOutput1 = output.cast().context("转换 IDXGIOutput1 失败")?;
+    unsafe { output1.DuplicateOutput(dxgi_device) }.context("DXGI DuplicateOutput 失败")
 }
 
 impl DxgiRecorder {
@@ -135,10 +241,8 @@ impl DxgiRecorder {
         let (d3d_device, d3d_context) = create_d3d_device()?;
         let dxgi_device: IDXGIDevice = d3d_device.cast().context("转换 IDXGIDevice 失败")?;
         let adapter = unsafe { dxgi_device.GetAdapter() }.context("获取 DXGI Adapter 失败")?;
-        let output = find_matching_output(&adapter, info)?;
-        let output1: IDXGIOutput1 = output.cast().context("转换 IDXGIOutput1 失败")?;
-        let duplication = unsafe { output1.DuplicateOutput(&dxgi_device) }
-            .context("DXGI DuplicateOutput 失败")?;
+        let (output, device_name) = find_matching_output(&adapter, info)?;
+        let duplication = duplicate_output_hdr_aware(&output, &dxgi_device)?;
 
         let mailbox = Arc::new((
             Mutex::new(DxgiMailbox {
@@ -166,6 +270,7 @@ impl DxgiRecorder {
                     send_dev,
                     send_ctx,
                     send_dup,
+                    device_name,
                     clamped_fps,
                     max_width,
                     min_interval,
@@ -225,26 +330,297 @@ impl Drop for DxgiRecorder {
     }
 }
 
+struct VideoProcessorStage {
+    video_context: ID3D11VideoContext,
+    processor: ID3D11VideoProcessor,
+    _enumerator: ID3D11VideoProcessorEnumerator,
+    input_tex: ID3D11Texture2D,
+    input_view: ID3D11VideoProcessorInputView,
+    output_tex: ID3D11Texture2D,
+    output_view: ID3D11VideoProcessorOutputView,
+    staging_tex: ID3D11Texture2D,
+    out_format: PixelFormat,
+}
+
+impl VideoProcessorStage {
+    fn run_blt(&self, context: &ID3D11DeviceContext) -> bool {
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+            ..Default::default()
+        }];
+        let blt_res = unsafe {
+            self.video_context
+                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams)
+        };
+        // SAFETY: D3D11_VIDEO_PROCESSOR_STREAM 内部使用 ManuallyDrop，必须在 VideoProcessorBlt 后显式释放以防 COM 引用泄漏。
+        unsafe {
+            ManuallyDrop::drop(&mut streams[0].pInputSurface);
+        }
+        if blt_res.is_err() {
+            return false;
+        }
+        if let (Ok(dst_r), Ok(src_r)) = (
+            self.staging_tex.cast::<ID3D11Resource>(),
+            self.output_tex.cast::<ID3D11Resource>(),
+        ) {
+            unsafe {
+                context.CopyResource(Some(&dst_r), Some(&src_r));
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+const HDR_TONEMAP_VS_HLSL: &str = r#"
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VSOut vs_main(uint id : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+"#;
+
+const HDR_TONEMAP_PS_HLSL: &str = r#"
+cbuffer Params : register(b0) {
+    float invSdrWhite;
+    float3 _pad;
+};
+Texture2D<float4> srcTex : register(t0);
+SamplerState linSampler : register(s0);
+
+float linearChannelToSrgb(float c) {
+    return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float3 raw = clamp(srcTex.SampleLevel(linSampler, uv, 0).rgb, 0.0, 100.0);
+    float3 rgb = raw * invSdrWhite;
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    if (peak > 1.0) {
+        rgb /= peak;
+    }
+    rgb = saturate(rgb);
+    return float4(
+        linearChannelToSrgb(rgb.r),
+        linearChannelToSrgb(rgb.g),
+        linearChannelToSrgb(rgb.b),
+        1.0
+    );
+}
+"#;
+
+fn compile_hlsl(source: &str, entry: &[u8], target: &[u8]) -> Result<ID3DBlob> {
+    let mut code: Option<ID3DBlob> = None;
+    let mut err: Option<ID3DBlob> = None;
+    unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR::from_raw(entry.as_ptr()),
+            PCSTR::from_raw(target.as_ptr()),
+            1 << 15, // D3DCOMPILE_OPTIMIZATION_LEVEL3
+            0,
+            &mut code,
+            Some(&mut err),
+        )
+        .with_context(|| {
+            let msg = err
+                .as_ref()
+                .map(|b| {
+                    let bytes = std::slice::from_raw_parts(
+                        b.GetBufferPointer().cast::<u8>(),
+                        b.GetBufferSize(),
+                    );
+                    String::from_utf8_lossy(bytes).into_owned()
+                })
+                .unwrap_or_default();
+            format!("D3DCompile 失败: {msg}")
+        })?;
+    }
+    code.ok_or_else(|| anyhow!("D3DCompile 未返回字节码"))
+}
+
+struct HdrGpuTonemapper {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+    cb: ID3D11Buffer,
+    last_inv_sdr_white: Cell<f32>,
+}
+
+impl HdrGpuTonemapper {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let vs_blob = compile_hlsl(HDR_TONEMAP_VS_HLSL, b"vs_main\0", b"vs_4_0\0")?;
+        let ps_blob = compile_hlsl(HDR_TONEMAP_PS_HLSL, b"ps_main\0", b"ps_4_0\0")?;
+
+        let mut vs: Option<ID3D11VertexShader> = None;
+        let mut ps: Option<ID3D11PixelShader> = None;
+        unsafe {
+            let vs_bytes = std::slice::from_raw_parts(
+                vs_blob.GetBufferPointer().cast::<u8>(),
+                vs_blob.GetBufferSize(),
+            );
+            device
+                .CreateVertexShader(vs_bytes, None, Some(&mut vs))
+                .context("CreateVertexShader 失败")?;
+            let ps_bytes = std::slice::from_raw_parts(
+                ps_blob.GetBufferPointer().cast::<u8>(),
+                ps_blob.GetBufferSize(),
+            );
+            device
+                .CreatePixelShader(ps_bytes, None, Some(&mut ps))
+                .context("CreatePixelShader 失败")?;
+        }
+
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler: Option<ID3D11SamplerState> = None;
+        unsafe {
+            device
+                .CreateSamplerState(&sampler_desc, Some(&mut sampler))
+                .context("CreateSamplerState 失败")?;
+        }
+
+        let rast_desc = D3D11_RASTERIZER_DESC {
+            FillMode: D3D11_FILL_SOLID,
+            CullMode: D3D11_CULL_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        let mut rasterizer: Option<ID3D11RasterizerState> = None;
+        unsafe {
+            device
+                .CreateRasterizerState(&rast_desc, Some(&mut rasterizer))
+                .context("CreateRasterizerState 失败")?;
+        }
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DYNAMIC,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            ..Default::default()
+        };
+        let mut cb: Option<ID3D11Buffer> = None;
+        unsafe {
+            device
+                .CreateBuffer(&cb_desc, None, Some(&mut cb))
+                .context("CreateBuffer 失败")?;
+        }
+
+        Ok(Self {
+            vs: vs.ok_or_else(|| anyhow!("未返回 VertexShader"))?,
+            ps: ps.ok_or_else(|| anyhow!("未返回 PixelShader"))?,
+            sampler: sampler.ok_or_else(|| anyhow!("未返回 SamplerState"))?,
+            rasterizer: rasterizer.ok_or_else(|| anyhow!("未返回 RasterizerState"))?,
+            cb: cb.ok_or_else(|| anyhow!("未返回 ConstantBuffer"))?,
+            last_inv_sdr_white: Cell::new(-1.0),
+        })
+    }
+
+    fn render(
+        &self,
+        context: &ID3D11DeviceContext,
+        src_srv: &ID3D11ShaderResourceView,
+        dst_rtv: &ID3D11RenderTargetView,
+        out_w: u32,
+        out_h: u32,
+        inv_sdr_white: f32,
+    ) -> Result<()> {
+        if (self.last_inv_sdr_white.get() - inv_sdr_white).abs() > 1e-5 {
+            let cb_res: ID3D11Resource = self.cb.cast()?;
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                context
+                    .Map(Some(&cb_res), 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .context("映射 HDR 常量缓冲失败")?;
+                let data = [inv_sdr_white, 0.0f32, 0.0, 0.0];
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().cast::<u8>(),
+                    mapped.pData.cast::<u8>(),
+                    std::mem::size_of_val(&data),
+                );
+                context.Unmap(Some(&cb_res), 0);
+            }
+            self.last_inv_sdr_white.set(inv_sdr_white);
+        }
+
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: out_w as f32,
+            Height: out_h as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        unsafe {
+            context.RSSetViewports(Some(&[viewport]));
+            context.RSSetState(&self.rasterizer);
+            context.OMSetRenderTargets(
+                Some(&[Some(dst_rtv.clone())]),
+                None::<&ID3D11DepthStencilView>,
+            );
+            context.IASetInputLayout(None::<&ID3D11InputLayout>);
+            context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vs, None);
+            context.PSSetShader(&self.ps, None);
+            context.PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            context.Draw(3, 0);
+            context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
+            context.PSSetShaderResources(0, Some(&[None]));
+        }
+        Ok(())
+    }
+}
+
 enum GpuReadbackMode {
-    VideoProcessor {
-        video_context: ID3D11VideoContext,
-        processor: ID3D11VideoProcessor,
-        _enumerator: ID3D11VideoProcessorEnumerator,
-        input_tex: ID3D11Texture2D,
-        input_view: ID3D11VideoProcessorInputView,
-        output_tex: ID3D11Texture2D,
-        output_view: ID3D11VideoProcessorOutputView,
+    VideoProcessor(VideoProcessorStage),
+    HdrVideoProcessor {
+        tonemapper: HdrGpuTonemapper,
+        hdr_input_tex: ID3D11Texture2D,
+        hdr_srv: ID3D11ShaderResourceView,
+        tonemap_rtv: ID3D11RenderTargetView,
+        vp: VideoProcessorStage,
+    },
+    HdrBgraStaging {
+        tonemapper: HdrGpuTonemapper,
+        hdr_input_tex: ID3D11Texture2D,
+        hdr_srv: ID3D11ShaderResourceView,
+        _bgra_tex: ID3D11Texture2D,
+        bgra_rtv: ID3D11RenderTargetView,
         staging_tex: ID3D11Texture2D,
-        out_format: PixelFormat,
     },
     DirectStaging {
         staging_tex: ID3D11Texture2D,
+        is_hdr_fp16: bool,
     },
 }
 
 struct GpuReadbackPipeline {
     src_w: u32,
     src_h: u32,
+    src_format: DXGI_FORMAT,
     out_w: u32,
     out_h: u32,
     mode: GpuReadbackMode,
@@ -285,6 +661,7 @@ fn create_gpu_texture(
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    bind_flags: u32,
 ) -> Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
@@ -297,7 +674,7 @@ fn create_gpu_texture(
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        BindFlags: bind_flags,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     };
@@ -310,17 +687,17 @@ fn create_gpu_texture(
     tex.ok_or_else(|| anyhow!("CreateTexture2D 未返回 GPU 纹理"))
 }
 
-fn try_create_video_processor_mode(
+fn try_create_video_processor_stage(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-    src_w: u32,
-    src_h: u32,
+    in_w: u32,
+    in_h: u32,
     out_w: u32,
     out_h: u32,
     fps: u32,
     dxgi_out_format: DXGI_FORMAT,
     pixel_format: PixelFormat,
-) -> Result<GpuReadbackMode> {
+) -> Result<VideoProcessorStage> {
     let video_device: ID3D11VideoDevice = device.cast().context("获取 ID3D11VideoDevice 失败")?;
     let video_context: ID3D11VideoContext =
         context.cast().context("获取 ID3D11VideoContext 失败")?;
@@ -331,8 +708,8 @@ fn try_create_video_processor_mode(
             Numerator: fps,
             Denominator: 1,
         },
-        InputWidth: src_w,
-        InputHeight: src_h,
+        InputWidth: in_w,
+        InputHeight: in_h,
         OutputFrameRate: DXGI_RATIONAL {
             Numerator: fps,
             Denominator: 1,
@@ -347,8 +724,20 @@ fn try_create_video_processor_mode(
     let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
         .context("CreateVideoProcessor 失败")?;
 
-    let input_tex = create_gpu_texture(device, src_w, src_h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-    let output_tex = create_gpu_texture(device, out_w, out_h, dxgi_out_format)?;
+    let input_tex = create_gpu_texture(
+        device,
+        in_w,
+        in_h,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D11_BIND_RENDER_TARGET.0 as u32,
+    )?;
+    let output_tex = create_gpu_texture(
+        device,
+        out_w,
+        out_h,
+        dxgi_out_format,
+        D3D11_BIND_RENDER_TARGET.0 as u32,
+    )?;
     let staging_tex = create_staging_texture(device, out_w, out_h, dxgi_out_format)?;
 
     let in_res: ID3D11Resource = input_tex.cast()?;
@@ -388,8 +777,8 @@ fn try_create_video_processor_mode(
     let src_rect = RECT {
         left: 0,
         top: 0,
-        right: src_w as i32,
-        bottom: src_h as i32,
+        right: in_w as i32,
+        bottom: in_h as i32,
     };
     let dst_rect = RECT {
         left: 0,
@@ -435,7 +824,7 @@ fn try_create_video_processor_mode(
         }
     }
 
-    Ok(GpuReadbackMode::VideoProcessor {
+    Ok(VideoProcessorStage {
         video_context,
         processor,
         _enumerator: enumerator,
@@ -448,24 +837,133 @@ fn try_create_video_processor_mode(
     })
 }
 
+fn create_hdr_tonemap_resources(
+    device: &ID3D11Device,
+    src_w: u32,
+    src_h: u32,
+    target_bgra_tex: &ID3D11Texture2D,
+) -> Result<(
+    HdrGpuTonemapper,
+    ID3D11Texture2D,
+    ID3D11ShaderResourceView,
+    ID3D11RenderTargetView,
+)> {
+    let tonemapper = HdrGpuTonemapper::new(device)?;
+    let hdr_input_tex = create_gpu_texture(
+        device,
+        src_w,
+        src_h,
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D11_BIND_SHADER_RESOURCE.0 as u32,
+    )?;
+    let mut hdr_srv: Option<ID3D11ShaderResourceView> = None;
+    unsafe {
+        device
+            .CreateShaderResourceView(&hdr_input_tex, None, Some(&mut hdr_srv))
+            .context("CreateShaderResourceView 失败")?;
+    }
+    let mut target_rtv: Option<ID3D11RenderTargetView> = None;
+    unsafe {
+        device
+            .CreateRenderTargetView(target_bgra_tex, None, Some(&mut target_rtv))
+            .context("CreateRenderTargetView 失败")?;
+    }
+    Ok((
+        tonemapper,
+        hdr_input_tex,
+        hdr_srv.ok_or_else(|| anyhow!("未返回 ShaderResourceView"))?,
+        target_rtv.ok_or_else(|| anyhow!("未返回 RenderTargetView"))?,
+    ))
+}
+
 fn ensure_pipeline(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     cache: &mut Option<GpuReadbackPipeline>,
     src_w: u32,
     src_h: u32,
+    src_format: DXGI_FORMAT,
     fps: u32,
     max_width: u32,
 ) -> Result<()> {
     if let Some(p) = cache.as_ref() {
-        if p.src_w == src_w && p.src_h == src_h {
+        if p.src_w == src_w && p.src_h == src_h && p.src_format == src_format {
             return Ok(());
         }
     }
 
     let (out_w, out_h) = scaled_capture_size(src_w, src_h, max_width);
-    // 优先级 1：GPU D3D11 VideoProcessor 直接缩放并输出 BT.709 NV12。
-    let mode = if let Ok(vp_nv12) = try_create_video_processor_mode(
+    let is_hdr_fp16 = src_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+    let mode = if is_hdr_fp16 {
+        if let Ok(vp) = try_create_video_processor_stage(
+            device,
+            context,
+            out_w,
+            out_h,
+            out_w,
+            out_h,
+            fps,
+            DXGI_FORMAT_NV12,
+            PixelFormat::Nv12,
+        ) {
+            if let Ok((tonemapper, hdr_input_tex, hdr_srv, tonemap_rtv)) =
+                create_hdr_tonemap_resources(device, src_w, src_h, &vp.input_tex)
+            {
+                GpuReadbackMode::HdrVideoProcessor {
+                    tonemapper,
+                    hdr_input_tex,
+                    hdr_srv,
+                    tonemap_rtv,
+                    vp,
+                }
+            } else {
+                GpuReadbackMode::DirectStaging {
+                    staging_tex: create_staging_texture(
+                        device,
+                        src_w,
+                        src_h,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    )?,
+                    is_hdr_fp16: true,
+                }
+            }
+        } else {
+            let bgra_tex = create_gpu_texture(
+                device,
+                out_w,
+                out_h,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            );
+            match bgra_tex.and_then(|tex| {
+                let res = create_hdr_tonemap_resources(device, src_w, src_h, &tex)?;
+                let staging_tex =
+                    create_staging_texture(device, out_w, out_h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                Ok((tex, res, staging_tex))
+            }) {
+                Ok((bgra_tex, (tonemapper, hdr_input_tex, hdr_srv, bgra_rtv), staging_tex)) => {
+                    GpuReadbackMode::HdrBgraStaging {
+                        tonemapper,
+                        hdr_input_tex,
+                        hdr_srv,
+                        _bgra_tex: bgra_tex,
+                        bgra_rtv,
+                        staging_tex,
+                    }
+                }
+                Err(_) => GpuReadbackMode::DirectStaging {
+                    staging_tex: create_staging_texture(
+                        device,
+                        src_w,
+                        src_h,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    )?,
+                    is_hdr_fp16: true,
+                },
+            }
+        }
+    } else if let Ok(vp_nv12) = try_create_video_processor_stage(
         device,
         context,
         src_w,
@@ -476,10 +974,11 @@ fn ensure_pipeline(
         DXGI_FORMAT_NV12,
         PixelFormat::Nv12,
     ) {
-        vp_nv12
+        // SDR 优先级 1：GPU D3D11 VideoProcessor 直接缩放并输出 BT.709 NV12。
+        GpuReadbackMode::VideoProcessor(vp_nv12)
     } else if (out_w, out_h) != (src_w, src_h) {
-        // 优先级 2：若驱动不支持 VideoProcessor NV12，在需要缩小时先 GPU 缩放到目标 BGRA 尺寸。
-        match try_create_video_processor_mode(
+        // SDR 优先级 2：若驱动不支持 VideoProcessor NV12，在需要缩小时先 GPU 缩放到目标 BGRA 尺寸。
+        match try_create_video_processor_stage(
             device,
             context,
             src_w,
@@ -490,7 +989,7 @@ fn ensure_pipeline(
             DXGI_FORMAT_B8G8R8A8_UNORM,
             PixelFormat::Bgra,
         ) {
-            Ok(vp_bgra) => vp_bgra,
+            Ok(vp_bgra) => GpuReadbackMode::VideoProcessor(vp_bgra),
             Err(_) => GpuReadbackMode::DirectStaging {
                 staging_tex: create_staging_texture(
                     device,
@@ -498,6 +997,7 @@ fn ensure_pipeline(
                     src_h,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                 )?,
+                is_hdr_fp16: false,
             },
         }
     } else {
@@ -508,17 +1008,21 @@ fn ensure_pipeline(
                 src_h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
             )?,
+            is_hdr_fp16: false,
         }
     };
 
     let (actual_w, actual_h) = match &mode {
-        GpuReadbackMode::VideoProcessor { .. } => (out_w, out_h),
+        GpuReadbackMode::VideoProcessor(_)
+        | GpuReadbackMode::HdrVideoProcessor { .. }
+        | GpuReadbackMode::HdrBgraStaging { .. } => (out_w, out_h),
         GpuReadbackMode::DirectStaging { .. } => (src_w, src_h),
     };
 
     *cache = Some(GpuReadbackPipeline {
         src_w,
         src_h,
+        src_format,
         out_w: actual_w,
         out_h: actual_h,
         mode,
@@ -594,6 +1098,7 @@ fn capture_loop(
     dev: SendDevice,
     ctx: SendContext,
     dup: SendOutputDuplication,
+    device_name: [u16; 32],
     fps: u32,
     max_width: u32,
     min_interval: Duration,
@@ -606,6 +1111,8 @@ fn capture_loop(
     let mut pipeline: Option<GpuReadbackPipeline> = None;
     let mut last_frame_at: Option<Instant> = None;
     let mut work_buf: Vec<u8> = Vec::new();
+    let mut sdr_white_scale = query_sdr_white_scale(&device_name);
+    let mut last_sdr_white_refresh = Instant::now();
 
     while !stop_flag.load(Ordering::Acquire) {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -661,6 +1168,7 @@ fn capture_loop(
         }
         let src_w = src_desc.Width;
         let src_h = src_desc.Height;
+        let src_format = src_desc.Format;
         if src_w == 0 || src_h == 0 {
             unsafe {
                 let _ = duplication.ReleaseFrame();
@@ -668,7 +1176,24 @@ fn capture_loop(
             continue;
         }
 
-        if ensure_pipeline(&device, &context, &mut pipeline, src_w, src_h, fps, max_width).is_err()
+        if src_format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            && last_sdr_white_refresh.elapsed() >= Duration::from_secs(2)
+        {
+            sdr_white_scale = query_sdr_white_scale(&device_name);
+            last_sdr_white_refresh = Instant::now();
+        }
+
+        if ensure_pipeline(
+            &device,
+            &context,
+            &mut pipeline,
+            src_w,
+            src_h,
+            src_format,
+            fps,
+            max_width,
+        )
+        .is_err()
         {
             unsafe {
                 let _ = duplication.ReleaseFrame();
@@ -684,8 +1209,10 @@ fn capture_loop(
         };
 
         let gpu_target_tex = match &pipe.mode {
-            GpuReadbackMode::VideoProcessor { input_tex, .. } => input_tex,
-            GpuReadbackMode::DirectStaging { staging_tex } => staging_tex,
+            GpuReadbackMode::VideoProcessor(vp) => &vp.input_tex,
+            GpuReadbackMode::HdrVideoProcessor { hdr_input_tex, .. }
+            | GpuReadbackMode::HdrBgraStaging { hdr_input_tex, .. } => hdr_input_tex,
+            GpuReadbackMode::DirectStaging { staging_tex, .. } => staging_tex,
         };
 
         let copy_in_ok = unsafe {
@@ -706,65 +1233,90 @@ fn capture_loop(
             break;
         }
 
-        let (staging_tex, out_format, out_w, out_h, vp_ok) = match &pipe.mode {
-            GpuReadbackMode::VideoProcessor {
-                video_context,
-                processor,
-                input_view,
-                output_tex,
-                output_view,
-                staging_tex,
-                out_format,
+        let inv_sdr_white = 1.0 / sdr_white_scale.max(1.0);
+        let (staging_tex, out_format, out_w, out_h, is_fp16_readback, gpu_ok) = match &pipe.mode {
+            GpuReadbackMode::VideoProcessor(vp) => {
+                let ok = vp.run_blt(&context);
+                (&vp.staging_tex, vp.out_format, pipe.out_w, pipe.out_h, false, ok)
+            }
+            GpuReadbackMode::HdrVideoProcessor {
+                tonemapper,
+                hdr_srv,
+                tonemap_rtv,
+                vp,
                 ..
             } => {
-                let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
-                    Enable: true.into(),
-                    pInputSurface: ManuallyDrop::new(Some(input_view.clone())),
-                    ..Default::default()
-                }];
-                let blt_res = unsafe {
-                    video_context.VideoProcessorBlt(processor, output_view, 0, &streams)
-                };
-                // SAFETY: D3D11_VIDEO_PROCESSOR_STREAM 内部使用 ManuallyDrop，必须在 VideoProcessorBlt 后显式释放以防 COM 引用泄漏。
-                unsafe {
-                    ManuallyDrop::drop(&mut streams[0].pInputSurface);
-                }
-                if blt_res.is_ok() {
-                    if let (Ok(dst_r), Ok(src_r)) = (
+                let ok = tonemapper
+                    .render(
+                        &context,
+                        hdr_srv,
+                        tonemap_rtv,
+                        pipe.out_w,
+                        pipe.out_h,
+                        inv_sdr_white,
+                    )
+                    .is_ok()
+                    && vp.run_blt(&context);
+                (&vp.staging_tex, vp.out_format, pipe.out_w, pipe.out_h, false, ok)
+            }
+            GpuReadbackMode::HdrBgraStaging {
+                tonemapper,
+                hdr_srv,
+                _bgra_tex: bgra_tex,
+                bgra_rtv,
+                staging_tex,
+                ..
+            } => {
+                let rendered = tonemapper
+                    .render(
+                        &context,
+                        hdr_srv,
+                        bgra_rtv,
+                        pipe.out_w,
+                        pipe.out_h,
+                        inv_sdr_white,
+                    )
+                    .is_ok();
+                let ok = rendered
+                    && if let (Ok(dst_r), Ok(src_r)) = (
                         staging_tex.cast::<ID3D11Resource>(),
-                        output_tex.cast::<ID3D11Resource>(),
+                        bgra_tex.cast::<ID3D11Resource>(),
                     ) {
                         unsafe {
                             context.CopyResource(Some(&dst_r), Some(&src_r));
                         }
-                        (staging_tex, *out_format, pipe.out_w, pipe.out_h, true)
+                        true
                     } else {
-                        (staging_tex, *out_format, pipe.out_w, pipe.out_h, false)
-                    }
-                } else {
-                    (staging_tex, *out_format, pipe.out_w, pipe.out_h, false)
-                }
+                        false
+                    };
+                (staging_tex, PixelFormat::Bgra, pipe.out_w, pipe.out_h, false, ok)
             }
-            GpuReadbackMode::DirectStaging { staging_tex } => {
-                (staging_tex, PixelFormat::Bgra, pipe.out_w, pipe.out_h, true)
-            }
+            GpuReadbackMode::DirectStaging {
+                staging_tex,
+                is_hdr_fp16,
+            } => (
+                staging_tex,
+                PixelFormat::Bgra,
+                pipe.out_w,
+                pipe.out_h,
+                *is_hdr_fp16,
+                true,
+            ),
         };
 
-        if !vp_ok {
-            // 若驱动运行时 VideoProcessorBlt 失败，下轮重构并回退到 DirectStaging 保持推流不断。
-            if let Ok(fallback) = create_staging_texture(
-                &device,
-                src_w,
-                src_h,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            ) {
+        if !gpu_ok {
+            // 若驱动运行时 VideoProcessorBlt / Tonemap 失败，下轮重构并回退到 DirectStaging 保持推流不断。
+            let fallback_fmt = src_format;
+            if let Ok(fallback) = create_staging_texture(&device, src_w, src_h, fallback_fmt) {
                 pipeline = Some(GpuReadbackPipeline {
                     src_w,
                     src_h,
+                    src_format,
                     out_w: src_w,
                     out_h: src_h,
                     mode: GpuReadbackMode::DirectStaging {
                         staging_tex: fallback,
+                        is_hdr_fp16: fallback_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT,
                     },
                 });
             }
@@ -783,12 +1335,25 @@ fn capture_loop(
 
         let src_ptr = mapped.pData as *const u8;
         let row_pitch = mapped.RowPitch as usize;
-        match out_format {
-            PixelFormat::Nv12 => {
-                copy_mapped_nv12(src_ptr, row_pitch, out_w as usize, out_h as usize, &mut work_buf)
-            }
-            PixelFormat::Bgra | PixelFormat::Rgba => {
-                copy_mapped_bgra(src_ptr, row_pitch, out_w as usize, out_h as usize, &mut work_buf)
+        if is_fp16_readback {
+            let total_mapped = row_pitch.saturating_mul(out_h as usize);
+            let mapped_slice = unsafe { std::slice::from_raw_parts(src_ptr, total_mapped) };
+            crate::hdr::convert_fp16_frame_to_bgra(
+                mapped_slice,
+                row_pitch,
+                out_w as usize,
+                out_h as usize,
+                inv_sdr_white,
+                &mut work_buf,
+            );
+        } else {
+            match out_format {
+                PixelFormat::Nv12 => {
+                    copy_mapped_nv12(src_ptr, row_pitch, out_w as usize, out_h as usize, &mut work_buf)
+                }
+                PixelFormat::Bgra | PixelFormat::Rgba => {
+                    copy_mapped_bgra(src_ptr, row_pitch, out_w as usize, out_h as usize, &mut work_buf)
+                }
             }
         }
         unsafe {
