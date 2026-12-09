@@ -912,6 +912,7 @@ select:focus {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: #000;
 }
 
@@ -947,12 +948,10 @@ select:focus {
   white-space: nowrap;
   overflow: hidden;
   opacity: 0.84;
-  transition: opacity 0.16s ease;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
   z-index: 4;
-}
-
-.hud:hover {
-  opacity: 1;
 }
 
 .hud .dot {
@@ -979,29 +978,94 @@ select:focus {
   flex: none;
 }
 
-.player-bar {
+.player-dock {
   position: absolute;
-  bottom: 16px;
+  bottom: 0;
   left: 50%;
   transform: translateX(-50%);
   max-width: calc(100% - 24px);
+  padding-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  z-index: 4;
+}
+
+.player-dock.is-expanded {
+  pointer-events: auto;
+}
+
+.player-bar {
+  max-width: 100%;
   display: flex;
   align-items: center;
   gap: 4px;
   padding: 5px 8px;
   border-radius: 999px;
-  background: rgba(16, 18, 22, 0.82);
+  background: rgba(16, 18, 22, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.13);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(14px);
-  opacity: 0.78;
-  transition: opacity 0.16s ease;
-  z-index: 4;
+  opacity: 0;
+  transform: translateY(calc(100% + 18px)) scale(0.96);
+  pointer-events: none;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
 }
 
-.player-bar:hover,
-.player-bar:focus-within {
+.player-dock.is-expanded .player-bar {
   opacity: 1;
+  transform: translateY(0) scale(1);
+  pointer-events: auto;
+}
+
+.player-dock-handle {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 14px 4px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-bottom: none;
+  border-radius: 10px 10px 0 0;
+  background: rgba(16, 18, 22, 0.72);
+  backdrop-filter: blur(10px);
+  cursor: pointer;
+  opacity: 0.68;
+  pointer-events: auto;
+  transition: opacity 0.16s ease, transform 0.18s ease, background 0.16s ease;
+}
+
+.player-dock-handle:hover {
+  opacity: 1;
+  background: rgba(16, 18, 22, 0.9);
+}
+
+.player-dock.is-expanded .player-dock-handle {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(6px);
+}
+
+.player-dock-pill {
+  width: 28px;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.62);
+}
+
+.player-dock-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
 }
 
 .player-audio {

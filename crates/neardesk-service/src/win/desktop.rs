@@ -5,17 +5,21 @@
 //! 2. 弹出 UAC 提权对话框或切到锁屏界面时，输入桌面会从 `Default` 切换到 `Winlogon`；
 //!    注入线程通过 `OpenInputDesktop` + `SetThreadDesktop` 动态跟随当前输入桌面。
 
+use super::last_os_error;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::GENERIC_ALL;
 use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, HDESK, UOI_NAME,
 };
+use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
+
+/// READOBJECTS | CREATEWINDOW | CREATEMENU | HOOKCONTROL | JOURNALRECORD | JOURNALPLAYBACK | ENUMERATE | WRITEOBJECTS | SWITCHDESKTOP
+const DESKTOP_SWITCH_RIGHTS: u32 = 0x01FF;
 
 pub fn enable_per_monitor_v2_dpi() {
     let ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -43,13 +47,17 @@ impl InputDesktopSwitcher {
 
     /// 节流检查当前输入桌面；若名称与线程当前桌面不同（如切到 UAC `Winlogon`），立即切换。
     pub fn ensure_input_desktop(&mut self, force: bool) {
-        if !force && self.last_checked.elapsed() < Duration::from_millis(150) {
+        if !force && self.last_checked.elapsed() < Duration::from_millis(30) {
             return;
         }
         self.last_checked = Instant::now();
 
-        let desktop = unsafe { OpenInputDesktop(0, 0, GENERIC_ALL) };
+        let mut desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_SWITCH_RIGHTS) };
         if desktop.is_null() {
+            desktop = unsafe { OpenInputDesktop(0, 0, MAXIMUM_ALLOWED) };
+        }
+        if desktop.is_null() {
+            tracing::warn!(error = %last_os_error(), "OpenInputDesktop 失败");
             return;
         }
 
@@ -68,9 +76,14 @@ impl InputDesktopSwitcher {
                 }
             }
             self.current = desktop;
-            tracing::debug!(desktop = %name, "输入线程已切换到当前输入桌面");
+            tracing::info!(desktop = %name, "线程已切换到当前输入桌面");
             self.current_name = name;
         } else {
+            tracing::warn!(
+                desktop = %name,
+                error = %last_os_error(),
+                "SetThreadDesktop 切换桌面失败"
+            );
             unsafe {
                 CloseDesktop(desktop);
             }

@@ -14,6 +14,8 @@ mod dxgi_windows;
 mod hdr;
 #[cfg(target_os = "macos")]
 mod sck_macos;
+#[cfg(target_os = "windows")]
+mod service_capture_windows;
 
 #[cfg(feature = "test-util")]
 mod mock;
@@ -295,8 +297,10 @@ pub struct XcapSource {
     started: Instant,
     last_seq: u64,
     last_stream_retry: Instant,
+    last_poll_at: Option<Instant>,
     frame_budget: Duration,
     stream: Option<dxgi_windows::DxgiRecorder>,
+    service_capture: service_capture_windows::ServiceCaptureClient,
     state: CaptureFallbackState,
 }
 
@@ -374,8 +378,10 @@ impl XcapSource {
                 started: Instant::now(),
                 last_seq: 0,
                 last_stream_retry: Instant::now(),
+                last_poll_at: None,
                 frame_budget,
                 stream,
+                service_capture: service_capture_windows::ServiceCaptureClient::new(),
                 state: CaptureFallbackState::new(max_width),
             })
         }
@@ -417,14 +423,37 @@ impl XcapSource {
         };
 
         if let Some(stream) = restarted {
+            self.service_capture.disconnect();
             self.stream = Some(stream);
             self.last_seq = 0;
+            self.last_poll_at = None;
             self.state.on_stream_closed();
         }
     }
 
     #[cfg(target_os = "windows")]
     fn capture_polling(&mut self) -> Result<RawFrame> {
+        let min_poll_interval = self.frame_budget.max(Duration::from_millis(33));
+        if let Some(prev) = self.last_poll_at {
+            let elapsed = prev.elapsed();
+            if elapsed < min_poll_interval {
+                std::thread::sleep(min_poll_interval - elapsed);
+            }
+        }
+        self.last_poll_at = Some(Instant::now());
+
+        if let Ok((out_w, out_h, pixels)) =
+            self.service_capture.capture_frame(&self.info, self.max_width)
+        {
+            return Ok(self.state.on_polling_frame_with_format(
+                out_w,
+                out_h,
+                pixels,
+                PixelFormat::Bgra,
+                self.started.elapsed().as_millis() as u64,
+            ));
+        }
+
         match self.monitor.capture_image() {
             Ok(image) => Ok(self.state.on_polling_frame(
                 image.width(),
@@ -680,7 +709,18 @@ impl CaptureFallbackState {
         rgba: Vec<u8>,
         pts_ms: u64,
     ) -> RawFrame {
-        let sig = frame_signature(&rgba);
+        self.on_polling_frame_with_format(width, height, rgba, PixelFormat::Rgba, pts_ms)
+    }
+
+    pub fn on_polling_frame_with_format(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        pixel_format: PixelFormat,
+        pts_ms: u64,
+    ) -> RawFrame {
+        let sig = frame_signature(&pixels);
         let unchanged =
             self.has_first_frame && !self.capture_blocked && self.last_signature == Some(sig);
         self.capture_blocked = false;
@@ -691,7 +731,11 @@ impl CaptureFallbackState {
         if unchanged {
             RawFrame::unchanged(width, height, pts_ms)
         } else {
-            RawFrame::new(width, height, rgba, pts_ms)
+            match pixel_format {
+                PixelFormat::Rgba => RawFrame::new(width, height, pixels, pts_ms),
+                PixelFormat::Bgra => RawFrame::new_bgra(width, height, pixels, pts_ms),
+                PixelFormat::Nv12 => RawFrame::new_nv12(width, height, pixels, pts_ms),
+            }
         }
     }
 

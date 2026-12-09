@@ -33,7 +33,6 @@ import {
   saveSettings,
   scanPeers,
   startHost,
-  startInputService,
   stopHost,
   stopInputService,
   toHostConfig,
@@ -113,7 +112,9 @@ const dom = {
   hudKbps: el<HTMLSpanElement>("hudKbps"),
   hudLatency: el<HTMLSpanElement>("hudLatency"),
   hudResolution: el<HTMLSpanElement>("hudResolution"),
+  playerDock: el<HTMLDivElement>("playerDock"),
   playerBar: el<HTMLDivElement>("playerBar"),
+  playerDockHandle: el<HTMLButtonElement>("playerDockHandle"),
   btnAudio: el<HTMLButtonElement>("btnAudio"),
   iconAudioOn: el<SVGSVGElement>("iconAudioOn"),
   iconAudioOff: el<SVGSVGElement>("iconAudioOff"),
@@ -122,6 +123,7 @@ const dom = {
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
   btnFileToggle: el<HTMLButtonElement>("btnFileToggle"),
   fileActiveDot: el<HTMLSpanElement>("fileActiveDot"),
+  dockFileActiveDot: el<HTMLSpanElement>("dockFileActiveDot"),
   textPopover: el<HTMLDivElement>("textPopover"),
   btnSendText: el<HTMLButtonElement>("btnSendText"),
   filePopover: el<HTMLDivElement>("filePopover"),
@@ -188,6 +190,11 @@ let hostSender: FileSendQueue | null = null;
 let hostSendBatches: TransferBatchItem[] = [];
 const hostReceiveItems = new Map<number, TransferBatchItem>();
 let viewerDragDepth = 0;
+const PLAYER_BAR_INITIAL_HIDE_MS = 2400;
+const PLAYER_BAR_COLLAPSE_MS = 1200;
+let playerBarCollapseTimer: number | null = null;
+let playerDockHovered = false;
+let playerVolumeDragging = false;
 let canvasRectW = 0;
 let canvasRectH = 0;
 let pendingRenderFrame: {
@@ -343,7 +350,7 @@ function renderWinServiceSetting(): void {
   if (!show || !appInfo) return;
 
   const svc: InputServiceStatus = appInfo.input_service;
-  const enabled = svc.running || svc.agent_ready;
+  const enabled = svc.agent_ready;
   dom.setWinService.checked = enabled;
   dom.setWinService.disabled = winServiceBusy;
 
@@ -357,9 +364,9 @@ function renderWinServiceSetting(): void {
   if (svc.agent_ready) {
     dom.winServiceSetting.title = "系统服务运行中，可远程控制管理员窗口与 UAC 界面";
   } else if (svc.installed && svc.running) {
-    dom.winServiceSetting.title = "系统服务运行中，正在等待输入代理就绪";
+    dom.winServiceSetting.title = "检测到旧版或未就绪的系统输入服务，重新勾选可更新并启动";
   } else if (svc.installed && !svc.running) {
-    dom.winServiceSetting.title = "服务已安装但未启动，勾选后将通过 UAC 启动";
+    dom.winServiceSetting.title = "服务已安装但未启动，勾选后将通过 UAC 更新并启动";
   } else if (svc.process_elevated) {
     dom.winServiceSetting.title = "当前以管理员权限运行，勾选可安装常驻系统服务";
   } else {
@@ -390,13 +397,8 @@ async function handleWinServiceToggle(desired: boolean): Promise<void> {
   try {
     let next: InputServiceStatus;
     if (desired) {
-      if (appInfo.input_service.installed && !appInfo.input_service.running) {
-        next = await startInputService();
-        toast(next.agent_ready ? "已开启管理员窗口支持" : "已发送启动指令，代理准备中");
-      } else {
-        next = await installInputService();
-        toast(next.agent_ready ? "已开启管理员窗口支持" : "系统输入服务已安装");
-      }
+      next = await installInputService();
+      toast(next.agent_ready ? "已开启管理员窗口支持" : "系统输入服务已更新并启动");
     } else {
       next = await stopInputService();
       toast("已关闭管理员窗口支持");
@@ -618,6 +620,51 @@ function renderViewerTransfers(): void {
     (batchId) => viewerSender?.cancelBatch(batchId),
   );
   dom.fileActiveDot.classList.toggle("hidden", !hasActive);
+  dom.dockFileActiveDot.classList.toggle("hidden", !hasActive);
+}
+
+function hasOpenViewerPopover(): boolean {
+  return (
+    !dom.textPopover.classList.contains("hidden") ||
+    !dom.filePopover.classList.contains("hidden")
+  );
+}
+
+function cancelPlayerBarCollapse(): void {
+  if (playerBarCollapseTimer !== null) {
+    window.clearTimeout(playerBarCollapseTimer);
+    playerBarCollapseTimer = null;
+  }
+}
+
+function setPlayerBarExpanded(expanded: boolean): void {
+  dom.playerDock.classList.toggle("is-expanded", expanded);
+  dom.playerDockHandle.setAttribute("aria-expanded", String(expanded));
+}
+
+function collapsePlayerBarNow(): void {
+  cancelPlayerBarCollapse();
+  if (hasOpenViewerPopover() || playerVolumeDragging) return;
+  setPlayerBarExpanded(false);
+}
+
+function schedulePlayerBarCollapse(delay = PLAYER_BAR_COLLAPSE_MS): void {
+  cancelPlayerBarCollapse();
+  if (hasOpenViewerPopover() || playerDockHovered || playerVolumeDragging) return;
+  playerBarCollapseTimer = window.setTimeout(() => {
+    playerBarCollapseTimer = null;
+    if (!hasOpenViewerPopover() && !playerDockHovered && !playerVolumeDragging) {
+      setPlayerBarExpanded(false);
+    }
+  }, delay);
+}
+
+function expandPlayerBar(autoHideAfterMs?: number): void {
+  cancelPlayerBarCollapse();
+  setPlayerBarExpanded(true);
+  if (autoHideAfterMs !== undefined) {
+    schedulePlayerBarCollapse(autoHideAfterMs);
+  }
 }
 
 function renderHostTransfers(): void {
@@ -669,6 +716,7 @@ function sendEntriesFromViewer(entries: TransferEntry[]): void {
     dom.btnFileToggle.classList.add("active");
     dom.textPopover.classList.add("hidden");
     dom.btnTextToggle.classList.remove("active");
+    expandPlayerBar();
     toast(`开始发送：${batch.name}`);
   }
 }
@@ -694,8 +742,12 @@ function enterViewer(peerName: string): void {
   dom.btnTextToggle.classList.remove("active");
   dom.filePopover.classList.add("hidden");
   dom.btnFileToggle.classList.remove("active");
+  dom.dockFileActiveDot.classList.add("hidden");
   dom.viewerDropOverlay.classList.add("hidden");
   viewerDragDepth = 0;
+  playerDockHovered = false;
+  playerVolumeDragging = false;
+  expandPlayerBar(PLAYER_BAR_INITIAL_HIDE_MS);
   dom.hudPeer.textContent = peerName;
   dom.hudCodec.textContent = "—";
   dom.hudCodec.title = "";
@@ -761,8 +813,13 @@ function leaveViewer(): void {
   dom.btnTextToggle.classList.remove("active");
   dom.filePopover.classList.add("hidden");
   dom.btnFileToggle.classList.remove("active");
+  dom.dockFileActiveDot.classList.add("hidden");
   dom.viewerDropOverlay.classList.add("hidden");
   viewerDragDepth = 0;
+  cancelPlayerBarCollapse();
+  playerDockHovered = false;
+  playerVolumeDragging = false;
+  setPlayerBarExpanded(false);
   dom.welcome.classList.remove("hidden");
   hideOverlay();
   canvasLayout.srcW = 0;
@@ -1199,6 +1256,10 @@ function bindInputHandlers(): void {
 
   canvas.addEventListener("mousedown", (event) => {
     if (!stream) return;
+    if (!hasOpenViewerPopover()) {
+      playerDockHovered = false;
+      collapsePlayerBarNow();
+    }
     audioPlayer?.resume();
     canvas.focus();
     // 点击前先立即同步鼠标坐标，防止 rAF 节流导致点在上一帧位置。
@@ -1280,6 +1341,9 @@ function bindInputHandlers(): void {
     activeButtons = 0;
     wheelAccX = 0;
     wheelAccY = 0;
+    playerVolumeDragging = false;
+    playerDockHovered = false;
+    collapsePlayerBarNow();
     stream?.releaseModifiers();
   });
 
@@ -1295,6 +1359,7 @@ function bindInputHandlers(): void {
     if (event.key === "Escape") {
       dom.textPopover.classList.add("hidden");
       dom.btnTextToggle.classList.remove("active");
+      schedulePlayerBarCollapse();
       dom.canvas.focus();
       return;
     }
@@ -1618,6 +1683,45 @@ async function bootstrap(): Promise<void> {
     }
     void connectTo(parsed.host, parsed.port, dom.inputToken.value.trim(), parsed.host);
   });
+  dom.playerDockHandle.addEventListener("mouseenter", () => {
+    if (activeButtons !== 0) return;
+    playerDockHovered = true;
+    expandPlayerBar();
+  });
+  dom.playerDockHandle.addEventListener("click", () => {
+    expandPlayerBar();
+  });
+  dom.playerDock.addEventListener("mouseenter", () => {
+    if (activeButtons !== 0) return;
+    playerDockHovered = true;
+    if (dom.playerDock.classList.contains("is-expanded")) {
+      cancelPlayerBarCollapse();
+    }
+  });
+  dom.playerDock.addEventListener("mouseleave", () => {
+    playerDockHovered = false;
+    schedulePlayerBarCollapse();
+  });
+  dom.playerBar.addEventListener("focusin", () => {
+    expandPlayerBar();
+  });
+  dom.playerBar.addEventListener("focusout", (event) => {
+    const next = event.relatedTarget as Node | null;
+    if (!next || !dom.playerBar.contains(next)) {
+      schedulePlayerBarCollapse();
+    }
+  });
+  dom.audioVolume.addEventListener("pointerdown", () => {
+    playerVolumeDragging = true;
+    cancelPlayerBarCollapse();
+  });
+  const endVolumeDrag = (): void => {
+    if (!playerVolumeDragging) return;
+    playerVolumeDragging = false;
+    schedulePlayerBarCollapse();
+  };
+  window.addEventListener("pointerup", endVolumeDrag);
+  window.addEventListener("pointercancel", endVolumeDrag);
   dom.btnDisconnect.addEventListener("click", () => disconnect());
   dom.btnAudio.addEventListener("click", () => {
     if (!audioAvailable || !stream) return;
@@ -1647,7 +1751,10 @@ async function bootstrap(): Promise<void> {
     if (!hidden) {
       dom.filePopover.classList.add("hidden");
       dom.btnFileToggle.classList.remove("active");
+      expandPlayerBar();
       dom.inputText.focus();
+    } else {
+      schedulePlayerBarCollapse();
     }
   });
   dom.btnFileToggle.addEventListener("click", () => {
@@ -1656,6 +1763,9 @@ async function bootstrap(): Promise<void> {
     if (!hidden) {
       dom.textPopover.classList.add("hidden");
       dom.btnTextToggle.classList.remove("active");
+      expandPlayerBar();
+    } else {
+      schedulePlayerBarCollapse();
     }
   });
   dom.btnViewerOpenDir.addEventListener("click", () => {

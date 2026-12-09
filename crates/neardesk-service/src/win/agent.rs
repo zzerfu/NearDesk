@@ -7,8 +7,12 @@
 //! 4. 所有 `enigo::Enigo` / `SendInput` 调用都在单条专用线程中执行，按需通过
 //!    `OpenInputDesktop` + `SetThreadDesktop` 切换到 `Default` 或 `Winlogon`（UAC）桌面。
 
+use super::capture::{spawn_capture_server, CAPTURE_PIPE_NAME};
 use super::desktop::{enable_per_monitor_v2_dpi, InputDesktopSwitcher};
-use super::{current_session_id, is_running_as_system, last_os_error, to_wide, OwnedHandle};
+use super::{
+    create_sddl_pipe_instance, current_session_id, is_running_as_system, last_os_error, to_wide,
+    OwnedHandle,
+};
 use anyhow::{Context, Result};
 use neardesk_input::ipc::{
     read_frame, write_frame, ServiceRequest, ServiceResponse, IPC_PROTOCOL_VERSION, PIPE_NAME,
@@ -23,26 +27,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, DisconnectNamedPipe, GetNamedPipeClientSessionId,
 };
 use windows_sys::Win32::System::Threading::{OpenEventW, WaitForSingleObject, INFINITE};
 
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 const PIPE_MAX_INSTANCES: u32 = 8;
-/// SYSTEM (GA)、Administrators (GA)、本地交互式登录用户 (GRGW)。
-const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
 
 enum InjectorCommand {
     Configure {
@@ -64,66 +60,6 @@ enum InjectorCommand {
         client_id: u64,
     },
     Shutdown,
-}
-
-struct PipeSecurityDescriptor(PSECURITY_DESCRIPTOR);
-
-impl Drop for PipeSecurityDescriptor {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                LocalFree(self.0);
-            }
-        }
-    }
-}
-
-fn create_pipe_instance(is_first: bool) -> Result<OwnedHandle> {
-    let sddl_wide = to_wide(PIPE_SDDL);
-    let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl_wide.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(last_os_error()).context("解析 Named Pipe SDDL 安全描述符失败");
-    }
-    let _sd_guard = PipeSecurityDescriptor(sd);
-
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
-        bInheritHandle: 0,
-    };
-
-    let pipe_wide = to_wide(PIPE_NAME);
-    let open_mode = if is_first {
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
-    } else {
-        PIPE_ACCESS_DUPLEX
-    };
-    let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-
-    let handle = unsafe {
-        CreateNamedPipeW(
-            pipe_wide.as_ptr(),
-            open_mode,
-            pipe_mode,
-            PIPE_MAX_INSTANCES,
-            PIPE_BUFFER_BYTES,
-            PIPE_BUFFER_BYTES,
-            0,
-            &sa,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(last_os_error()).context("创建 Named Pipe 实例失败");
-    }
-    Ok(OwnedHandle(handle))
 }
 
 fn spawn_injector_thread() -> Result<(mpsc::Sender<InjectorCommand>, std::thread::JoinHandle<()>)> {
@@ -160,7 +96,10 @@ fn spawn_injector_thread() -> Result<(mpsc::Sender<InjectorCommand>, std::thread
                         if active_client_id != Some(client_id) {
                             continue;
                         }
-                        desktop.ensure_input_desktop(false);
+                        // 仅高频 MouseMove 走 30ms 节流；按键/点击/滚轮每次强制校对输入桌面，
+                        // 避免 UAC 弹出的瞬间点击依然投递到被遮挡的 Default 桌面而被丢弃。
+                        let force_desktop = !matches!(event, InputEvent::MouseMove { .. });
+                        desktop.ensure_input_desktop(force_desktop);
                         if let Some(inj) = injector.as_mut() {
                             if let Err(err) = inj.apply(&event) {
                                 desktop.ensure_input_desktop(true);
@@ -222,21 +161,23 @@ fn spawn_stop_watcher(stop_event_name: &str, shutdown: Arc<AtomicBool>) {
             let wait = unsafe { WaitForSingleObject(event.as_raw(), INFINITE) };
             if wait == WAIT_OBJECT_0 {
                 shutdown.store(true, Ordering::SeqCst);
-                // 唤醒阻塞在 ConnectNamedPipe 的主循环。
-                let pipe_wide = to_wide(PIPE_NAME);
-                let dummy = unsafe {
-                    CreateFileW(
-                        pipe_wide.as_ptr(),
-                        GENERIC_READ | GENERIC_WRITE,
-                        0,
-                        null(),
-                        OPEN_EXISTING,
-                        FILE_ATTRIBUTE_NORMAL,
-                        null_mut(),
-                    )
-                };
-                if dummy != INVALID_HANDLE_VALUE {
-                    let _ = OwnedHandle(dummy);
+                // 唤醒阻塞在 ConnectNamedPipe 的主循环与抓屏服务端。
+                for pipe_name in [PIPE_NAME, CAPTURE_PIPE_NAME] {
+                    let pipe_wide = to_wide(pipe_name);
+                    let dummy = unsafe {
+                        CreateFileW(
+                            pipe_wide.as_ptr(),
+                            GENERIC_READ | GENERIC_WRITE,
+                            0,
+                            null(),
+                            OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL,
+                            null_mut(),
+                        )
+                    };
+                    if dummy != INVALID_HANDLE_VALUE {
+                        let _ = OwnedHandle(dummy);
+                    }
                 }
             }
         });
@@ -383,12 +324,19 @@ pub fn run_agent(stop_event_name: Option<&str>) -> Result<()> {
         spawn_stop_watcher(event_name, shutdown.clone());
     }
 
+    let capture_join = spawn_capture_server(my_session_id, shutdown.clone())?;
     let (tx, injector_join) = spawn_injector_thread()?;
     let next_client_id = AtomicU64::new(1);
     let mut is_first_instance = true;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let pipe = create_pipe_instance(is_first_instance)?;
+        let pipe = create_sddl_pipe_instance(
+            PIPE_NAME,
+            is_first_instance,
+            PIPE_BUFFER_BYTES,
+            PIPE_BUFFER_BYTES,
+            PIPE_MAX_INSTANCES,
+        )?;
         is_first_instance = false;
 
         let connected = unsafe { ConnectNamedPipe(pipe.as_raw(), null_mut()) };
@@ -418,6 +366,7 @@ pub fn run_agent(stop_event_name: Option<&str>) -> Result<()> {
 
     let _ = tx.send(InjectorCommand::Shutdown);
     let _ = injector_join.join();
+    let _ = capture_join.join();
     tracing::info!(session = my_session_id, "Windows 输入代理已退出");
     Ok(())
 }

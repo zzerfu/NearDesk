@@ -16,8 +16,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TokenSessionId, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
+    DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TokenSessionId, TokenUIAccess,
+    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_QUERY,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -271,6 +272,22 @@ fn spawn_agent_in_session(session_id: u32, seq: u64) -> Result<AgentChild> {
     } == 0
     {
         return Err(last_os_error()).context("SetTokenInformation(TokenSessionId) 失败");
+    }
+
+    let mut ui_access = 1u32;
+    if unsafe {
+        windows_sys::Win32::Security::SetTokenInformation(
+            target_token.as_raw(),
+            TokenUIAccess,
+            (&mut ui_access as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    } == 0
+    {
+        tracing::debug!(
+            error = %last_os_error(),
+            "SetTokenInformation(TokenUIAccess) 未生效，继续以 SYSTEM Token 启动代理"
+        );
     }
 
     let event_name = format!(

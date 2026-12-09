@@ -202,55 +202,68 @@
               <p>松开鼠标，将文件或文件夹发送到被控端</p>
             </div>
 
-            <div class="player-bar" id="playerBar">
-              <div class="player-audio">
-                <button id="btnAudio" class="player-btn" type="button" title="开关远程声音" aria-label="开关远程声音">
-                  <svg id="iconAudioOn" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M3 8v4h3.5l4.5 3.6V4.4L6.5 8H3Z"/>
-                    <path d="M14 7.2a4 4 0 0 1 0 5.6"/>
-                    <path d="M16.2 5a7 7 0 0 1 0 10"/>
-                  </svg>
-                  <svg id="iconAudioOff" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M3 8v4h3.5l4.5 3.6V4.4L6.5 8H3Z"/>
-                    <path d="M14.2 8l3.6 4m0-4l-3.6 4"/>
+            <div class="player-dock" id="playerDock">
+              <div class="player-bar" id="playerBar">
+                <div class="player-audio">
+                  <button id="btnAudio" class="player-btn" type="button" title="开关远程声音" aria-label="开关远程声音">
+                    <svg id="iconAudioOn" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3 8v4h3.5l4.5 3.6V4.4L6.5 8H3Z"/>
+                      <path d="M14 7.2a4 4 0 0 1 0 5.6"/>
+                      <path d="M16.2 5a7 7 0 0 1 0 10"/>
+                    </svg>
+                    <svg id="iconAudioOff" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M3 8v4h3.5l4.5 3.6V4.4L6.5 8H3Z"/>
+                      <path d="M14.2 8l3.6 4m0-4l-3.6 4"/>
+                    </svg>
+                  </button>
+                  <input id="audioVolume" class="hud-volume" type="range" min="0" max="100" step="1" value="100" title="远程音量" aria-label="远程音量" />
+                </div>
+                <span class="player-sep"></span>
+                <button id="btnTextToggle" class="player-btn" type="button" title="发送文本到被控端" aria-label="发送文本到被控端">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="4.5" width="15" height="11" rx="2"/>
+                    <path d="M5.5 8.2h1.5m2.2 0h1.6m2.2 0h1.5M5.5 11.8h9"/>
                   </svg>
                 </button>
-                <input id="audioVolume" class="hud-volume" type="range" min="0" max="100" step="1" value="100" title="远程音量" aria-label="远程音量" />
+                <button id="btnFileToggle" class="player-btn has-dot" type="button" title="传输文件 / 文件夹" aria-label="传输文件或文件夹">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.7l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5Z"/>
+                    <path d="M10 13V8.5M7.8 10.6L10 8.4l2.2 2.2"/>
+                  </svg>
+                  <span id="fileActiveDot" class="btn-dot hidden"></span>
+                </button>
+                <button id="btnKeyframe" class="player-btn" type="button" title="刷新画面" aria-label="刷新画面">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M16 10a6 6 0 1 1-1.6-4.1"/>
+                    <path d="M16 3.5v3.2h-3.2"/>
+                  </svg>
+                </button>
+                <button id="btnFullscreen" class="player-btn" type="button" title="全屏 (⌘/Ctrl+Alt+F)" aria-label="全屏">
+                  <svg id="iconFsEnter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.5 7.5V4h3.5M16.5 7.5V4H13M3.5 12.5V16h3.5M16.5 12.5V16H13"/>
+                  </svg>
+                  <svg id="iconFsExit" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M7.5 3.5V7H4M12.5 3.5V7H16M7.5 16.5V13H4M12.5 16.5V13H16"/>
+                  </svg>
+                </button>
+                <span class="player-sep"></span>
+                <button id="btnDisconnect" class="player-btn danger" type="button" title="断开连接" aria-label="断开连接">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 3v6"/>
+                    <path d="M5.6 5.6a6.5 6.5 0 1 0 8.8 0"/>
+                  </svg>
+                </button>
               </div>
-              <span class="player-sep"></span>
-              <button id="btnTextToggle" class="player-btn" type="button" title="发送文本到被控端" aria-label="发送文本到被控端">
-                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="2.5" y="4.5" width="15" height="11" rx="2"/>
-                  <path d="M5.5 8.2h1.5m2.2 0h1.6m2.2 0h1.5M5.5 11.8h9"/>
-                </svg>
-              </button>
-              <button id="btnFileToggle" class="player-btn has-dot" type="button" title="传输文件 / 文件夹" aria-label="传输文件或文件夹">
-                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.7l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5Z"/>
-                  <path d="M10 13V8.5M7.8 10.6L10 8.4l2.2 2.2"/>
-                </svg>
-                <span id="fileActiveDot" class="btn-dot hidden"></span>
-              </button>
-              <button id="btnKeyframe" class="player-btn" type="button" title="刷新画面" aria-label="刷新画面">
-                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M16 10a6 6 0 1 1-1.6-4.1"/>
-                  <path d="M16 3.5v3.2h-3.2"/>
-                </svg>
-              </button>
-              <button id="btnFullscreen" class="player-btn" type="button" title="全屏 (⌘/Ctrl+Alt+F)" aria-label="全屏">
-                <svg id="iconFsEnter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3.5 7.5V4h3.5M16.5 7.5V4H13M3.5 12.5V16h3.5M16.5 12.5V16H13"/>
-                </svg>
-                <svg id="iconFsExit" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M7.5 3.5V7H4M12.5 3.5V7H16M7.5 16.5V13H4M12.5 16.5V13H16"/>
-                </svg>
-              </button>
-              <span class="player-sep"></span>
-              <button id="btnDisconnect" class="player-btn danger" type="button" title="断开连接" aria-label="断开连接">
-                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M10 3v6"/>
-                  <path d="M5.6 5.6a6.5 6.5 0 1 0 8.8 0"/>
-                </svg>
+              <button
+                id="playerDockHandle"
+                class="player-dock-handle"
+                type="button"
+                title="展开工具栏"
+                aria-label="展开工具栏"
+                aria-expanded="false"
+              >
+                <span class="player-dock-pill"></span>
+                <span id="dockFileActiveDot" class="player-dock-dot hidden"></span>
               </button>
             </div>
 

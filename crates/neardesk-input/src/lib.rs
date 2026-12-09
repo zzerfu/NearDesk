@@ -449,6 +449,12 @@ fn try_connect_service_client(
     allow_input: bool,
 ) -> Result<service_client::ServiceInputClient> {
     let mut client = service_client::ServiceInputClient::connect(250)?;
+    let (version, _session_id, is_system) = client.ping()?;
+    if version != ipc::IPC_PROTOCOL_VERSION || !is_system {
+        anyhow::bail!(
+            "输入服务代理版本或权限不匹配（version={version}, is_system={is_system}）"
+        );
+    }
     client.configure(*screen, swap_cmd_ctrl, allow_input)?;
     Ok(client)
 }
@@ -492,7 +498,7 @@ fn run_windows_pump(
     while let Some(event) = next_coalesced_event(rx, &mut pending) {
         if let Backend::Local(injector) = &backend {
             if !injector.has_held_inputs()
-                && last_service_retry.elapsed() >= std::time::Duration::from_secs(5)
+                && last_service_retry.elapsed() >= std::time::Duration::from_secs(1)
             {
                 last_service_retry = std::time::Instant::now();
                 if let Ok(client) = try_connect_service_client(&screen, swap_cmd_ctrl, allow_input)

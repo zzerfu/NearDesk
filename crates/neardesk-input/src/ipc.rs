@@ -22,8 +22,8 @@ pub const SERVICE_DESCRIPTION: &str =
     "Allows NearDesk to inject keyboard and mouse input into elevated Windows applications and UAC prompts.";
 /// Named Pipe 端点。
 pub const PIPE_NAME: &str = r"\\.\pipe\neardesk-input-v1";
-/// IPC 协议版本。
-pub const IPC_PROTOCOL_VERSION: u16 = 1;
+/// IPC 协议版本（v2 起包含安全桌面 SYSTEM 抓屏管道支持）。
+pub const IPC_PROTOCOL_VERSION: u16 = 2;
 /// 单条 IPC 帧最大载荷（64 KiB）。
 pub const MAX_IPC_FRAME_BYTES: usize = 64 * 1024;
 
