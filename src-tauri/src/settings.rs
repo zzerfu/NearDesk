@@ -61,6 +61,9 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 早期版本的 bundle identifier：升级后 `app_config_dir` 会变化，需要从旧目录迁移一次。
+    const LEGACY_IDENTIFIERS: &'static [&'static str] = &["cn.neardesk.app"];
+
     fn path(app: &AppHandle) -> Result<PathBuf, String> {
         let dir = app
             .path()
@@ -69,14 +72,43 @@ impl Settings {
         Ok(dir.join("settings.json"))
     }
 
+    /// 旧 bundle identifier 对应的设置文件路径（与当前配置目录同级）。
+    fn legacy_paths(app: &AppHandle) -> Vec<PathBuf> {
+        let Ok(dir) = app.path().app_config_dir() else {
+            return Vec::new();
+        };
+        let Some(parent) = dir.parent() else {
+            return Vec::new();
+        };
+        Self::LEGACY_IDENTIFIERS
+            .iter()
+            .map(|id| parent.join(id).join("settings.json"))
+            .collect()
+    }
+
     pub fn load(app: &AppHandle) -> Self {
         let Ok(path) = Self::path(app) else {
             return Self::default();
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&raw).unwrap_or_default()
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            return serde_json::from_str(&raw).unwrap_or_default();
+        }
+        // 首次以新 identifier 启动：尝试沿用旧版本的设置，并写入新目录。
+        for legacy in Self::legacy_paths(app) {
+            let Ok(raw) = std::fs::read_to_string(&legacy) else {
+                continue;
+            };
+            let Ok(settings) = serde_json::from_str::<Self>(&raw) else {
+                continue;
+            };
+            if let Err(err) = settings.save(app) {
+                tracing::warn!(error = %err, "迁移旧版本设置失败");
+            } else {
+                tracing::info!(from = %legacy.display(), "已迁移旧版本的设置");
+            }
+            return settings;
+        }
+        Self::default()
     }
 
     pub fn save(&self, app: &AppHandle) -> Result<(), String> {

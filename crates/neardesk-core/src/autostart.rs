@@ -3,8 +3,12 @@
 use anyhow::{Context, Result};
 
 /// macOS LaunchAgent 标识与 Windows 启动项名称。
-pub const LAUNCH_AGENT_LABEL: &str = "cn.neardesk.app";
+pub const LAUNCH_AGENT_LABEL: &str = "com.zzerfu.neardesk";
 pub const WIN_RUN_VALUE_NAME: &str = "NearDesk";
+
+/// 早期版本使用过的 bundle identifier 派生的 LaunchAgent 标识，升级后需要清理，
+/// 否则旧 plist 仍会在开机时拉起应用。
+pub const LEGACY_LAUNCH_AGENT_LABELS: &[&str] = &["cn.neardesk.app"];
 
 /// 当前平台是否支持开机自启。
 pub fn is_supported() -> bool {
@@ -105,11 +109,31 @@ mod macos {
     use std::path::PathBuf;
 
     fn plist_path() -> Result<PathBuf> {
+        launch_agents_dir().map(|dir| dir.join(format!("{LAUNCH_AGENT_LABEL}.plist")))
+    }
+
+    fn launch_agents_dir() -> Result<PathBuf> {
         let home = std::env::var_os("HOME").context("无法定位用户主目录 HOME")?;
-        Ok(PathBuf::from(home)
-            .join("Library")
-            .join("LaunchAgents")
-            .join(format!("{LAUNCH_AGENT_LABEL}.plist")))
+        Ok(PathBuf::from(home).join("Library").join("LaunchAgents"))
+    }
+
+    /// 清理旧 bundle identifier 留下的 LaunchAgent 配置（忽略不存在的情况）。
+    fn remove_legacy_plists() {
+        let Ok(dir) = launch_agents_dir() else {
+            return;
+        };
+        for label in LEGACY_LAUNCH_AGENT_LABELS {
+            let path = dir.join(format!("{label}.plist"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => tracing::info!(path = %path.display(), "已清理旧的开机自启配置"),
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "清理旧的开机自启配置失败"
+                ),
+            }
+        }
     }
 
     pub fn is_enabled() -> bool {
@@ -118,6 +142,7 @@ mod macos {
 
     pub fn set_enabled(enabled: bool) -> Result<()> {
         let path = plist_path()?;
+        remove_legacy_plists();
         if enabled {
             let exe = current_exe_string()?;
             if let Some(parent) = path.parent() {
@@ -263,14 +288,23 @@ mod tests {
     #[test]
     fn renders_escaped_launch_agent_plist() {
         let plist = render_launch_agent_plist(
-            "cn.neardesk.app",
+            LAUNCH_AGENT_LABEL,
             "/Applications/Near & Desk/Contents/MacOS/NearDesk<1>",
         );
-        assert!(plist.contains("<string>cn.neardesk.app</string>"));
+        assert!(plist.contains(&format!("<string>{LAUNCH_AGENT_LABEL}</string>")));
         assert!(plist.contains("Near &amp; Desk"));
         assert!(plist.contains("NearDesk&lt;1&gt;"));
         assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
         assert!(plist.contains("<key>KeepAlive</key>\n  <false/>"));
+    }
+
+    #[test]
+    fn launch_agent_label_matches_current_bundle_identifier() {
+        assert_eq!(LAUNCH_AGENT_LABEL, "com.zzerfu.neardesk");
+        assert!(
+            !LEGACY_LAUNCH_AGENT_LABELS.contains(&LAUNCH_AGENT_LABEL),
+            "旧标识列表不应包含当前标识，否则会误删现用配置"
+        );
     }
 
     #[test]
