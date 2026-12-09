@@ -338,12 +338,23 @@ export class StreamClient {
     this.h264Decoder?.close();
     this.h264Decoder = new H264WebCodecsDecoder({
       onFrame: (frame: VideoFrame) => {
-        this.handlers.onFrame?.({
-          source: frame,
-          width: frame.displayWidth || frame.codedWidth,
-          height: frame.displayHeight || frame.codedHeight,
-          keyframe: false,
-        });
+        const handler = this.handlers.onFrame;
+        if (!handler) {
+          // 没有渲染方接手时必须自己释放，否则解码帧会泄漏显存。
+          frame.close();
+          return;
+        }
+        try {
+          handler({
+            source: frame,
+            width: frame.displayWidth || frame.codedWidth,
+            height: frame.displayHeight || frame.codedHeight,
+            keyframe: false,
+          });
+        } catch (error) {
+          frame.close();
+          throw error;
+        }
       },
       onNeedKeyframe: () => {
         this.requestKeyframe();

@@ -13,6 +13,11 @@ const NALU_PPS = 8;
 const NALU_AUD = 9;
 
 export interface H264DecoderCallbacks {
+  /**
+   * 解码产出的画面。**所有权转移给回调**：回调必须负责 `frame.close()`。
+   * 渲染侧会把绘制推迟到下一次 `requestAnimationFrame`，解码器不能在回调返回后立刻关闭，
+   * 否则延后绘制时帧已失效，`drawImage` 会抛 InvalidStateError，画面全黑。
+   */
   onFrame: (frame: VideoFrame) => void;
   onNeedKeyframe: () => void;
   onAck?: (sequence: number) => void;
@@ -278,14 +283,18 @@ export class H264WebCodecsDecoder {
           frame.close();
           return;
         }
+        let owned = false;
         try {
           this.callbacks.onFrame(frame);
+          // 回调接管所有权（渲染可能延后到下一帧），这里不再 close。
+          owned = true;
         } finally {
-          // 防御性释放：若回调里尚未 close，则兜底释放 GPU 纹理避免显存泄漏。
-          try {
-            frame.close();
-          } catch {
-            /* 回调已释放 */
+          if (!owned) {
+            try {
+              frame.close();
+            } catch {
+              /* 帧已释放 */
+            }
           }
           this.ackSequence(seq);
         }

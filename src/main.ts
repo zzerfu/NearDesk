@@ -196,6 +196,7 @@ let pendingRenderFrame: {
   height: number;
 } | null = null;
 let renderRafId: number | null = null;
+let drawErrorReported = false;
 
 const canvasLayout = {
   srcW: 0,
@@ -1129,7 +1130,15 @@ function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: numb
       if (!exactOneToOne) {
         canvasCtx.imageSmoothingQuality = "medium";
       }
-      canvasCtx.drawImage(source, canvasLayout.dx, canvasLayout.dy, canvasLayout.dw, canvasLayout.dh);
+      try {
+        canvasCtx.drawImage(source, canvasLayout.dx, canvasLayout.dy, canvasLayout.dw, canvasLayout.dh);
+      } catch (error) {
+        // 帧可能在绘制前被释放（例如解码器重置），此时只丢弃这一帧，避免 rAF 抛异常中断渲染。
+        if (!drawErrorReported) {
+          drawErrorReported = true;
+          console.warn("绘制远程画面失败，已跳过该帧", error);
+        }
+      }
     }
   } finally {
     source.close();
