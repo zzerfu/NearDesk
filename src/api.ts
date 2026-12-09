@@ -11,6 +11,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 export type VideoCodecPreference = "auto" | "h264" | "jpeg";
+export type ThemePreference = "system" | "light" | "dark";
 
 export interface ScreenInfo {
   width: number;
@@ -40,6 +41,7 @@ export interface AppInfo {
   hw_encoder: string | null;
   screen_capture_granted: boolean;
   input_service: InputServiceStatus;
+  default_download_dir: string;
 }
 
 export interface PeerView {
@@ -100,7 +102,10 @@ export interface Settings {
   allow_input: boolean;
   enable_audio: boolean;
   display_id: number | null;
+  download_dir: string;
   auto_start_host: boolean;
+  launch_on_startup: boolean;
+  theme: ThemePreference;
 }
 
 export interface HostConfig {
@@ -115,7 +120,16 @@ export interface HostConfig {
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
   enable_audio: boolean;
+  receive_dir: string | null;
 }
+
+export type OfferOutcomeDto =
+  | { kind: "accepted" }
+  | { kind: "completed"; saved_path: string };
+
+export type ChunkOutcomeDto =
+  | { kind: "progress"; received_bytes: number; should_ack: boolean }
+  | { kind: "completed"; saved_path: string; total_bytes: number };
 
 export type SessionEvent =
   | { type: "client_connected"; peer: string; client: string }
@@ -123,6 +137,12 @@ export type SessionEvent =
   | { type: "stream_started"; width: number; height: number; format: string; encoder?: string }
   | { type: "stats"; stats: StreamStats }
   | { type: "clipboard"; text: string }
+  | { type: "text_received"; text: string }
+  | { type: "file_incoming"; transfer_id: number; path: string; size: number; is_dir: boolean }
+  | { type: "file_progress"; transfer_id: number; received_bytes: number; total_bytes: number }
+  | { type: "file_received"; transfer_id: number; path: string; saved_path: string; size: number; is_dir: boolean }
+  | { type: "file_failed"; transfer_id: number; message: string }
+  | { type: "file_signal"; message: Record<string, unknown> }
   | { type: "error"; message: string };
 
 export const protocolVersion = 1;
@@ -139,7 +159,10 @@ export const defaultSettings: Settings = {
   allow_input: true,
   enable_audio: true,
   display_id: null,
+  download_dir: "",
   auto_start_host: false,
+  launch_on_startup: false,
+  theme: "system",
 };
 
 const SETTINGS_KEY = "neardesk.settings";
@@ -198,6 +221,7 @@ export async function getAppInfo(): Promise<AppInfo> {
       process_elevated: false,
       binary_found: false,
     },
+    default_download_dir: "Downloads/NearDesk",
   };
 }
 
@@ -298,14 +322,87 @@ export async function startInputService(): Promise<InputServiceStatus> {
   return invoke<InputServiceStatus>("start_input_service");
 }
 
-export async function uninstallInputService(): Promise<InputServiceStatus> {
+export async function stopInputService(): Promise<InputServiceStatus> {
   if (!isTauri) return { ...emptyInputService };
-  return invoke<InputServiceStatus>("uninstall_input_service");
+  return invoke<InputServiceStatus>("stop_input_service");
 }
 
 export async function onSessionEvent(handler: (event: SessionEvent) => void): Promise<UnlistenFn> {
   if (!isTauri) return () => undefined;
   return listen<SessionEvent>("neardesk-session", (event) => handler(event.payload));
+}
+
+export async function openReceiveDir(path?: string): Promise<string> {
+  if (!isTauri) return path || "Downloads/NearDesk";
+  return invoke<string>("open_receive_dir", { path: path?.trim() || null });
+}
+
+export async function viewerFileOffer(
+  transferId: number,
+  path: string,
+  size: number,
+  isDir: boolean,
+  receiveDir?: string,
+): Promise<OfferOutcomeDto> {
+  if (!isTauri) {
+    throw new Error("浏览器预览模式不支持本地文件接收");
+  }
+  return invoke<OfferOutcomeDto>("viewer_file_offer", {
+    transferId,
+    path,
+    size,
+    isDir,
+    receiveDir: receiveDir?.trim() || null,
+  });
+}
+
+export async function viewerFileChunk(
+  transferId: number,
+  offset: number,
+  eof: boolean,
+  bytes: Uint8Array,
+): Promise<ChunkOutcomeDto> {
+  if (!isTauri) {
+    throw new Error("浏览器预览模式不支持本地文件写入");
+  }
+  return invoke<ChunkOutcomeDto>("viewer_file_chunk", bytes, {
+    headers: {
+      "x-transfer-id": String(transferId),
+      "x-offset": String(offset),
+      "x-eof": eof ? "1" : "0",
+    },
+  });
+}
+
+export async function viewerFileCancel(transferId: number): Promise<void> {
+  if (!isTauri) return;
+  await invoke("viewer_file_cancel", { transferId });
+}
+
+export async function viewerFileReset(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("viewer_file_reset");
+}
+
+export async function hostSendFileControl(message: Record<string, unknown>): Promise<void> {
+  if (!isTauri) return;
+  await invoke("host_send_file_control", { message });
+}
+
+export async function hostSendFileChunk(
+  transferId: number,
+  offset: number,
+  eof: boolean,
+  bytes: Uint8Array,
+): Promise<void> {
+  if (!isTauri) return;
+  await invoke("host_send_file_chunk", bytes, {
+    headers: {
+      "x-transfer-id": String(transferId),
+      "x-offset": String(offset),
+      "x-eof": eof ? "1" : "0",
+    },
+  });
 }
 
 export function toHostConfig(settings: Settings): HostConfig {
@@ -321,5 +418,6 @@ export function toHostConfig(settings: Settings): HostConfig {
     swap_cmd_ctrl: settings.swap_cmd_ctrl,
     allow_input: settings.allow_input,
     enable_audio: settings.enable_audio,
+    receive_dir: settings.download_dir.trim() || null,
   };
 }

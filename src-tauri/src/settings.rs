@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -19,8 +28,14 @@ pub struct Settings {
     pub allow_input: bool,
     pub enable_audio: bool,
     pub display_id: Option<u32>,
+    /// 自定义文件接收目录；为空表示使用系统「下载/NearDesk」。
+    pub download_dir: String,
     /// 启动应用后自动开启被控服务。
     pub auto_start_host: bool,
+    /// 开机自动启动 NearDesk。
+    pub launch_on_startup: bool,
+    /// 界面外观主题（默认跟随系统）。
+    pub theme: ThemePreference,
 }
 
 impl Default for Settings {
@@ -37,7 +52,10 @@ impl Default for Settings {
             allow_input: true,
             enable_audio: true,
             display_id: None,
+            download_dir: String::new(),
             auto_start_host: false,
+            launch_on_startup: false,
+            theme: ThemePreference::System,
         }
     }
 }

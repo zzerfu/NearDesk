@@ -6,13 +6,14 @@
 mod commands;
 mod settings;
 
-use neardesk_core::Engine;
-use std::sync::Arc;
-use tauri::Emitter;
+use neardesk_core::{default_download_dir, Engine, FileReceiver};
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager};
 
 /// Tauri 托管的全局状态。
 pub struct AppState {
     pub engine: Arc<Engine>,
+    pub viewer_receiver: Mutex<FileReceiver>,
 }
 
 fn init_tracing() {
@@ -100,12 +101,18 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             engine: engine.clone(),
+            viewer_receiver: Mutex::new(FileReceiver::new(default_download_dir())),
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             {
                 let menu = build_macos_menu(app.handle())?;
                 app.set_menu(menu)?;
+            }
+            if let Ok(downloads) = app.path().download_dir() {
+                if let Ok(mut rx) = app.state::<AppState>().viewer_receiver.lock() {
+                    rx.set_root(downloads.join("NearDesk"));
+                }
             }
             let handle = app.handle().clone();
             let engine = engine.clone();
@@ -131,7 +138,14 @@ pub fn run() {
             commands::get_input_service_status,
             commands::install_input_service,
             commands::start_input_service,
-            commands::uninstall_input_service,
+            commands::stop_input_service,
+            commands::open_receive_dir,
+            commands::viewer_file_offer,
+            commands::viewer_file_chunk,
+            commands::viewer_file_cancel,
+            commands::viewer_file_reset,
+            commands::host_send_file_control,
+            commands::host_send_file_chunk,
         ])
         .run(tauri::generate_context!())
         .expect("NearDesk 启动失败");

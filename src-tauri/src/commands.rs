@@ -5,10 +5,15 @@ use crate::AppState;
 use neardesk_core::input::{
     query_service_status, run_elevated_service_action, InputServiceStatus, ServiceAction,
 };
-use neardesk_core::{capture, HostConfig, HostSnapshot, PeerView};
+use neardesk_core::protocol::ControlMessage;
+use neardesk_core::{
+    capture, default_download_dir, ChunkOutcome, HostConfig, HostSnapshot, OfferOutcome, PeerView,
+};
 use serde::Serialize;
+use std::path::PathBuf;
 use std::time::Duration;
-use tauri::{AppHandle, State};
+use tauri::ipc::{InvokeBody, Request};
+use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Serialize)]
 pub struct AppInfo {
@@ -22,6 +27,7 @@ pub struct AppInfo {
     pub hw_encoder: Option<String>,
     pub screen_capture_granted: bool,
     pub input_service: InputServiceStatus,
+    pub default_download_dir: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,6 +44,28 @@ pub struct DisplayDto {
 
 fn to_error(err: anyhow::Error) -> String {
     format!("{err:#}")
+}
+
+fn default_receive_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .download_dir()
+        .unwrap_or_else(|_| default_download_dir())
+        .join("NearDesk")
+}
+
+fn resolve_receive_dir(app: &AppHandle, configured: Option<&str>) -> PathBuf {
+    match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => {
+            let settings = Settings::load(app);
+            let saved = settings.download_dir.trim();
+            if saved.is_empty() {
+                default_receive_dir(app)
+            } else {
+                PathBuf::from(saved)
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -64,6 +92,7 @@ pub async fn get_app_info(app: AppHandle) -> AppInfo {
         hw_encoder,
         screen_capture_granted: capture::has_screen_capture_permission(),
         input_service,
+        default_download_dir: default_receive_dir(&app).to_string_lossy().into_owned(),
     }
 }
 
@@ -83,9 +112,22 @@ pub async fn scan_peers(
 
 #[tauri::command]
 pub async fn start_host(
+    app: AppHandle,
     state: State<'_, AppState>,
-    config: HostConfig,
+    mut config: HostConfig,
 ) -> Result<HostSnapshot, String> {
+    if config
+        .receive_dir
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        config.receive_dir = Some(
+            resolve_receive_dir(&app, None)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
     state.engine.start_host(config).await.map_err(to_error)
 }
 
@@ -123,11 +165,18 @@ pub async fn list_displays(state: State<'_, AppState>) -> Result<Vec<DisplayDto>
 
 #[tauri::command]
 pub fn load_settings(app: AppHandle) -> Settings {
-    Settings::load(&app)
+    let mut settings = Settings::load(&app);
+    if neardesk_core::autostart::is_supported() {
+        settings.launch_on_startup = neardesk_core::autostart::is_enabled();
+    }
+    settings
 }
 
 #[tauri::command]
 pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    if neardesk_core::autostart::is_supported() {
+        neardesk_core::autostart::set_enabled(settings.launch_on_startup).map_err(to_error)?;
+    }
     settings.save(&app)
 }
 
@@ -155,10 +204,10 @@ pub async fn start_input_service() -> Result<InputServiceStatus, String> {
 }
 
 #[tauri::command]
-pub async fn uninstall_input_service() -> Result<InputServiceStatus, String> {
-    tokio::task::spawn_blocking(|| run_elevated_service_action(ServiceAction::Uninstall))
+pub async fn stop_input_service() -> Result<InputServiceStatus, String> {
+    tokio::task::spawn_blocking(|| run_elevated_service_action(ServiceAction::Stop))
         .await
-        .map_err(|err| format!("卸载输入服务任务失败：{err}"))?
+        .map_err(|err| format!("停止输入服务任务失败：{err}"))?
         .map_err(to_error)
 }
 
@@ -205,4 +254,175 @@ pub fn open_system_settings(kind: String) -> Result<(), String> {
         let _ = target;
         Err("当前平台不支持跳转到隐私设置".to_string())
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OfferOutcomeDto {
+    Accepted,
+    Completed { saved_path: String },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChunkOutcomeDto {
+    Progress {
+        received_bytes: u64,
+        should_ack: bool,
+    },
+    Completed {
+        saved_path: String,
+        total_bytes: u64,
+    },
+}
+
+fn parse_chunk_headers(req: &Request<'_>) -> Result<(u32, u64, bool, Vec<u8>), String> {
+    let InvokeBody::Raw(bytes) = req.body() else {
+        return Err("期望二进制文件分片载荷".to_string());
+    };
+    let headers = req.headers();
+    let transfer_id: u32 = headers
+        .get("x-transfer-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "缺少或非法请求头 x-transfer-id".to_string())?;
+    let offset: u64 = headers
+        .get("x-offset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| "缺少或非法请求头 x-offset".to_string())?;
+    let eof = headers
+        .get("x-eof")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+    Ok((transfer_id, offset, eof, bytes.clone()))
+}
+
+#[tauri::command]
+pub fn open_receive_dir(app: AppHandle, path: Option<String>) -> Result<String, String> {
+    let dir = resolve_receive_dir(&app, path.as_deref());
+    std::fs::create_dir_all(&dir).map_err(|err| format!("创建接收目录失败：{err}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|err| format!("打开目录失败：{err}"))?;
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|err| format!("打开目录失败：{err}"))?;
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|err| format!("打开目录失败：{err}"))?;
+    }
+
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn viewer_file_offer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    transfer_id: u32,
+    path: String,
+    size: u64,
+    is_dir: bool,
+    receive_dir: Option<String>,
+) -> Result<OfferOutcomeDto, String> {
+    let root = resolve_receive_dir(&app, receive_dir.as_deref());
+    let mut rx = state
+        .viewer_receiver
+        .lock()
+        .map_err(|_| "文件接收状态锁异常".to_string())?;
+    if rx.root() != root {
+        rx.set_root(root);
+    }
+    match rx
+        .offer(transfer_id, &path, size, is_dir)
+        .map_err(to_error)?
+    {
+        OfferOutcome::Accepted => Ok(OfferOutcomeDto::Accepted),
+        OfferOutcome::Completed { saved_path } => Ok(OfferOutcomeDto::Completed { saved_path }),
+    }
+}
+
+#[tauri::command]
+pub fn viewer_file_chunk(
+    state: State<'_, AppState>,
+    req: Request<'_>,
+) -> Result<ChunkOutcomeDto, String> {
+    let (transfer_id, offset, eof, bytes) = parse_chunk_headers(&req)?;
+    let mut rx = state
+        .viewer_receiver
+        .lock()
+        .map_err(|_| "文件接收状态锁异常".to_string())?;
+    match rx
+        .write_chunk(transfer_id, offset, &bytes, eof)
+        .map_err(to_error)?
+    {
+        ChunkOutcome::Progress {
+            received_bytes,
+            should_ack,
+        } => Ok(ChunkOutcomeDto::Progress {
+            received_bytes,
+            should_ack,
+        }),
+        ChunkOutcome::Completed {
+            saved_path,
+            total_bytes,
+        } => Ok(ChunkOutcomeDto::Completed {
+            saved_path,
+            total_bytes,
+        }),
+    }
+}
+
+#[tauri::command]
+pub fn viewer_file_cancel(state: State<'_, AppState>, transfer_id: u32) -> Result<(), String> {
+    let mut rx = state
+        .viewer_receiver
+        .lock()
+        .map_err(|_| "文件接收状态锁异常".to_string())?;
+    rx.cancel(transfer_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn viewer_file_reset(state: State<'_, AppState>) -> Result<(), String> {
+    let mut rx = state
+        .viewer_receiver
+        .lock()
+        .map_err(|_| "文件接收状态锁异常".to_string())?;
+    rx.clear();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn host_send_file_control(
+    state: State<'_, AppState>,
+    message: ControlMessage,
+) -> Result<(), String> {
+    state.engine.send_control(message).await.map_err(to_error)
+}
+
+#[tauri::command]
+pub async fn host_send_file_chunk(
+    state: State<'_, AppState>,
+    req: Request<'_>,
+) -> Result<(), String> {
+    let (transfer_id, offset, eof, bytes) = parse_chunk_headers(&req)?;
+    state
+        .engine
+        .send_file_chunk(transfer_id, offset, eof, bytes)
+        .await
+        .map_err(to_error)
 }

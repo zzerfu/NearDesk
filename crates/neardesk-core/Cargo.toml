@@ -16,3 +16,6 @@ neardesk-capture.workspace = true
 neardesk-codec.workspace = true
 neardesk-input.workspace = true
 neardesk-net.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }

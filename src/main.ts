@@ -14,33 +14,49 @@ import {
   type InputServiceStatus,
   type PeerView,
   type Settings,
+  type ThemePreference,
   type VideoCodecPreference,
   defaultSettings,
   getAppInfo,
   getInputServiceStatus,
   hostStatus,
+  hostSendFileChunk,
+  hostSendFileControl,
   installInputService,
   isTauri,
   listDisplays,
   loadSettings,
   localInfo,
   onSessionEvent,
+  openReceiveDir,
   openSystemSettings,
   saveSettings,
   scanPeers,
   startHost,
   startInputService,
   stopHost,
+  stopInputService,
   toHostConfig,
-  uninstallInputService,
+  viewerFileCancel,
+  viewerFileChunk,
+  viewerFileOffer,
+  viewerFileReset,
 } from "./api";
 import { PcmAudioPlayer } from "./audio";
 import { StreamClient, type WelcomeInfo } from "./stream";
+import {
+  type TransferBatchItem,
+  type TransferEntry,
+  FileSendQueue,
+  collectDroppedEntries,
+  collectInputFiles,
+  formatBytes,
+} from "./transfer";
 
-function el<T extends HTMLElement>(id: string): T {
+function el<T extends Element>(id: string): T {
   const node = document.getElementById(id);
   if (!node) throw new Error(`页面缺少元素 #${id}`);
-  return node as T;
+  return node as unknown as T;
 }
 
 const dom = {
@@ -63,14 +79,24 @@ const dom = {
   hostEncoder: el<HTMLElement>("hostEncoder"),
   hostToken: el<HTMLElement>("hostToken"),
   hostScreen: el<HTMLElement>("hostScreen"),
+  hostTextBox: el<HTMLDivElement>("hostTextBox"),
+  hostTextList: el<HTMLDivElement>("hostTextList"),
+  btnCopyReceivedText: el<HTMLButtonElement>("btnCopyReceivedText"),
+  btnClearReceivedText: el<HTMLButtonElement>("btnClearReceivedText"),
+  hostFileBox: el<HTMLDivElement>("hostFileBox"),
+  btnHostOpenDir: el<HTMLButtonElement>("btnHostOpenDir"),
+  btnHostPickFiles: el<HTMLButtonElement>("btnHostPickFiles"),
+  btnHostPickDir: el<HTMLButtonElement>("btnHostPickDir"),
+  hostFileHint: el<HTMLDivElement>("hostFileHint"),
+  hostTransferList: el<HTMLDivElement>("hostTransferList"),
+  inputHostFiles: el<HTMLInputElement>("inputHostFiles"),
+  inputHostDir: el<HTMLInputElement>("inputHostDir"),
   permissionHint: el<HTMLParagraphElement>("permissionHint"),
   linkScreen: el<HTMLAnchorElement>("linkScreen"),
   linkAccess: el<HTMLAnchorElement>("linkAccess"),
-  winServiceHint: el<HTMLParagraphElement>("winServiceHint"),
-  winServiceText: el<HTMLSpanElement>("winServiceText"),
-  linkWinServiceAction: el<HTMLAnchorElement>("linkWinServiceAction"),
-  winServiceSep: el<HTMLSpanElement>("winServiceSep"),
-  linkWinServiceUninstall: el<HTMLAnchorElement>("linkWinServiceUninstall"),
+  winServiceSetting: el<HTMLLabelElement>("winServiceSetting"),
+  winServiceLabel: el<HTMLSpanElement>("winServiceLabel"),
+  setWinService: el<HTMLInputElement>("setWinService"),
   peerCount: el<HTMLSpanElement>("peerCount"),
   peerList: el<HTMLDivElement>("peerList"),
   btnScan: el<HTMLButtonElement>("btnScan"),
@@ -87,12 +113,28 @@ const dom = {
   hudKbps: el<HTMLSpanElement>("hudKbps"),
   hudLatency: el<HTMLSpanElement>("hudLatency"),
   hudResolution: el<HTMLSpanElement>("hudResolution"),
+  playerBar: el<HTMLDivElement>("playerBar"),
   btnAudio: el<HTMLButtonElement>("btnAudio"),
+  iconAudioOn: el<SVGSVGElement>("iconAudioOn"),
+  iconAudioOff: el<SVGSVGElement>("iconAudioOff"),
   audioVolume: el<HTMLInputElement>("audioVolume"),
   btnKeyframe: el<HTMLButtonElement>("btnKeyframe"),
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
+  btnFileToggle: el<HTMLButtonElement>("btnFileToggle"),
+  fileActiveDot: el<HTMLSpanElement>("fileActiveDot"),
   textPopover: el<HTMLDivElement>("textPopover"),
+  btnSendText: el<HTMLButtonElement>("btnSendText"),
+  filePopover: el<HTMLDivElement>("filePopover"),
+  btnViewerOpenDir: el<HTMLButtonElement>("btnViewerOpenDir"),
+  btnViewerPickFiles: el<HTMLButtonElement>("btnViewerPickFiles"),
+  btnViewerPickDir: el<HTMLButtonElement>("btnViewerPickDir"),
+  viewerTransferList: el<HTMLDivElement>("viewerTransferList"),
+  inputViewerFiles: el<HTMLInputElement>("inputViewerFiles"),
+  inputViewerDir: el<HTMLInputElement>("inputViewerDir"),
+  viewerDropOverlay: el<HTMLDivElement>("viewerDropOverlay"),
   btnFullscreen: el<HTMLButtonElement>("btnFullscreen"),
+  iconFsEnter: el<SVGSVGElement>("iconFsEnter"),
+  iconFsExit: el<SVGSVGElement>("iconFsExit"),
   inputText: el<HTMLInputElement>("inputText"),
   btnDisconnect: el<HTMLButtonElement>("btnDisconnect"),
   overlay: el<HTMLDivElement>("overlay"),
@@ -114,10 +156,14 @@ const dom = {
   setPort: el<HTMLInputElement>("setPort"),
   setDisplay: el<HTMLSelectElement>("setDisplay"),
   setToken: el<HTMLInputElement>("setToken"),
+  setDownloadDir: el<HTMLInputElement>("setDownloadDir"),
+  btnOpenSettingsDir: el<HTMLButtonElement>("btnOpenSettingsDir"),
   setSwap: el<HTMLInputElement>("setSwap"),
   setAllowInput: el<HTMLInputElement>("setAllowInput"),
   setEnableAudio: el<HTMLInputElement>("setEnableAudio"),
+  setLaunchOnStartup: el<HTMLInputElement>("setLaunchOnStartup"),
   setAutoStart: el<HTMLInputElement>("setAutoStart"),
+  setTheme: el<HTMLSelectElement>("setTheme"),
 };
 
 let settings: Settings = { ...defaultSettings };
@@ -132,7 +178,41 @@ let displays: DisplayDto[] = [];
 let canvasCtx: CanvasRenderingContext2D | null = null;
 let isFullscreenActive = false;
 let winServiceBusy = false;
-let winServiceMode: "install" | "start" = "install";
+let nativeSystemTheme: "light" | "dark" | null = null;
+let receivedTexts: string[] = [];
+let resizeKeyframeTimer: number | null = null;
+let viewerSender: FileSendQueue | null = null;
+let viewerSendBatches: TransferBatchItem[] = [];
+const viewerReceiveItems = new Map<number, TransferBatchItem>();
+let hostSender: FileSendQueue | null = null;
+let hostSendBatches: TransferBatchItem[] = [];
+const hostReceiveItems = new Map<number, TransferBatchItem>();
+let viewerDragDepth = 0;
+let canvasRectW = 0;
+let canvasRectH = 0;
+let pendingRenderFrame: {
+  source: ImageBitmap | VideoFrame;
+  width: number;
+  height: number;
+} | null = null;
+let renderRafId: number | null = null;
+
+const canvasLayout = {
+  srcW: 0,
+  srcH: 0,
+  backingW: 0,
+  backingH: 0,
+  dpr: 1,
+  dx: 0,
+  dy: 0,
+  dw: 0,
+  dh: 0,
+  cssLeft: 0,
+  cssTop: 0,
+  cssWidth: 0,
+  cssHeight: 0,
+  dirty: true,
+};
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -180,6 +260,12 @@ function encoderLabel(encoder: string | null | undefined, format?: string): stri
     default:
       return format === "h264" ? "H.264" : "JPEG";
   }
+}
+
+function compactCodecLabel(encoder: string | null | undefined, format?: string): string {
+  if (encoder === "jpeg" || format === "jpeg") return "JPEG";
+  if (format === "h264" || (encoder && encoder.startsWith("h264"))) return "H.264";
+  return format ? format.toUpperCase() : "—";
 }
 
 function parseAddress(raw: string): { host: string; port: number } | null {
@@ -236,52 +322,47 @@ function renderHost(): void {
   if (!isTauri) {
     dom.hostState.textContent = "浏览器预览模式，请在 Tauri 窗口中运行被控";
   }
-  renderWinServiceHint();
+  const showHostSend = Boolean(isTauri && running && snapshot?.connected);
+  dom.btnHostPickFiles.classList.toggle("hidden", !showHostSend);
+  dom.btnHostPickDir.classList.toggle("hidden", !showHostSend);
+  const receiveDir =
+    settings.download_dir.trim() || appInfo?.default_download_dir || "下载/NearDesk";
+  dom.hostFileHint.textContent = showHostSend
+    ? "可点上方按钮或拖拽文件/文件夹到此处发送"
+    : `接收目录：${receiveDir}`;
+  dom.hostFileHint.title = receiveDir;
+  if (dom.dialog.open) {
+    renderWinServiceSetting();
+  }
 }
 
-function renderWinServiceHint(): void {
+function renderWinServiceSetting(): void {
   const show = isTauri && appInfo?.os === "windows";
-  dom.winServiceHint.classList.toggle("hidden", !show);
+  dom.winServiceSetting.classList.toggle("hidden", !show);
   if (!show || !appInfo) return;
 
   const svc: InputServiceStatus = appInfo.input_service;
-  dom.winServiceHint.classList.toggle("ok", svc.agent_ready);
-  dom.linkWinServiceAction.classList.toggle("disabled", winServiceBusy);
-  dom.linkWinServiceUninstall.classList.toggle("disabled", winServiceBusy);
+  const enabled = svc.running || svc.agent_ready;
+  dom.setWinService.checked = enabled;
+  dom.setWinService.disabled = winServiceBusy;
 
+  if (winServiceBusy) {
+    dom.winServiceLabel.textContent = "正在切换管理员窗口支持…";
+    dom.winServiceSetting.title = "正在切换系统输入服务状态…";
+    return;
+  }
+
+  dom.winServiceLabel.textContent = "支持管理员窗口（系统输入服务）";
   if (svc.agent_ready) {
-    dom.winServiceText.textContent = "系统服务运行中（支持管理员窗口）· ";
-    dom.linkWinServiceAction.classList.add("hidden");
-    dom.winServiceSep.classList.add("hidden");
-    dom.linkWinServiceUninstall.classList.remove("hidden");
-  } else if (svc.installed && !svc.running) {
-    winServiceMode = "start";
-    dom.winServiceText.textContent = "系统服务未启动（无法控制管理员窗口）：";
-    dom.linkWinServiceAction.textContent = "启动服务";
-    dom.linkWinServiceAction.classList.remove("hidden");
-    dom.winServiceSep.classList.remove("hidden");
-    dom.linkWinServiceUninstall.classList.remove("hidden");
+    dom.winServiceSetting.title = "系统服务运行中，可远程控制管理员窗口与 UAC 界面";
   } else if (svc.installed && svc.running) {
-    winServiceMode = "install";
-    dom.winServiceText.textContent = "系统服务正在启动输入代理，如持续不可用可尝试：";
-    dom.linkWinServiceAction.textContent = "修复安装";
-    dom.linkWinServiceAction.classList.remove("hidden");
-    dom.winServiceSep.classList.remove("hidden");
-    dom.linkWinServiceUninstall.classList.remove("hidden");
+    dom.winServiceSetting.title = "系统服务运行中，正在等待输入代理就绪";
+  } else if (svc.installed && !svc.running) {
+    dom.winServiceSetting.title = "服务已安装但未启动，勾选后将通过 UAC 启动";
   } else if (svc.process_elevated) {
-    winServiceMode = "install";
-    dom.winServiceText.textContent = "当前以管理员权限运行：";
-    dom.linkWinServiceAction.textContent = "安装系统服务";
-    dom.linkWinServiceAction.classList.remove("hidden");
-    dom.winServiceSep.classList.add("hidden");
-    dom.linkWinServiceUninstall.classList.add("hidden");
+    dom.winServiceSetting.title = "当前以管理员权限运行，勾选可安装常驻系统服务";
   } else {
-    winServiceMode = "install";
-    dom.winServiceText.textContent = "未安装系统服务（管理员窗口下键鼠无效）：";
-    dom.linkWinServiceAction.textContent = "安装系统服务";
-    dom.linkWinServiceAction.classList.remove("hidden");
-    dom.winServiceSep.classList.add("hidden");
-    dom.linkWinServiceUninstall.classList.add("hidden");
+    dom.winServiceSetting.title = "勾选后将通过 UAC 安装并启动系统服务，以控制管理员窗口";
   }
 }
 
@@ -291,38 +372,41 @@ async function refreshWinServiceStatus(): Promise<void> {
     const status = await getInputServiceStatus();
     if (appInfo) {
       appInfo.input_service = status;
-      renderWinServiceHint();
+      renderWinServiceSetting();
     }
   } catch {
     /* 忽略状态轮询错误 */
   }
 }
 
-async function handleWinServiceAction(kind: "action" | "uninstall"): Promise<void> {
-  if (winServiceBusy) return;
+async function handleWinServiceToggle(desired: boolean): Promise<void> {
+  if (winServiceBusy || !appInfo) {
+    renderWinServiceSetting();
+    return;
+  }
   winServiceBusy = true;
-  renderWinServiceHint();
+  renderWinServiceSetting();
   try {
     let next: InputServiceStatus;
-    if (kind === "uninstall") {
-      next = await uninstallInputService();
-      toast("已卸载系统输入服务");
-    } else if (winServiceMode === "start") {
-      next = await startInputService();
-      toast(next.agent_ready ? "系统输入服务已启动" : "已发送启动指令，代理准备中");
+    if (desired) {
+      if (appInfo.input_service.installed && !appInfo.input_service.running) {
+        next = await startInputService();
+        toast(next.agent_ready ? "已开启管理员窗口支持" : "已发送启动指令，代理准备中");
+      } else {
+        next = await installInputService();
+        toast(next.agent_ready ? "已开启管理员窗口支持" : "系统输入服务已安装");
+      }
     } else {
-      next = await installInputService();
-      toast(next.agent_ready ? "系统输入服务已安装并启动" : "系统输入服务已安装");
+      next = await stopInputService();
+      toast("已关闭管理员窗口支持");
     }
-    if (appInfo) {
-      appInfo.input_service = next;
-    }
+    appInfo.input_service = next;
   } catch (error) {
     toast(error instanceof Error ? error.message : String(error), "error");
     await refreshWinServiceStatus();
   } finally {
     winServiceBusy = false;
-    renderWinServiceHint();
+    renderWinServiceSetting();
   }
 }
 
@@ -419,12 +503,201 @@ function hideOverlay(): void {
   dom.overlay.classList.add("hidden");
 }
 
+function renderReceivedTexts(): void {
+  dom.hostTextBox.classList.toggle("hidden", receivedTexts.length === 0);
+  dom.hostTextList.replaceChildren();
+  for (const text of receivedTexts) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "received-text-item";
+    item.textContent = text;
+    item.title = "点击复制该文本";
+    item.addEventListener("click", () => {
+      void navigator.clipboard
+        ?.writeText(text)
+        .then(() => toast("已复制收到的文本"))
+        .catch(() => toast("无法访问剪贴板", "error"));
+    });
+    dom.hostTextList.appendChild(item);
+  }
+}
+
+function pushReceivedText(text: string): void {
+  if (!text) return;
+  receivedTexts.unshift(text);
+  if (receivedTexts.length > 20) {
+    receivedTexts.length = 20;
+  }
+  renderReceivedTexts();
+}
+
+function renderTransferList(
+  container: HTMLElement,
+  sends: TransferBatchItem[],
+  receives: Map<number, TransferBatchItem>,
+  onCancel: (batchId: number) => void,
+): boolean {
+  const receiveList = Array.from(receives.values()).reverse();
+  const items = [...sends, ...receiveList].slice(0, 12);
+  container.classList.toggle("hidden", items.length === 0);
+  container.replaceChildren();
+
+  let hasActive = false;
+  for (const item of items) {
+    if (item.status === "active") hasActive = true;
+
+    const row = document.createElement("div");
+    row.className = "transfer-item";
+
+    const top = document.createElement("div");
+    top.className = "transfer-top";
+
+    const name = document.createElement("span");
+    name.className = "transfer-name";
+    name.textContent = `${item.direction === "send" ? "↑" : "↓"} ${item.name}`;
+    name.title = item.savedPath ? `${item.name}\n保存位置：${item.savedPath}` : item.name;
+    top.appendChild(name);
+
+    if (item.status === "active" && item.direction === "send") {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "mini-link";
+      cancelBtn.textContent = "取消";
+      cancelBtn.addEventListener("click", () => onCancel(item.id));
+      top.appendChild(cancelBtn);
+    }
+
+    const bar = document.createElement("div");
+    bar.className = "transfer-bar";
+    const fill = document.createElement("div");
+    const pct =
+      item.status === "done"
+        ? 100
+        : item.totalBytes > 0
+          ? Math.min(100, Math.round((item.doneBytes / item.totalBytes) * 100))
+          : 0;
+    fill.className = `transfer-bar-fill ${item.status === "done" ? "done" : item.status === "error" || item.status === "cancelled" ? "error" : ""}`;
+    fill.style.width = `${pct}%`;
+    bar.appendChild(fill);
+
+    const meta = document.createElement("div");
+    meta.className = `transfer-meta ${item.status === "error" ? "error" : ""}`;
+    const left = document.createElement("span");
+    const right = document.createElement("span");
+    if (item.status === "active") {
+      left.textContent =
+        item.totalFiles > 1 ? `${item.doneFiles}/${item.totalFiles} 项` : "传输中";
+      right.textContent =
+        item.totalBytes > 0
+          ? `${formatBytes(item.doneBytes)} / ${formatBytes(item.totalBytes)}`
+          : "";
+    } else if (item.status === "done") {
+      left.textContent = item.totalFiles > 1 ? `已完成 ${item.totalFiles} 项` : "已完成";
+      right.textContent = item.totalBytes > 0 ? formatBytes(item.totalBytes) : "";
+    } else if (item.status === "cancelled") {
+      left.textContent = "已取消";
+      right.textContent = "";
+    } else {
+      left.textContent = item.error ? `失败：${item.error}` : "传输失败";
+      right.textContent = "";
+    }
+    meta.append(left, right);
+
+    row.append(top, bar, meta);
+    container.appendChild(row);
+  }
+  return hasActive;
+}
+
+function renderViewerTransfers(): void {
+  const hasActive = renderTransferList(
+    dom.viewerTransferList,
+    viewerSendBatches,
+    viewerReceiveItems,
+    (batchId) => viewerSender?.cancelBatch(batchId),
+  );
+  dom.fileActiveDot.classList.toggle("hidden", !hasActive);
+}
+
+function renderHostTransfers(): void {
+  renderTransferList(
+    dom.hostTransferList,
+    hostSendBatches,
+    hostReceiveItems,
+    (batchId) => hostSender?.cancelBatch(batchId),
+  );
+}
+
+function createHostSender(): FileSendQueue {
+  return new FileSendQueue(
+    2,
+    {
+      sendOffer: async (transferId, path, size, isDir) => {
+        await hostSendFileControl({
+          t: "file_offer",
+          transfer_id: transferId,
+          path,
+          size,
+          is_dir: isDir,
+        });
+      },
+      sendChunk: async (transferId, offset, eof, data) => {
+        await hostSendFileChunk(transferId, offset, eof, data);
+      },
+      sendCancel: async (transferId) => {
+        await hostSendFileControl({ t: "file_cancel", transfer_id: transferId });
+      },
+      getBufferedAmount: () => 0,
+    },
+    (batches) => {
+      hostSendBatches = batches;
+      renderHostTransfers();
+    },
+  );
+}
+
+function sendEntriesFromViewer(entries: TransferEntry[]): void {
+  if (entries.length === 0) return;
+  if (!viewerSender || !stream?.connected) {
+    toast("当前未连接到被控端", "error");
+    return;
+  }
+  const batch = viewerSender.enqueue(entries);
+  if (batch) {
+    dom.filePopover.classList.remove("hidden");
+    dom.btnFileToggle.classList.add("active");
+    dom.textPopover.classList.add("hidden");
+    dom.btnTextToggle.classList.remove("active");
+    toast(`开始发送：${batch.name}`);
+  }
+}
+
+function sendEntriesFromHost(entries: TransferEntry[]): void {
+  if (entries.length === 0) return;
+  if (!snapshot?.connected) {
+    toast("当前没有主控端连接", "error");
+    return;
+  }
+  hostSender ??= createHostSender();
+  const batch = hostSender.enqueue(entries);
+  if (batch) {
+    toast(`开始发送：${batch.name}`);
+  }
+}
+
 function enterViewer(peerName: string): void {
+  dom.app.classList.add("is-viewing");
   dom.welcome.classList.add("hidden");
   dom.viewer.classList.remove("hidden");
   dom.textPopover.classList.add("hidden");
+  dom.btnTextToggle.classList.remove("active");
+  dom.filePopover.classList.add("hidden");
+  dom.btnFileToggle.classList.remove("active");
+  dom.viewerDropOverlay.classList.add("hidden");
+  viewerDragDepth = 0;
   dom.hudPeer.textContent = peerName;
   dom.hudCodec.textContent = "—";
+  dom.hudCodec.title = "";
   dom.hudFps.textContent = "0 fps";
   dom.hudFps.title = "编码发送帧率 / 采集帧率";
   dom.hudKbps.textContent = "0 kbps";
@@ -433,32 +706,71 @@ function enterViewer(peerName: string): void {
   dom.hudResolution.textContent = "—";
   audioAvailable = false;
   audioMuted = false;
+  const rect = dom.canvas.getBoundingClientRect();
+  canvasRectW = rect.width;
+  canvasRectH = rect.height;
+  canvasLayout.dirty = true;
   renderAudioControls();
 }
 
 function renderAudioControls(): void {
+  const mutedOrOff = !audioAvailable || audioMuted;
   dom.btnAudio.disabled = !audioAvailable;
   dom.audioVolume.disabled = !audioAvailable;
-  dom.btnAudio.classList.toggle("muted", !audioAvailable || audioMuted);
-  dom.btnAudio.textContent = !audioAvailable ? "无声音" : audioMuted ? "已静音" : "声音";
-  dom.btnAudio.title = !audioAvailable
+  dom.btnAudio.classList.toggle("muted", mutedOrOff);
+  dom.iconAudioOn.classList.toggle("hidden", mutedOrOff);
+  dom.iconAudioOff.classList.toggle("hidden", !mutedOrOff);
+  const label = !audioAvailable
     ? "被控端未开启声音共享"
     : audioMuted
-      ? "点击取消静音"
-      : "点击静音";
+      ? "取消静音"
+      : "静音";
+  dom.btnAudio.title = label;
+  dom.btnAudio.setAttribute("aria-label", label);
 }
 
 function leaveViewer(): void {
   void exitFullscreenIfNeeded();
+  if (renderRafId !== null) {
+    window.cancelAnimationFrame(renderRafId);
+    renderRafId = null;
+  }
+  if (pendingRenderFrame) {
+    pendingRenderFrame.source.close();
+    pendingRenderFrame = null;
+  }
+  if (resizeKeyframeTimer !== null) {
+    window.clearTimeout(resizeKeyframeTimer);
+    resizeKeyframeTimer = null;
+  }
   audioPlayer?.close();
   audioPlayer = null;
   audioAvailable = false;
   audioMuted = false;
   renderAudioControls();
+  viewerSender?.reset();
+  viewerSender = null;
+  viewerSendBatches = [];
+  viewerReceiveItems.clear();
+  renderViewerTransfers();
+  void viewerFileReset();
+  dom.app.classList.remove("is-viewing");
   dom.viewer.classList.add("hidden");
   dom.textPopover.classList.add("hidden");
+  dom.btnTextToggle.classList.remove("active");
+  dom.filePopover.classList.add("hidden");
+  dom.btnFileToggle.classList.remove("active");
+  dom.viewerDropOverlay.classList.add("hidden");
+  viewerDragDepth = 0;
   dom.welcome.classList.remove("hidden");
   hideOverlay();
+  canvasLayout.srcW = 0;
+  canvasLayout.srcH = 0;
+  canvasLayout.cssWidth = 0;
+  canvasLayout.cssHeight = 0;
+  canvasLayout.dirty = true;
+  canvasRectW = 0;
+  canvasRectH = 0;
   const canvas = dom.canvas;
   canvas.width = 0;
   canvas.height = 0;
@@ -487,6 +799,10 @@ async function connectTo(address: string, port: number, token: string, name: str
     encodedWidth: 0,
     encodedHeight: 0,
   };
+  let receiveChain: Promise<void> = Promise.resolve();
+  const enqueueReceive = (task: () => Promise<void>): void => {
+    receiveChain = receiveChain.then(task).catch(() => {});
+  };
   const renderResolution = (): void => {
     if (remote.screenWidth <= 0 || remote.screenHeight <= 0) return;
     const source = `${remote.screenWidth} × ${remote.screenHeight}`;
@@ -501,7 +817,8 @@ async function connectTo(address: string, port: number, token: string, name: str
     onWelcome: (info: WelcomeInfo) => {
       hideOverlay();
       dom.hudPeer.textContent = info.host;
-      dom.hudCodec.textContent = encoderLabel(info.encoder, info.format);
+      dom.hudCodec.textContent = compactCodecLabel(info.encoder, info.format);
+      dom.hudCodec.title = encoderLabel(info.encoder, info.format);
       remote.format = info.format;
       remote.bitrateKbps = info.bitrate_kbps ?? 0;
       remote.screenWidth = info.screen.width;
@@ -512,19 +829,171 @@ async function connectTo(address: string, port: number, token: string, name: str
         audioPlayer?.resume();
       }
       renderResolution();
+      viewerSender?.reset();
+      viewerSender = new FileSendQueue(
+        1,
+        {
+          sendOffer: (transferId, path, size, isDir) => {
+            client.sendFileControl({
+              t: "file_offer",
+              transfer_id: transferId,
+              path,
+              size,
+              is_dir: isDir,
+            });
+          },
+          sendChunk: (transferId, offset, eof, data) => {
+            client.sendFileChunk(transferId, offset, eof, data);
+          },
+          sendCancel: (transferId) => {
+            client.sendFileControl({ t: "file_cancel", transfer_id: transferId });
+          },
+          getBufferedAmount: () => client.bufferedAmount,
+        },
+        (batches) => {
+          if (stream !== client) return;
+          viewerSendBatches = batches;
+          renderViewerTransfers();
+        },
+      );
     },
     onFrame: ({ source, width, height }) => {
-      if (width > 0 && height > 0) {
+      if (width > 0 && height > 0 && (width !== remote.encodedWidth || height !== remote.encodedHeight)) {
         remote.encodedWidth = width;
         remote.encodedHeight = height;
         renderResolution();
       }
-      drawFrame(source, width, height);
+      queueDrawFrame(source, width, height);
     },
     onAudio: (frame) => {
       if (!audioMuted) {
         audioPlayer?.feed(frame.pcm, frame.sampleRate, frame.channels);
       }
+    },
+    onFileControl: (msg) => {
+      if (stream !== client) return;
+      if (msg.t === "file_offer") {
+        enqueueReceive(async () => {
+          if (stream !== client) return;
+          const id = msg.transfer_id;
+          const isDir = Boolean(msg.is_dir);
+          viewerReceiveItems.set(id, {
+            id: -id,
+            direction: "receive",
+            name: msg.path,
+            totalFiles: 1,
+            doneFiles: 0,
+            totalBytes: msg.size,
+            doneBytes: 0,
+            status: "active",
+          });
+          renderViewerTransfers();
+          try {
+            const res = await viewerFileOffer(
+              id,
+              msg.path,
+              msg.size,
+              isDir,
+              settings.download_dir,
+            );
+            if (stream !== client) return;
+            if (res.kind === "accepted") {
+              client.sendFileControl({ t: "file_accept", transfer_id: id });
+            } else {
+              const item = viewerReceiveItems.get(id);
+              if (item) {
+                item.doneFiles = 1;
+                item.doneBytes = msg.size;
+                item.status = "done";
+                item.savedPath = res.saved_path;
+                renderViewerTransfers();
+              }
+              client.sendFileControl({
+                t: "file_complete",
+                transfer_id: id,
+                saved_path: res.saved_path,
+              });
+              if (!isDir) {
+                toast(`已接收文件：${msg.path}`);
+              }
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            const item = viewerReceiveItems.get(id);
+            if (item) {
+              item.status = "error";
+              item.error = message;
+              renderViewerTransfers();
+            }
+            client.sendFileControl({ t: "file_error", transfer_id: id, message });
+          }
+        });
+        return;
+      }
+
+      if (msg.t === "file_cancel") {
+        viewerSender?.handleSignal(msg);
+        enqueueReceive(async () => {
+          if (stream !== client) return;
+          await viewerFileCancel(msg.transfer_id);
+          const item = viewerReceiveItems.get(msg.transfer_id);
+          if (item && item.status === "active") {
+            item.status = "cancelled";
+            renderViewerTransfers();
+          }
+        });
+        return;
+      }
+
+      viewerSender?.handleSignal(msg);
+    },
+    onFileChunk: (chunk) => {
+      if (stream !== client) return;
+      enqueueReceive(async () => {
+        if (stream !== client) return;
+        const id = chunk.transferId;
+        try {
+          const res = await viewerFileChunk(id, chunk.offset, chunk.eof, chunk.data);
+          if (stream !== client) return;
+          const item = viewerReceiveItems.get(id);
+          if (res.kind === "progress") {
+            if (item) {
+              item.doneBytes = res.received_bytes;
+              renderViewerTransfers();
+            }
+            if (res.should_ack) {
+              client.sendFileControl({
+                t: "file_ack",
+                transfer_id: id,
+                received_bytes: res.received_bytes,
+              });
+            }
+          } else {
+            if (item) {
+              item.doneFiles = 1;
+              item.doneBytes = res.total_bytes;
+              item.status = "done";
+              item.savedPath = res.saved_path;
+              renderViewerTransfers();
+            }
+            client.sendFileControl({
+              t: "file_complete",
+              transfer_id: id,
+              saved_path: res.saved_path,
+            });
+            toast(`已接收文件：${item?.name ?? id}`);
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const item = viewerReceiveItems.get(id);
+          if (item) {
+            item.status = "error";
+            item.error = message;
+            renderViewerTransfers();
+          }
+          client.sendFileControl({ t: "file_error", transfer_id: id, message });
+        }
+      });
     },
     onStats: (stats) => {
       const sentFps = Math.max(0, stats.fps);
@@ -575,36 +1044,109 @@ function disconnect(): void {
   leaveViewer();
 }
 
+function flushRenderFrame(): void {
+  renderRafId = null;
+  const frame = pendingRenderFrame;
+  pendingRenderFrame = null;
+  if (!frame) return;
+  if (dom.viewer.classList.contains("hidden")) {
+    frame.source.close();
+    return;
+  }
+  drawFrame(frame.source, frame.width, frame.height);
+}
+
+function queueDrawFrame(source: ImageBitmap | VideoFrame, width: number, height: number): void {
+  if (pendingRenderFrame) {
+    pendingRenderFrame.source.close();
+  }
+  pendingRenderFrame = { source, width, height };
+  if (renderRafId === null) {
+    renderRafId = window.requestAnimationFrame(flushRenderFrame);
+  }
+}
+
 function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: number): void {
   try {
+    if (width <= 0 || height <= 0) return;
     const canvas = dom.canvas;
-    if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
-      canvas.width = width;
-      canvas.height = height;
+    if (canvasRectW <= 0 || canvasRectH <= 0) {
+      const rect = canvas.getBoundingClientRect();
+      canvasRectW = rect.width;
+      canvasRectH = rect.height;
     }
+    if (canvasRectW <= 0 || canvasRectH <= 0) return;
+
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    const backingW = Math.max(1, Math.round(canvasRectW * dpr));
+    const backingH = Math.max(1, Math.round(canvasRectH * dpr));
+
+    const layoutChanged =
+      canvasLayout.dirty ||
+      canvasLayout.srcW !== width ||
+      canvasLayout.srcH !== height ||
+      canvasLayout.backingW !== backingW ||
+      canvasLayout.backingH !== backingH ||
+      canvas.width !== backingW ||
+      canvas.height !== backingH;
+
+    if (canvas.width !== backingW || canvas.height !== backingH) {
+      canvas.width = backingW;
+      canvas.height = backingH;
+    }
+
+    if (layoutChanged) {
+      const scale = Math.min(backingW / width, backingH / height);
+      const dw = Math.max(1, Math.round(width * scale));
+      const dh = Math.max(1, Math.round(height * scale));
+      const dx = Math.floor((backingW - dw) / 2);
+      const dy = Math.floor((backingH - dh) / 2);
+
+      canvasLayout.srcW = width;
+      canvasLayout.srcH = height;
+      canvasLayout.backingW = backingW;
+      canvasLayout.backingH = backingH;
+      canvasLayout.dpr = dpr;
+      canvasLayout.dx = dx;
+      canvasLayout.dy = dy;
+      canvasLayout.dw = dw;
+      canvasLayout.dh = dh;
+      canvasLayout.cssLeft = dx / dpr;
+      canvasLayout.cssTop = dy / dpr;
+      canvasLayout.cssWidth = dw / dpr;
+      canvasLayout.cssHeight = dh / dpr;
+      canvasLayout.dirty = false;
+    }
+
     canvasCtx ??= canvas.getContext("2d", { alpha: false, desynchronized: true });
-    if (canvasCtx && canvas.width > 0 && canvas.height > 0) {
-      canvasCtx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    if (canvasCtx) {
+      if (layoutChanged) {
+        canvasCtx.fillStyle = "#000";
+        canvasCtx.fillRect(0, 0, backingW, backingH);
+      }
+      const exactOneToOne = canvasLayout.dw === width && canvasLayout.dh === height;
+      canvasCtx.imageSmoothingEnabled = !exactOneToOne;
+      if (!exactOneToOne) {
+        canvasCtx.imageSmoothingQuality = "medium";
+      }
+      canvasCtx.drawImage(source, canvasLayout.dx, canvasLayout.dy, canvasLayout.dw, canvasLayout.dh);
     }
   } finally {
     source.close();
   }
 }
 
-/** 画面按 contain 铺在 canvas 里，这里把鼠标坐标还原成相对画面的比例。 */
+/** 画面按等比居中的物理像素区域绘制在 canvas 内，这里把鼠标坐标还原成相对画面的比例。 */
 function toRatio(event: MouseEvent): { x: number; y: number } | null {
   const canvas = dom.canvas;
-  if (canvas.width === 0 || canvas.height === 0) return null;
+  if (canvasLayout.cssWidth <= 0 || canvasLayout.cssHeight <= 0) return null;
   const rect = canvas.getBoundingClientRect();
   if (rect.width <= 0 || rect.height <= 0) return null;
-  const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
-  const displayWidth = canvas.width * scale;
-  const displayHeight = canvas.height * scale;
-  const left = rect.left + (rect.width - displayWidth) / 2;
-  const top = rect.top + (rect.height - displayHeight) / 2;
+  const left = rect.left + canvasLayout.cssLeft;
+  const top = rect.top + canvasLayout.cssTop;
   return {
-    x: Math.min(1, Math.max(0, (event.clientX - left) / displayWidth)),
-    y: Math.min(1, Math.max(0, (event.clientY - top) / displayHeight)),
+    x: Math.min(1, Math.max(0, (event.clientX - left) / canvasLayout.cssWidth)),
+    y: Math.min(1, Math.max(0, (event.clientY - top) / canvasLayout.cssHeight)),
   };
 }
 
@@ -741,19 +1283,34 @@ function bindInputHandlers(): void {
 
   dom.inputText.addEventListener("keydown", (event) => {
     if (event.isComposing) return;
-    if (event.key !== "Enter") return;
-    const value = dom.inputText.value;
-    if (value && stream) {
-      stream.sendText(value);
-      dom.inputText.value = "";
+    if (event.key === "Escape") {
+      dom.textPopover.classList.add("hidden");
+      dom.btnTextToggle.classList.remove("active");
+      dom.canvas.focus();
+      return;
     }
+    if (event.key !== "Enter") return;
+    sendCurrentText();
   });
+}
+
+function sendCurrentText(): void {
+  const value = dom.inputText.value;
+  if (!value || !stream) return;
+  stream.sendText(value);
+  dom.inputText.value = "";
+  toast("已发送文本");
 }
 
 function setFullscreenUi(active: boolean): void {
   isFullscreenActive = active;
   dom.app.classList.toggle("is-fullscreen", active);
-  dom.btnFullscreen.textContent = active ? "退出全屏" : "全屏";
+  dom.iconFsEnter.classList.toggle("hidden", active);
+  dom.iconFsExit.classList.toggle("hidden", !active);
+  const label = active ? "退出全屏 (⌘/Ctrl+Alt+F)" : "全屏 (⌘/Ctrl+Alt+F)";
+  dom.btnFullscreen.title = label;
+  dom.btnFullscreen.setAttribute("aria-label", active ? "退出全屏" : "全屏");
+  canvasLayout.dirty = true;
 }
 
 async function exitFullscreenIfNeeded(): Promise<void> {
@@ -888,6 +1445,47 @@ function syncAllSliders(): void {
   syncSlider(dom.setQuality, dom.valQuality, (v) => `${v}%`);
 }
 
+const THEME_CACHE_KEY = "neardesk.theme";
+const systemColorScheme = window.matchMedia("(prefers-color-scheme: dark)");
+
+function parseThemePreference(raw: string): ThemePreference {
+  if (raw === "light" || raw === "dark") return raw;
+  return "system";
+}
+
+function resolveEffectiveTheme(pref: ThemePreference): "light" | "dark" {
+  if (pref === "light" || pref === "dark") return pref;
+  if (nativeSystemTheme) return nativeSystemTheme;
+  return systemColorScheme.matches ? "dark" : "light";
+}
+
+function activeThemePreference(): ThemePreference {
+  return dom.dialog.open ? parseThemePreference(dom.setTheme.value) : settings.theme;
+}
+
+function applyTheme(pref: ThemePreference, persistCache = true): void {
+  document.documentElement.dataset.theme = resolveEffectiveTheme(pref);
+  if (persistCache) {
+    try {
+      localStorage.setItem(THEME_CACHE_KEY, pref);
+    } catch {
+      /* 忽略隐私模式等存储限制 */
+    }
+  }
+  if (isTauri) {
+    void getCurrentWindow()
+      .setTheme(pref === "system" ? null : pref)
+      .catch(() => undefined);
+  }
+}
+
+function closeSettingsDialog(): void {
+  if (dom.dialog.open) {
+    dom.dialog.close();
+  }
+  applyTheme(settings.theme, false);
+}
+
 async function openSettings(): Promise<void> {
   dom.setCodec.value = settings.codec;
   dom.setBitrate.value = String(clampNumber(String(Math.round(settings.bitrate_kbps / 1000)), 20, 2, 100));
@@ -897,10 +1495,18 @@ async function openSettings(): Promise<void> {
   syncAllSliders();
   dom.setPort.value = String(settings.port);
   dom.setToken.value = settings.token;
+  dom.setDownloadDir.value = settings.download_dir;
+  dom.setDownloadDir.placeholder = appInfo?.default_download_dir
+    ? `默认：${appInfo.default_download_dir}`
+    : "默认：下载/NearDesk";
+  dom.setTheme.value = settings.theme;
   dom.setSwap.checked = settings.swap_cmd_ctrl;
   dom.setAllowInput.checked = settings.allow_input;
   dom.setEnableAudio.checked = settings.enable_audio;
+  dom.setLaunchOnStartup.checked = settings.launch_on_startup;
   dom.setAutoStart.checked = settings.auto_start_host;
+  renderWinServiceSetting();
+  void refreshWinServiceStatus();
 
   dom.setDisplay.replaceChildren();
   const auto = document.createElement("option");
@@ -951,12 +1557,17 @@ async function saveSettingsFromForm(): Promise<void> {
     max_width: clampNumber(dom.setWidth.value, settings.max_width, 640, 3840),
     jpeg_quality: clampNumber(dom.setQuality.value, settings.jpeg_quality, 30, 95),
     token: dom.setToken.value.trim(),
+    download_dir: dom.setDownloadDir.value.trim(),
     swap_cmd_ctrl: dom.setSwap.checked,
     allow_input: dom.setAllowInput.checked,
     enable_audio: dom.setEnableAudio.checked,
     display_id: dom.setDisplay.value ? Number(dom.setDisplay.value) : null,
     auto_start_host: dom.setAutoStart.checked,
+    launch_on_startup: dom.setLaunchOnStartup.checked,
+    theme: parseThemePreference(dom.setTheme.value),
   };
+
+  applyTheme(settings.theme, true);
 
   try {
     await saveSettings(settings);
@@ -1023,8 +1634,154 @@ async function bootstrap(): Promise<void> {
   dom.btnKeyframe.addEventListener("click", () => stream?.requestKeyframe());
   dom.btnTextToggle.addEventListener("click", () => {
     const hidden = dom.textPopover.classList.toggle("hidden");
-    if (!hidden) dom.inputText.focus();
+    dom.btnTextToggle.classList.toggle("active", !hidden);
+    if (!hidden) {
+      dom.filePopover.classList.add("hidden");
+      dom.btnFileToggle.classList.remove("active");
+      dom.inputText.focus();
+    }
   });
+  dom.btnFileToggle.addEventListener("click", () => {
+    const hidden = dom.filePopover.classList.toggle("hidden");
+    dom.btnFileToggle.classList.toggle("active", !hidden);
+    if (!hidden) {
+      dom.textPopover.classList.add("hidden");
+      dom.btnTextToggle.classList.remove("active");
+    }
+  });
+  dom.btnViewerOpenDir.addEventListener("click", () => {
+    void openReceiveDir(settings.download_dir).catch((err) =>
+      toast(err instanceof Error ? err.message : String(err), "error"),
+    );
+  });
+  dom.btnViewerPickFiles.addEventListener("click", () => dom.inputViewerFiles.click());
+  dom.btnViewerPickDir.addEventListener("click", () => dom.inputViewerDir.click());
+  dom.inputViewerFiles.addEventListener("change", () => {
+    if (dom.inputViewerFiles.files) {
+      sendEntriesFromViewer(collectInputFiles(dom.inputViewerFiles.files));
+      dom.inputViewerFiles.value = "";
+    }
+  });
+  dom.inputViewerDir.addEventListener("change", () => {
+    if (dom.inputViewerDir.files) {
+      sendEntriesFromViewer(collectInputFiles(dom.inputViewerDir.files));
+      dom.inputViewerDir.value = "";
+    }
+  });
+
+  const isFileDrag = (event: DragEvent): boolean =>
+    Boolean(event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes("Files"));
+
+  dom.viewer.addEventListener("dragenter", (event) => {
+    if (!stream?.connected || !isFileDrag(event)) return;
+    event.preventDefault();
+    viewerDragDepth += 1;
+    dom.viewerDropOverlay.classList.remove("hidden");
+  });
+  dom.viewer.addEventListener("dragover", (event) => {
+    if (!stream?.connected || !isFileDrag(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "copy";
+    }
+  });
+  dom.viewer.addEventListener("dragleave", (event) => {
+    if (!isFileDrag(event)) return;
+    viewerDragDepth = Math.max(0, viewerDragDepth - 1);
+    if (viewerDragDepth === 0) {
+      dom.viewerDropOverlay.classList.add("hidden");
+    }
+  });
+  dom.viewer.addEventListener("drop", (event) => {
+    viewerDragDepth = 0;
+    dom.viewerDropOverlay.classList.add("hidden");
+    if (!stream?.connected || !event.dataTransfer) return;
+    event.preventDefault();
+    void collectDroppedEntries(event.dataTransfer)
+      .then((entries) => sendEntriesFromViewer(entries))
+      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
+  });
+
+  dom.btnHostOpenDir.addEventListener("click", () => {
+    void openReceiveDir(settings.download_dir).catch((err) =>
+      toast(err instanceof Error ? err.message : String(err), "error"),
+    );
+  });
+  dom.btnHostPickFiles.addEventListener("click", () => dom.inputHostFiles.click());
+  dom.btnHostPickDir.addEventListener("click", () => dom.inputHostDir.click());
+  dom.inputHostFiles.addEventListener("change", () => {
+    if (dom.inputHostFiles.files) {
+      sendEntriesFromHost(collectInputFiles(dom.inputHostFiles.files));
+      dom.inputHostFiles.value = "";
+    }
+  });
+  dom.inputHostDir.addEventListener("change", () => {
+    if (dom.inputHostDir.files) {
+      sendEntriesFromHost(collectInputFiles(dom.inputHostDir.files));
+      dom.inputHostDir.value = "";
+    }
+  });
+  dom.hostFileBox.addEventListener("dragover", (event) => {
+    if (!snapshot?.connected || !isFileDrag(event)) return;
+    event.preventDefault();
+    dom.hostFileBox.classList.add("drag-over");
+  });
+  dom.hostFileBox.addEventListener("dragleave", () => {
+    dom.hostFileBox.classList.remove("drag-over");
+  });
+  dom.hostFileBox.addEventListener("drop", (event) => {
+    dom.hostFileBox.classList.remove("drag-over");
+    if (!snapshot?.connected || !event.dataTransfer) return;
+    event.preventDefault();
+    void collectDroppedEntries(event.dataTransfer)
+      .then((entries) => sendEntriesFromHost(entries))
+      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
+  });
+  dom.btnOpenSettingsDir.addEventListener("click", () => {
+    void openReceiveDir(dom.setDownloadDir.value).catch((err) =>
+      toast(err instanceof Error ? err.message : String(err), "error"),
+    );
+  });
+  dom.btnSendText.addEventListener("click", () => sendCurrentText());
+  dom.btnCopyReceivedText.addEventListener("click", () => {
+    const latest = receivedTexts[0];
+    if (!latest) return;
+    void navigator.clipboard
+      ?.writeText(latest)
+      .then(() => toast("已复制最新文本"))
+      .catch(() => toast("无法访问剪贴板", "error"));
+  });
+  dom.btnClearReceivedText.addEventListener("click", () => {
+    receivedTexts = [];
+    renderReceivedTexts();
+  });
+
+  const markCanvasDirty = (entries?: ResizeObserverEntry[]): void => {
+    if (entries && entries.length > 0) {
+      const rect = entries[0].contentRect;
+      canvasRectW = rect.width;
+      canvasRectH = rect.height;
+    } else {
+      canvasRectW = 0;
+      canvasRectH = 0;
+    }
+    canvasLayout.dirty = true;
+    if (!stream || dom.viewer.classList.contains("hidden")) return;
+    if (resizeKeyframeTimer !== null) {
+      window.clearTimeout(resizeKeyframeTimer);
+    }
+    resizeKeyframeTimer = window.setTimeout(() => {
+      resizeKeyframeTimer = null;
+      if (stream && !dom.viewer.classList.contains("hidden")) {
+        stream.requestKeyframe();
+      }
+    }, 120);
+  };
+  if (typeof ResizeObserver !== "undefined") {
+    const canvasObserver = new ResizeObserver((entries) => markCanvasDirty(entries));
+    canvasObserver.observe(dom.canvas);
+  }
+  window.addEventListener("resize", () => markCanvasDirty());
   dom.btnFullscreen.addEventListener("click", () => void toggleFullscreen());
   document.addEventListener("fullscreenchange", () => {
     if (!isTauri) {
@@ -1041,8 +1798,21 @@ async function bootstrap(): Promise<void> {
   });
   dom.toggleHost.addEventListener("change", () => void toggleHost(dom.toggleHost.checked));
   dom.btnSettings.addEventListener("click", () => void openSettings());
-  dom.btnSettingsClose.addEventListener("click", () => dom.dialog.close());
-  dom.btnSettingsCancel.addEventListener("click", () => dom.dialog.close());
+  dom.btnSettingsClose.addEventListener("click", closeSettingsDialog);
+  dom.btnSettingsCancel.addEventListener("click", closeSettingsDialog);
+  dom.dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeSettingsDialog();
+  });
+  dom.setTheme.addEventListener("change", () => {
+    applyTheme(parseThemePreference(dom.setTheme.value), false);
+  });
+  systemColorScheme.addEventListener("change", () => {
+    nativeSystemTheme = null;
+    if (activeThemePreference() === "system") {
+      applyTheme("system", false);
+    }
+  });
   dom.setBitrate.addEventListener("input", () =>
     syncSlider(dom.setBitrate, dom.valBitrate, (v) => `${v} Mbps`),
   );
@@ -1067,13 +1837,8 @@ async function bootstrap(): Promise<void> {
     event.preventDefault();
     void openSystemSettings("accessibility");
   });
-  dom.linkWinServiceAction.addEventListener("click", (event) => {
-    event.preventDefault();
-    void handleWinServiceAction("action");
-  });
-  dom.linkWinServiceUninstall.addEventListener("click", (event) => {
-    event.preventDefault();
-    void handleWinServiceAction("uninstall");
+  dom.setWinService.addEventListener("change", () => {
+    void handleWinServiceToggle(dom.setWinService.checked);
   });
 
   try {
@@ -1081,8 +1846,32 @@ async function bootstrap(): Promise<void> {
     appInfo = info;
     settings = loaded;
     showWindowControls(info.os);
+    applyTheme(settings.theme, true);
   } catch (error) {
     toast(`读取本机信息失败：${String(error)}`, "error");
+    applyTheme(settings.theme, false);
+  }
+
+  if (isTauri) {
+    if (settings.theme === "system") {
+      void getCurrentWindow()
+        .theme()
+        .then((t) => {
+          if (t && activeThemePreference() === "system") {
+            nativeSystemTheme = t;
+            applyTheme("system", false);
+          }
+        })
+        .catch(() => undefined);
+    }
+    void getCurrentWindow()
+      .onThemeChanged(({ payload }) => {
+        if (settings.theme === "system" && (!dom.dialog.open || dom.setTheme.value === "system")) {
+          nativeSystemTheme = payload;
+          applyTheme("system", false);
+        }
+      })
+      .catch(() => undefined);
   }
 
   snapshot = await hostStatus().catch(() => null);
@@ -1108,6 +1897,11 @@ async function bootstrap(): Promise<void> {
           snapshot.connected = true;
           snapshot.client = event.peer;
         }
+        hostSender?.reset();
+        hostSender = createHostSender();
+        hostSendBatches = [];
+        hostReceiveItems.clear();
+        renderHostTransfers();
         renderHost();
         toast(`${event.peer} 已连接到本机`);
         break;
@@ -1117,7 +1911,90 @@ async function bootstrap(): Promise<void> {
           snapshot.connected = false;
           snapshot.client = null;
         }
+        hostSender?.reset();
+        hostSender = null;
+        for (const item of hostReceiveItems.values()) {
+          if (item.status === "active") {
+            item.status = "cancelled";
+          }
+        }
+        renderHostTransfers();
         renderHost();
+        break;
+      }
+      case "text_received":
+      case "clipboard": {
+        pushReceivedText(event.text);
+        toast("收到来自控制端的文本");
+        break;
+      }
+      case "file_incoming": {
+        hostReceiveItems.set(event.transfer_id, {
+          id: -event.transfer_id,
+          direction: "receive",
+          name: event.path,
+          totalFiles: 1,
+          doneFiles: 0,
+          totalBytes: event.size,
+          doneBytes: 0,
+          status: "active",
+        });
+        renderHostTransfers();
+        break;
+      }
+      case "file_progress": {
+        const item = hostReceiveItems.get(event.transfer_id);
+        if (item) {
+          item.doneBytes = event.received_bytes;
+          renderHostTransfers();
+        }
+        break;
+      }
+      case "file_received": {
+        const item = hostReceiveItems.get(event.transfer_id);
+        if (item) {
+          item.doneFiles = 1;
+          item.doneBytes = event.size;
+          item.status = "done";
+          item.savedPath = event.saved_path;
+        } else {
+          hostReceiveItems.set(event.transfer_id, {
+            id: -event.transfer_id,
+            direction: "receive",
+            name: event.path,
+            totalFiles: 1,
+            doneFiles: 1,
+            totalBytes: event.size,
+            doneBytes: event.size,
+            status: "done",
+            savedPath: event.saved_path,
+          });
+        }
+        renderHostTransfers();
+        if (!event.is_dir) {
+          toast(`已接收文件：${event.path}`);
+        }
+        break;
+      }
+      case "file_failed": {
+        const item = hostReceiveItems.get(event.transfer_id);
+        if (item) {
+          item.status = "error";
+          item.error = event.message;
+          renderHostTransfers();
+        }
+        toast(`文件接收失败：${event.message}`, "error");
+        break;
+      }
+      case "file_signal": {
+        hostSender?.handleSignal(
+          event.message as {
+            t: string;
+            transfer_id?: number;
+            received_bytes?: number;
+            message?: string;
+          },
+        );
         break;
       }
       case "error": {

@@ -68,7 +68,8 @@ npm run tauri dev
 ## 编码后端与 FFmpeg 边车
 
 - **macOS**：走原生 VideoToolbox（`neardesk-codec/src/videotoolbox.rs`），不依赖 FFmpeg。
-- **Windows**：通过随包的 `ffmpeg.exe` 边车调用 GPU 编码器，探测顺序 `h264_amf` → `h264_nvenc` → `h264_qsv` → `h264_mf`，全部不可用时回落到 JPEG。当前构建产物内含 **AMF / NVENC / MediaFoundation** 三个编码器；QSV 因 MSYS2 的 oneVPL 2.17 未通过 configure 检查暂未编入，Intel 核显现阶段由 MediaFoundation 承接。
+- **Windows**：通过随包的 `ffmpeg.exe` 边车调用 GPU 编码器，探测顺序 `h264_amf` → `h264_nvenc` → `h264_qsv` → `h264_mf`（硬件 MFT）→ `h264_mf`（软件 MFT 兜底）→ JPEG。当前构建产物内含 **AMF / NVENC / MediaFoundation** 三个编码器；QSV 因 MSYS2 的 oneVPL 2.17 未通过 configure 检查暂未编入，Intel 核显现阶段由 MediaFoundation 承接。
+- **硬件 MFT 不存在时的兜底**：`h264_mf` 只在系统注册了 GPU 厂商的硬件编码 MFT 时可用（Intel Quick Sync / NVIDIA / AMD 驱动各自注册）。虚拟机、只装了通用显示驱动的老机器、云主机与无头服务器上通常只有微软自带的软件 MFT，此时不再带 `-hw_encoding 1`，改用软件编码保证画面可用（帧率受 CPU 限制）；两者都不可用时才回退 JPEG。探测日志里会显示 `backend=h264_mf(hw)` 或 `backend=h264_mf(sw)`。
 
 该边车是**自行裁剪编译**的 FFmpeg，只保留 `rawvideo` 输入、`scale` 缩放、H.264 编码器与 `flv` 封装：可执行文件约 4 MB，压缩后约 1.5 MB，安装包净增不到 2 MB。授权 LGPL-2.1-or-later（不含 GPL 组件）。构建脚本见 [`scripts/build-ffmpeg-win.sh`](scripts/build-ffmpeg-win.sh)，CI 工作流为 `Build ffmpeg sidecar`，产物发布在 `ffmpeg-sidecar-<版本>` 这个 Release 上。
 

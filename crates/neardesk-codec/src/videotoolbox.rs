@@ -7,12 +7,13 @@ use crate::annexb::{ANNEXB_START_CODE, NALU_AUD};
 use crate::h264::scaled_even_size;
 use crate::{EncodedFrame, EncoderConfig, VideoEncoder};
 use anyhow::{anyhow, Context, Result};
-use neardesk_capture::RawFrame;
+use neardesk_capture::{PixelFormat, RawFrame};
 use neardesk_protocol::VideoFormat;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 type OSStatus = i32;
 type Boolean = u8;
@@ -109,6 +110,9 @@ unsafe extern "C" {
     static kCVPixelBufferWidthKey: CFStringRef;
     static kCVPixelBufferHeightKey: CFStringRef;
     static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+    static kCVImageBufferColorPrimaries_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferTransferFunction_ITU_R_709_2: CFStringRef;
+    static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFStringRef;
 
     fn CVPixelBufferPoolCreatePixelBuffer(
         allocator: CFAllocatorRef,
@@ -131,7 +135,6 @@ unsafe extern "C" {
 
 #[link(name = "CoreMedia", kind = "framework")]
 unsafe extern "C" {
-    static kCMTimeInvalid: CMTime;
     static kCMSampleAttachmentKey_NotSync: CFStringRef;
 
     fn CMTimeMake(value: i64, timescale: i32) -> CMTime;
@@ -163,7 +166,12 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_RealTime: CFStringRef;
     static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
-    static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
+    static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
+    static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
+    static kVTCompressionPropertyKey_MaxAllowedFrameQP: CFStringRef;
+    static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
+    static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
+    static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
     static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
@@ -282,10 +290,18 @@ fn create_mutable_dict(capacity: isize) -> Option<OwnedCf> {
 struct VtPacket {
     annexb: Vec<u8>,
     keyframe: bool,
+    pts_ms: u64,
+}
+
+struct OutputQueue {
+    packets: VecDeque<VtPacket>,
+    in_flight_pts: VecDeque<u64>,
+    in_flight: usize,
 }
 
 struct OutputSink {
-    packets: Mutex<VecDeque<VtPacket>>,
+    queue: Mutex<OutputQueue>,
+    cvar: Condvar,
 }
 
 unsafe extern "C" fn vt_output_callback(
@@ -295,11 +311,19 @@ unsafe extern "C" fn vt_output_callback(
     _info_flags: VTEncodeInfoFlags,
     sample_buffer: CMSampleBufferRef,
 ) {
-    if status != 0 || sample_buffer.is_null() || output_callback_ref_con.is_null() {
+    if output_callback_ref_con.is_null() {
         return;
     }
-
     let sink = unsafe { &*(output_callback_ref_con as *const OutputSink) };
+
+    if status != 0 || sample_buffer.is_null() {
+        if let Ok(mut queue) = sink.queue.lock() {
+            queue.in_flight = queue.in_flight.saturating_sub(1);
+            let _ = queue.in_flight_pts.pop_front();
+            sink.cvar.notify_all();
+        }
+        return;
+    }
 
     let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample_buffer, 0) };
     let mut is_keyframe = true;
@@ -404,13 +428,17 @@ unsafe extern "C" fn vt_output_callback(
         annexb.extend_from_slice(nalu);
     }
 
-    if !annexb.is_empty() {
-        if let Ok(mut queue) = sink.packets.lock() {
-            queue.push_back(VtPacket {
+    if let Ok(mut queue) = sink.queue.lock() {
+        queue.in_flight = queue.in_flight.saturating_sub(1);
+        let pts_ms = queue.in_flight_pts.pop_front().unwrap_or(0);
+        if !annexb.is_empty() {
+            queue.packets.push_back(VtPacket {
                 annexb,
                 keyframe: is_keyframe,
+                pts_ms,
             });
         }
+        sink.cvar.notify_all();
     }
 }
 
@@ -421,6 +449,7 @@ struct VtSession {
     in_h: u32,
     out_w: u32,
     out_h: u32,
+    fps: u32,
     emitted_frames: u64,
 }
 
@@ -460,7 +489,12 @@ impl VtSession {
         }
 
         let sink_ptr = Box::into_raw(Box::new(OutputSink {
-            packets: Mutex::new(VecDeque::with_capacity(4)),
+            queue: Mutex::new(OutputQueue {
+                packets: VecDeque::with_capacity(4),
+                in_flight_pts: VecDeque::with_capacity(4),
+                in_flight: 0,
+            }),
+            cvar: Condvar::new(),
         }));
 
         let mut session_raw: VTCompressionSessionRef = ptr::null_mut();
@@ -491,6 +525,7 @@ impl VtSession {
             in_h,
             out_w,
             out_h,
+            fps: config.fps.clamp(1, 60),
             emitted_frames: 0,
         };
         guard.configure_properties(config);
@@ -523,8 +558,38 @@ impl VtSession {
             self.set_prop(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
             self.set_prop(
                 kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_Main_AutoLevel,
+                kVTProfileLevel_H264_High_AutoLevel,
             );
+            self.set_prop(
+                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                kCFBooleanTrue,
+            );
+            self.set_prop(
+                kVTCompressionPropertyKey_ColorPrimaries,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+            );
+            self.set_prop(
+                kVTCompressionPropertyKey_TransferFunction,
+                kCVImageBufferTransferFunction_ITU_R_709_2,
+            );
+            self.set_prop(
+                kVTCompressionPropertyKey_YCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            );
+
+            // 高码率档位下收紧最大 QP 上限，在实时 60fps 吞吐与文字清晰度间保持均衡。
+            let max_qp = if config.bitrate_kbps >= 60_000 {
+                20
+            } else if config.bitrate_kbps >= 30_000 {
+                22
+            } else if config.bitrate_kbps >= 15_000 {
+                25
+            } else {
+                28
+            };
+            if let Some(cf_max_qp) = cf_number_i32(max_qp) {
+                self.set_prop(kVTCompressionPropertyKey_MaxAllowedFrameQP, cf_max_qp.as_ptr());
+            }
 
             if let Some(delay) = cf_number_i32(0) {
                 self.set_prop(kVTCompressionPropertyKey_MaxFrameDelayCount, delay.as_ptr());
@@ -621,14 +686,77 @@ impl VtSession {
         }
 
         let src = &frame.rgba[..expected];
-        for y in 0..self.in_h as usize {
-            let src_row = &src[y * src_stride..(y + 1) * src_stride];
-            let dst_row = unsafe { std::slice::from_raw_parts_mut(base.add(y * dst_stride), src_stride) };
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
+        let dst_total = dst_stride * (self.in_h as usize);
+        let dst_all = unsafe { std::slice::from_raw_parts_mut(base, dst_total) };
+
+        match frame.pixel_format {
+            PixelFormat::Bgra => {
+                if dst_stride == src_stride {
+                    dst_all[..expected].copy_from_slice(src);
+                } else {
+                    for (src_row, dst_row) in src
+                        .chunks_exact(src_stride)
+                        .zip(dst_all.chunks_mut(dst_stride))
+                    {
+                        dst_row[..src_stride].copy_from_slice(src_row);
+                    }
+                }
+            }
+            PixelFormat::Rgba => {
+                let pixel_count = (self.in_w as usize) * (self.in_h as usize);
+                let workers = if pixel_count >= 640 * 480 && self.in_h >= 8 {
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(2)
+                        .clamp(1, 4)
+                } else {
+                    1
+                };
+                if workers == 1 {
+                    for (src_row, dst_row) in src
+                        .chunks_exact(src_stride)
+                        .zip(dst_all.chunks_mut(dst_stride))
+                    {
+                        for (s, d) in src_row
+                            .chunks_exact(4)
+                            .zip(dst_row[..src_stride].chunks_exact_mut(4))
+                        {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                            d[3] = 255;
+                        }
+                    }
+                } else {
+                    let rows_per_band = (self.in_h as usize).div_ceil(workers).max(1);
+                    std::thread::scope(|scope| {
+                        for (src_band, dst_band) in src
+                            .chunks(rows_per_band * src_stride)
+                            .zip(dst_all.chunks_mut(rows_per_band * dst_stride))
+                        {
+                            scope.spawn(move || {
+                                for (src_row, dst_row) in src_band
+                                    .chunks_exact(src_stride)
+                                    .zip(dst_band.chunks_mut(dst_stride))
+                                {
+                                    for (s, d) in src_row
+                                        .chunks_exact(4)
+                                        .zip(dst_row[..src_stride].chunks_exact_mut(4))
+                                    {
+                                        d[0] = s[2];
+                                        d[1] = s[1];
+                                        d[2] = s[0];
+                                        d[3] = 255;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            PixelFormat::Nv12 => {
+                unsafe { CVPixelBufferUnlockBaseAddress(pxbuf, 0) };
+                anyhow::bail!("VideoToolbox 仅接受 BGRA/RGBA 输入，不支持 NV12");
             }
         }
         unsafe { CVPixelBufferUnlockBaseAddress(pxbuf, 0) };
@@ -647,7 +775,17 @@ impl VtSession {
             None
         };
 
+        let sink = unsafe { &*self.sink_ptr };
+        let in_flight_now = if let Ok(mut queue) = sink.queue.lock() {
+            queue.in_flight += 1;
+            queue.in_flight_pts.push_back(frame.pts_ms);
+            queue.in_flight
+        } else {
+            1
+        };
+
         let pts = unsafe { CMTimeMake(frame.pts_ms as i64, 1000) };
+        let duration = unsafe { CMTimeMake(1, self.fps as i32) };
         let props_ptr = frame_props.as_ref().map_or(ptr::null(), OwnedCf::as_ptr);
 
         let st = unsafe {
@@ -655,32 +793,82 @@ impl VtSession {
                 self.session.as_ptr(),
                 pxbuf,
                 pts,
-                kCMTimeInvalid,
+                duration,
                 props_ptr,
                 ptr::null_mut(),
                 ptr::null_mut(),
             )
         };
         if st != 0 {
+            if let Ok(mut queue) = sink.queue.lock() {
+                queue.in_flight = queue.in_flight.saturating_sub(1);
+                let _ = queue.in_flight_pts.pop_back();
+            }
             anyhow::bail!("VTCompressionSessionEncodeFrame 失败（OSStatus={st}）");
         }
 
-        let comp_st = unsafe { VTCompressionSessionCompleteFrames(self.session.as_ptr(), pts) };
-        if comp_st != 0 {
-            anyhow::bail!("VTCompressionSessionCompleteFrames 失败（OSStatus={comp_st}）");
+        let need_sync = self.emitted_frames == 0 || force_keyframe;
+        if need_sync {
+            let comp_st =
+                unsafe { VTCompressionSessionCompleteFrames(self.session.as_ptr(), pts) };
+            if comp_st != 0 {
+                anyhow::bail!("VTCompressionSessionCompleteFrames 失败（OSStatus={comp_st}）");
+            }
         }
 
-        let sink = unsafe { &*self.sink_ptr };
-        let pkt = sink.packets.lock().ok().and_then(|mut q| q.pop_front());
+        let wait = if need_sync {
+            Duration::from_millis(200)
+        } else if in_flight_now >= 2 {
+            Duration::from_millis(16)
+        } else {
+            Duration::ZERO
+        };
+
+        let pkt = self.pop_wait(wait);
         if pkt.is_some() {
             self.emitted_frames += 1;
         }
         Ok(pkt)
     }
 
+    fn has_in_flight(&self) -> bool {
+        let sink = unsafe { &*self.sink_ptr };
+        sink.queue
+            .lock()
+            .is_ok_and(|q| q.in_flight > 0 || !q.packets.is_empty())
+    }
+
+    fn pop_wait(&self, wait: Duration) -> Option<VtPacket> {
+        let sink = unsafe { &*self.sink_ptr };
+        let Ok(mut guard) = sink.queue.lock() else {
+            return None;
+        };
+        if let Some(pkt) = guard.packets.pop_front() {
+            return Some(pkt);
+        }
+        if wait.is_zero() {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + wait;
+        while guard.packets.is_empty() && guard.in_flight > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let Ok((next_guard, timeout)) = sink.cvar.wait_timeout(guard, deadline - now) else {
+                return None;
+            };
+            guard = next_guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+        guard.packets.pop_front()
+    }
+
     fn drain_one(&self) -> Option<VtPacket> {
         let sink = unsafe { &*self.sink_ptr };
-        sink.packets.lock().ok().and_then(|mut q| q.pop_front())
+        sink.queue.lock().ok().and_then(|mut q| q.packets.pop_front())
     }
 }
 
@@ -750,21 +938,26 @@ impl VideoEncoder for VideoToolboxEncoder {
         "h264_videotoolbox"
     }
 
+    fn needs_flush(&self) -> bool {
+        self.session.as_ref().is_some_and(VtSession::has_in_flight)
+    }
+
     fn drain_pending(&mut self) -> Result<Vec<EncodedFrame>> {
         let mut out = Vec::new();
-        let Some(sess) = self.session.as_ref() else {
+        let Some(sess) = self.session.as_mut() else {
             return Ok(out);
         };
         let out_w = sess.out_w;
         let out_h = sess.out_h;
         while let Some(pkt) = sess.drain_one() {
+            sess.emitted_frames += 1;
             self.sequence = self.sequence.wrapping_add(1);
             out.push(EncodedFrame {
                 format: VideoFormat::H264,
                 keyframe: pkt.keyframe,
                 width: out_w,
                 height: out_h,
-                pts_ms: 0,
+                pts_ms: pkt.pts_ms,
                 sequence: self.sequence,
                 data: pkt.annexb,
             });
@@ -775,6 +968,25 @@ impl VideoEncoder for VideoToolboxEncoder {
     fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
         let already_emitted = self.session.as_ref().is_some_and(|s| s.emitted_frames > 0);
         if frame.unchanged && !force_keyframe && already_emitted {
+            if let Some(sess) = self.session.as_mut() {
+                if sess.has_in_flight() {
+                    let out_w = sess.out_w;
+                    let out_h = sess.out_h;
+                    if let Some(pkt) = sess.pop_wait(Duration::from_millis(16)) {
+                        sess.emitted_frames += 1;
+                        self.sequence = self.sequence.wrapping_add(1);
+                        return Ok(Some(EncodedFrame {
+                            format: VideoFormat::H264,
+                            keyframe: pkt.keyframe,
+                            width: out_w,
+                            height: out_h,
+                            pts_ms: pkt.pts_ms,
+                            sequence: self.sequence,
+                            data: pkt.annexb,
+                        }));
+                    }
+                }
+            }
             return Ok(None);
         }
 
@@ -792,7 +1004,7 @@ impl VideoEncoder for VideoToolboxEncoder {
             keyframe: pkt.keyframe,
             width: out_w,
             height: out_h,
-            pts_ms: frame.pts_ms,
+            pts_ms: pkt.pts_ms,
             sequence: self.sequence,
             data: pkt.annexb,
         }))
@@ -829,15 +1041,22 @@ mod tests {
 
         rgba.fill(180);
         let f2 = RawFrame::new(320, 200, rgba.clone(), 16);
-        let out2 = enc.encode(&f2, false).unwrap().expect("第 2 帧应编码输出");
-        assert_eq!(out2.sequence, 2);
+        let mut emitted = Vec::new();
+        if let Some(out2) = enc.encode(&f2, false).unwrap() {
+            emitted.push(out2);
+        }
+        emitted.extend(enc.drain_pending().unwrap());
 
         let f3 = RawFrame::new(320, 200, rgba, 33);
-        let out3 = enc
-            .encode(&f3, true)
-            .unwrap()
-            .expect("强制关键帧应立即输出 IDR");
-        assert!(out3.keyframe);
-        assert!(has_nalu_type(&out3.data, 5));
+        if let Some(out3) = enc.encode(&f3, true).unwrap() {
+            emitted.push(out3);
+        }
+        emitted.extend(enc.drain_pending().unwrap());
+
+        assert!(emitted.len() >= 2, "P 帧与强制关键帧均应输出");
+        assert_eq!(emitted[0].sequence, 2);
+        let last = emitted.last().unwrap();
+        assert!(last.keyframe);
+        assert!(has_nalu_type(&last.data, 5));
     }
 }

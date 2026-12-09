@@ -13,6 +13,7 @@
 //! 同一时刻只服务一个主控端：被占用时后来的连接会收到 `Reject{Busy}`。
 //! 采集与编码跑在独立的阻塞线程上，避免拖慢 tokio 运行时。
 
+use crate::transfer::{default_download_dir, ChunkOutcome, FileReceiver, OfferOutcome};
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use neardesk_capture::{
@@ -22,12 +23,14 @@ use neardesk_capture::{
 use neardesk_codec::{select_encoder, EncodedFrame, EncoderConfig, VideoEncoder};
 use neardesk_input::InputPump;
 use neardesk_protocol::{
-    check_audio_frame_size, check_frame_size, AudioFormat, AudioFrameHeader, AudioStreamInfo,
-    ControlMessage, FrameHeader, InputEvent, PeerInfo, RejectReason, ScreenInfo, VideoFormat,
-    AUDIO_FRAME_HEADER_LEN, CONTROL_PORT, FRAME_HEADER_LEN, PROTOCOL_VERSION,
+    check_audio_frame_size, check_file_chunk_size, check_frame_size, AudioFormat, AudioFrameHeader,
+    AudioStreamInfo, ControlMessage, FileChunkHeader, FrameHeader, InputEvent, PeerInfo,
+    RejectReason, ScreenInfo, VideoFormat, AUDIO_FRAME_HEADER_LEN, CONTROL_PORT,
+    FILE_FRAME_HEADER_LEN, FILE_FRAME_MAGIC, FRAME_HEADER_LEN, PROTOCOL_VERSION,
 };
 use serde::Serialize;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -68,6 +71,8 @@ pub struct SessionOptions {
     pub allow_input: bool,
     /// 是否向主控端分享系统音频。
     pub enable_audio: bool,
+    /// 文件接收根目录（默认为系统「下载/NearDesk」）。
+    pub receive_dir: PathBuf,
     pub source_factory: SourceFactory,
     pub audio_source_factory: AudioSourceFactory,
 }
@@ -82,6 +87,7 @@ impl Default for SessionOptions {
             swap_cmd_ctrl: true,
             allow_input: true,
             enable_audio: true,
+            receive_dir: default_download_dir(),
             source_factory: default_source_factory(),
             audio_source_factory: default_audio_source_factory(),
         }
@@ -98,6 +104,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("swap_cmd_ctrl", &self.swap_cmd_ctrl)
             .field("allow_input", &self.allow_input)
             .field("enable_audio", &self.enable_audio)
+            .field("receive_dir", &self.receive_dir)
             .finish()
     }
 }
@@ -130,7 +137,39 @@ pub enum SessionEvent {
     },
     Stats { stats: StreamStats },
     Clipboard { text: String },
+    TextReceived { text: String },
+    FileIncoming {
+        transfer_id: u32,
+        path: String,
+        size: u64,
+        is_dir: bool,
+    },
+    FileProgress {
+        transfer_id: u32,
+        received_bytes: u64,
+        total_bytes: u64,
+    },
+    FileReceived {
+        transfer_id: u32,
+        path: String,
+        saved_path: String,
+        size: u64,
+        is_dir: bool,
+    },
+    FileFailed {
+        transfer_id: u32,
+        message: String,
+    },
+    FileSignal {
+        message: ControlMessage,
+    },
     Error { message: String },
+}
+
+#[derive(Clone)]
+struct ActiveOutbox {
+    ctrl_tx: mpsc::Sender<Message>,
+    file_tx: mpsc::Sender<Message>,
 }
 
 /// 运行中的被控端服务。
@@ -138,6 +177,7 @@ pub struct HostServer {
     addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
     stats: Arc<Mutex<StreamStats>>,
+    outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -151,6 +191,7 @@ impl HostServer {
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(StreamStats::default()));
+        let outbox = Arc::new(Mutex::new(None));
         let busy = Arc::new(AtomicBool::new(false));
 
         let task = tokio::spawn(accept_loop(
@@ -159,6 +200,7 @@ impl HostServer {
             events,
             shutdown.clone(),
             stats.clone(),
+            outbox.clone(),
             busy,
         ));
 
@@ -166,8 +208,51 @@ impl HostServer {
             addr,
             shutdown,
             stats,
+            outbox,
             task: Some(task),
         })
+    }
+
+    /// 向当前已连接的主控端发送控制消息（用于文件传输信令等）。
+    pub async fn send_control(&self, msg: ControlMessage) -> Result<()> {
+        let ctrl_tx = self
+            .outbox
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|o| o.ctrl_tx.clone())
+            .context("当前没有已连接的主控端")?;
+        let json = serde_json::to_string(&msg)?;
+        ctrl_tx
+            .send(Message::Text(json.into()))
+            .await
+            .map_err(|_| anyhow::anyhow!("发送通道已关闭"))
+    }
+
+    /// 向当前已连接的主控端发送一个文件分片。
+    pub async fn send_file_chunk(
+        &self,
+        transfer_id: u32,
+        offset: u64,
+        eof: bool,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        check_file_chunk_size(data.len())?;
+        let file_tx = self
+            .outbox
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|o| o.file_tx.clone())
+            .context("当前没有已连接的主控端")?;
+        let header = FileChunkHeader::new(transfer_id, offset, data.len() as u32, eof);
+        let mut buf = Vec::with_capacity(FILE_FRAME_HEADER_LEN + data.len());
+        buf.extend_from_slice(&header.to_bytes());
+        buf.extend_from_slice(&data);
+        file_tx
+            .send(Message::Binary(buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("文件发送通道已关闭"))
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -210,6 +295,7 @@ async fn accept_loop(
     events: mpsc::UnboundedSender<SessionEvent>,
     shutdown: Arc<AtomicBool>,
     stats: Arc<Mutex<StreamStats>>,
+    outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     busy: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
@@ -235,10 +321,11 @@ async fn accept_loop(
         let opts = opts.clone();
         let events = events.clone();
         let stats = stats.clone();
+        let outbox = outbox.clone();
         let busy = busy.clone();
         let server_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            handle_client(stream, peer, opts, events, stats, server_shutdown).await;
+            handle_client(stream, peer, opts, events, stats, outbox, server_shutdown).await;
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -359,9 +446,10 @@ async fn handle_client(
     opts: SessionOptions,
     events: mpsc::UnboundedSender<SessionEvent>,
     stats: Arc<Mutex<StreamStats>>,
+    outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     server_shutdown: Arc<AtomicBool>,
 ) {
-    match run_session(stream, peer, opts, events.clone(), stats, server_shutdown).await {
+    match run_session(stream, peer, opts, events.clone(), stats, outbox, server_shutdown).await {
         Ok(reason) => {
             let _ = events.send(SessionEvent::ClientDisconnected { reason });
         }
@@ -380,6 +468,7 @@ async fn run_session(
     opts: SessionOptions,
     events: mpsc::UnboundedSender<SessionEvent>,
     stats: Arc<Mutex<StreamStats>>,
+    outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     server_shutdown: Arc<AtomicBool>,
 ) -> Result<String> {
     let ws = tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::accept_async(stream))
@@ -513,12 +602,18 @@ async fn run_session(
         encoder: encoder_name,
     });
 
-    // ---- 三通道分离：高优先级控制信令 + 低延迟音频流 + 浅缓冲视频流 ----
-    let video_cap = if video_format == VideoFormat::H264 { 6 } else { 2 };
+    // ---- 四通道分离：高优先级控制信令 + 低延迟音频流 + 浅缓冲视频流 + 低优先级文件传输 ----
+    let video_cap = if video_format == VideoFormat::H264 { 8 } else { 2 };
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
     let (audio_tx, audio_rx) = mpsc::channel::<Message>(16);
     let (video_tx, video_rx) = mpsc::channel::<Message>(video_cap);
+    let (file_tx, file_rx) = mpsc::channel::<Message>(16);
     let (capture_done_tx, mut capture_done_rx) = oneshot::channel::<String>();
+
+    *outbox.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveOutbox {
+        ctrl_tx: ctrl_tx.clone(),
+        file_tx,
+    });
 
     let input = InputPump::spawn(screen, opts.swap_cmd_ctrl, opts.allow_input);
     let input_tx = input.tx.clone();
@@ -528,7 +623,7 @@ async fn run_session(
     let counters = Arc::new(Counters::default());
     let flow = Arc::new(FlowControl::new());
 
-    let mut writer = tokio::spawn(writer_loop(ctrl_rx, audio_rx, video_rx, sink));
+    let mut writer = tokio::spawn(writer_loop(ctrl_rx, audio_rx, video_rx, file_rx, sink));
     let mut reader = tokio::spawn(reader_loop(
         incoming,
         input_tx,
@@ -537,6 +632,7 @@ async fn run_session(
         audio_enabled.clone(),
         flow.clone(),
         events.clone(),
+        opts.receive_dir,
     ));
 
     let audio_handle = if let Some(src) = audio_source {
@@ -600,6 +696,7 @@ async fn run_session(
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
+    *outbox.lock().unwrap_or_else(|p| p.into_inner()) = None;
     shutdown.store(true, Ordering::SeqCst);
     flow.notify_all();
     stats_task.abort();
@@ -655,12 +752,14 @@ async fn writer_loop(
     mut ctrl_rx: mpsc::Receiver<Message>,
     mut audio_rx: mpsc::Receiver<Message>,
     mut video_rx: mpsc::Receiver<Message>,
+    mut file_rx: mpsc::Receiver<Message>,
     mut sink: futures_util::stream::SplitSink<
         tokio_tungstenite::WebSocketStream<TcpStream>,
         Message,
     >,
 ) -> String {
     let mut audio_open = true;
+    let mut file_open = true;
     loop {
         let message = tokio::select! {
             biased;
@@ -679,6 +778,13 @@ async fn writer_loop(
                 Some(m) => m,
                 None => break,
             },
+            msg = file_rx.recv(), if file_open => match msg {
+                Some(m) => m,
+                None => {
+                    file_open = false;
+                    continue;
+                }
+            },
         };
         if sink.send(message).await.is_err() {
             return "网络发送失败".to_string();
@@ -688,6 +794,13 @@ async fn writer_loop(
     "会话已关闭".to_string()
 }
 
+fn send_ctrl_msg(ctrl_tx: &mpsc::Sender<Message>, msg: &ControlMessage) {
+    if let Ok(json) = serde_json::to_string(msg) {
+        let _ = ctrl_tx.try_send(Message::Text(json.into()));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn reader_loop(
     mut incoming: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<TcpStream>>,
     input_tx: mpsc::Sender<InputEvent>,
@@ -696,9 +809,11 @@ async fn reader_loop(
     audio_enabled: Arc<AtomicBool>,
     flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
+    receive_dir: PathBuf,
 ) -> String {
     // 主控端每 3 秒发一次 Ping；45 秒收不到任何消息就认为对方已经掉线。
     let idle_timeout = Duration::from_secs(45);
+    let mut file_receiver = FileReceiver::new(receive_dir);
     loop {
         let next = tokio::time::timeout(idle_timeout, incoming.next()).await;
         let message = match next {
@@ -716,6 +831,11 @@ async fn reader_loop(
                 };
                 match command {
                     ControlMessage::Input { event } => {
+                        if let InputEvent::Text { ref content } = event {
+                            let _ = events.send(SessionEvent::TextReceived {
+                                text: content.clone(),
+                            });
+                        }
                         // 输入队列满了就丢弃这一条，宁可丢事件也不阻塞画面。
                         let _ = input_tx.try_send(event);
                     }
@@ -729,13 +849,76 @@ async fn reader_loop(
                         flow.ack(sequence);
                     }
                     ControlMessage::Ping { ts_ms } => {
-                        let pong = ControlMessage::Pong { ts_ms };
-                        if let Ok(json) = serde_json::to_string(&pong) {
-                            let _ = ctrl_tx.try_send(Message::Text(json.into()));
-                        }
+                        send_ctrl_msg(&ctrl_tx, &ControlMessage::Pong { ts_ms });
                     }
                     ControlMessage::Clipboard { text } => {
                         let _ = events.send(SessionEvent::Clipboard { text });
+                    }
+                    ControlMessage::FileOffer {
+                        transfer_id,
+                        path,
+                        size,
+                        is_dir,
+                    } => {
+                        let _ = events.send(SessionEvent::FileIncoming {
+                            transfer_id,
+                            path: path.clone(),
+                            size,
+                            is_dir,
+                        });
+                        match file_receiver.offer(transfer_id, &path, size, is_dir) {
+                            Ok(OfferOutcome::Accepted) => {
+                                send_ctrl_msg(&ctrl_tx, &ControlMessage::FileAccept { transfer_id });
+                            }
+                            Ok(OfferOutcome::Completed { saved_path }) => {
+                                send_ctrl_msg(
+                                    &ctrl_tx,
+                                    &ControlMessage::FileComplete {
+                                        transfer_id,
+                                        saved_path: saved_path.clone(),
+                                    },
+                                );
+                                let _ = events.send(SessionEvent::FileReceived {
+                                    transfer_id,
+                                    path,
+                                    saved_path,
+                                    size,
+                                    is_dir,
+                                });
+                            }
+                            Err(err) => {
+                                let message = format!("{err:#}");
+                                send_ctrl_msg(
+                                    &ctrl_tx,
+                                    &ControlMessage::FileError {
+                                        transfer_id,
+                                        message: message.clone(),
+                                    },
+                                );
+                                let _ = events.send(SessionEvent::FileFailed {
+                                    transfer_id,
+                                    message,
+                                });
+                            }
+                        }
+                    }
+                    ControlMessage::FileCancel { transfer_id } => {
+                        if file_receiver.cancel(transfer_id).is_some() {
+                            let _ = events.send(SessionEvent::FileFailed {
+                                transfer_id,
+                                message: "发送端已取消".to_string(),
+                            });
+                        } else {
+                            let _ = events.send(SessionEvent::FileSignal {
+                                message: ControlMessage::FileCancel { transfer_id },
+                            });
+                        }
+                    }
+                    msg @ (ControlMessage::FileAccept { .. }
+                    | ControlMessage::FileAck { .. }
+                    | ControlMessage::FileComplete { .. }
+                    | ControlMessage::FileError { .. }) => {
+                        let _ = events.send(SessionEvent::FileSignal { message: msg });
                     }
                     ControlMessage::Bye { reason } => {
                         return format!("主控端主动断开：{reason}");
@@ -744,8 +927,102 @@ async fn reader_loop(
                     other => tracing::debug!(?other, "忽略未处理的控制消息"),
                 }
             }
-            Message::Binary(_) => {
-                // 视频是单向的，忽略主控端发来的二进制帧。
+            Message::Binary(bytes) => {
+                if bytes.len() >= FILE_FRAME_HEADER_LEN
+                    && u16::from_be_bytes([bytes[0], bytes[1]]) == FILE_FRAME_MAGIC
+                {
+                    let header = match FileChunkHeader::from_bytes(&bytes[..FILE_FRAME_HEADER_LEN]) {
+                        Ok(h) => h,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "忽略非法文件分片帧头");
+                            continue;
+                        }
+                    };
+                    let payload = &bytes[FILE_FRAME_HEADER_LEN..];
+                    if payload.len() != header.length as usize
+                        || check_file_chunk_size(payload.len()).is_err()
+                    {
+                        let message = "文件分片长度与帧头不匹配".to_string();
+                        let _ = file_receiver.cancel(header.transfer_id);
+                        send_ctrl_msg(
+                            &ctrl_tx,
+                            &ControlMessage::FileError {
+                                transfer_id: header.transfer_id,
+                                message: message.clone(),
+                            },
+                        );
+                        let _ = events.send(SessionEvent::FileFailed {
+                            transfer_id: header.transfer_id,
+                            message,
+                        });
+                        continue;
+                    }
+
+                    let (rel_path, expected_size) = file_receiver
+                        .active_info(header.transfer_id)
+                        .map(|(p, s)| (p.to_string(), s))
+                        .unwrap_or_default();
+
+                    match file_receiver.write_chunk(
+                        header.transfer_id,
+                        header.offset,
+                        payload,
+                        header.is_eof(),
+                    ) {
+                        Ok(ChunkOutcome::Progress {
+                            received_bytes,
+                            should_ack,
+                        }) => {
+                            let _ = events.send(SessionEvent::FileProgress {
+                                transfer_id: header.transfer_id,
+                                received_bytes,
+                                total_bytes: expected_size,
+                            });
+                            if should_ack {
+                                send_ctrl_msg(
+                                    &ctrl_tx,
+                                    &ControlMessage::FileAck {
+                                        transfer_id: header.transfer_id,
+                                        received_bytes,
+                                    },
+                                );
+                            }
+                        }
+                        Ok(ChunkOutcome::Completed {
+                            saved_path,
+                            total_bytes,
+                        }) => {
+                            send_ctrl_msg(
+                                &ctrl_tx,
+                                &ControlMessage::FileComplete {
+                                    transfer_id: header.transfer_id,
+                                    saved_path: saved_path.clone(),
+                                },
+                            );
+                            let _ = events.send(SessionEvent::FileReceived {
+                                transfer_id: header.transfer_id,
+                                path: rel_path,
+                                saved_path,
+                                size: total_bytes,
+                                is_dir: false,
+                            });
+                        }
+                        Err(err) => {
+                            let message = format!("{err:#}");
+                            send_ctrl_msg(
+                                &ctrl_tx,
+                                &ControlMessage::FileError {
+                                    transfer_id: header.transfer_id,
+                                    message: message.clone(),
+                                },
+                            );
+                            let _ = events.send(SessionEvent::FileFailed {
+                                transfer_id: header.transfer_id,
+                                message,
+                            });
+                        }
+                    }
+                }
             }
             Message::Ping(payload) => {
                 let _ = ctrl_tx.try_send(Message::Pong(payload));
@@ -885,7 +1162,7 @@ fn spawn_capture(
     capture_done_tx: oneshot::Sender<String>,
 ) -> std::thread::JoinHandle<()> {
     let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
-    let max_in_flight = if encoder.format() == VideoFormat::H264 { 8 } else { 3 };
+    let max_in_flight = if encoder.format() == VideoFormat::H264 { 12 } else { 3 };
 
     std::thread::Builder::new()
         .name("neardesk-capture".into())

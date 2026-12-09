@@ -4,13 +4,15 @@
 //! 直接连本地随机端口。验证握手、鉴权、推流、输入与断线重连这五条主路径。
 
 use futures_util::{SinkExt, StreamExt};
-use neardesk_capture::{MockAudioSource, MockFrameSource};
+use neardesk_capture::{
+    CaptureFallbackState, DisplayInfo, FrameSource, MockAudioSource, MockFrameSource, RawFrame,
+};
 use neardesk_codec::{EncoderConfig, VideoCodecPreference};
 use neardesk_net::{AudioSourceFactory, HostServer, SessionEvent, SessionOptions, SourceFactory};
 use neardesk_protocol::{
-    AudioFormat, AudioFrameHeader, AudioStreamInfo, ControlMessage, FrameHeader, InputEvent,
-    MouseBtn, RejectReason, VideoFormat, AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_MAGIC,
-    FRAME_HEADER_LEN, FRAME_MAGIC, PROTOCOL_VERSION,
+    AudioFormat, AudioFrameHeader, AudioStreamInfo, ControlMessage, FileChunkHeader, FrameHeader,
+    InputEvent, MouseBtn, RejectReason, VideoFormat, AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_MAGIC,
+    FILE_FRAME_HEADER_LEN, FILE_FRAME_MAGIC, FRAME_HEADER_LEN, FRAME_MAGIC, PROTOCOL_VERSION,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +43,7 @@ fn mock_options(token: &str) -> SessionOptions {
         // 测试不碰系统辅助功能接口，避免 macOS 权限弹窗把用例挂住
         allow_input: false,
         enable_audio: false,
+        receive_dir: std::env::temp_dir().join("neardesk_e2e_default"),
         source_factory: factory,
         audio_source_factory: audio_factory,
     }
@@ -163,6 +166,15 @@ async fn streams_frames_and_accepts_input() {
         },
     )
     .await;
+    send_json(
+        &mut client,
+        &ControlMessage::Input {
+            event: InputEvent::Text {
+                content: "你好 NearDesk".into(),
+            },
+        },
+    )
+    .await;
     send_json(&mut client, &ControlMessage::RequestKeyframe).await;
 
     // 心跳要能拿回同一个时间戳
@@ -179,14 +191,18 @@ async fn streams_frames_and_accepts_input() {
         }
     }
 
-    // 会话事件里应当出现「已连接」与「已开始推流」
+    // 会话事件里应当出现「已连接」与「收到文本」
     let mut saw_connected = false;
+    let mut saw_text = false;
     while let Ok(event) = events.try_recv() {
-        if matches!(event, SessionEvent::ClientConnected { .. }) {
-            saw_connected = true;
+        match event {
+            SessionEvent::ClientConnected { .. } => saw_connected = true,
+            SessionEvent::TextReceived { text } if text == "你好 NearDesk" => saw_text = true,
+            _ => {}
         }
     }
     assert!(saw_connected, "缺少 ClientConnected 事件");
+    assert!(saw_text, "缺少 TextReceived 事件");
 
     send_json(
         &mut client,
@@ -447,6 +463,309 @@ async fn streams_audio_and_honors_set_audio_toggle() {
         }
     }
     assert!(resumed, "SetAudio(true) 后应恢复音频推流");
+
+    drop(client);
+    server.stop();
+}
+
+async fn next_non_stats_control(client: &mut Client, timeout: Duration) -> ControlMessage {
+    loop {
+        let msg = next_control(client, timeout).await;
+        if !matches!(msg, ControlMessage::Stats { .. }) {
+            return msg;
+        }
+    }
+}
+
+#[tokio::test]
+async fn viewer_transfers_file_and_nested_folder_to_host() {
+    let recv_dir = std::env::temp_dir().join(format!(
+        "neardesk_e2e_recv_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut opts = mock_options("");
+    opts.receive_dir = recv_dir.clone();
+
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let server = HostServer::start(opts, tx).await.expect("启动被控端失败");
+    let port = server.addr().port();
+
+    let mut client = connect(port).await;
+    send_json(
+        &mut client,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "file-viewer".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+            audio: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_non_stats_control(&mut client, Duration::from_secs(3)).await,
+        ControlMessage::Welcome { .. }
+    ));
+
+    // 1) 空文件夹
+    send_json(
+        &mut client,
+        &ControlMessage::FileOffer {
+            transfer_id: 1,
+            path: "bundle/empty_dir".into(),
+            size: 0,
+            is_dir: true,
+        },
+    )
+    .await;
+    match next_non_stats_control(&mut client, Duration::from_secs(3)).await {
+        ControlMessage::FileComplete { transfer_id, .. } => assert_eq!(transfer_id, 1),
+        other => panic!("期望 FileComplete(1)，实际 {other:?}"),
+    }
+    assert!(recv_dir.join("bundle/empty_dir").is_dir());
+
+    // 2) 嵌套目录中的多分片文件
+    let payload: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    send_json(
+        &mut client,
+        &ControlMessage::FileOffer {
+            transfer_id: 3,
+            path: "bundle/sub/hello.bin".into(),
+            size: payload.len() as u64,
+            is_dir: false,
+        },
+    )
+    .await;
+    match next_non_stats_control(&mut client, Duration::from_secs(3)).await {
+        ControlMessage::FileAccept { transfer_id } => assert_eq!(transfer_id, 3),
+        other => panic!("期望 FileAccept(3)，实际 {other:?}"),
+    }
+
+    let split = 4096usize;
+    for (offset, chunk, eof) in [
+        (0u64, &payload[..split], false),
+        (split as u64, &payload[split..], true),
+    ] {
+        let hdr = FileChunkHeader::new(3, offset, chunk.len() as u32, eof);
+        let mut frame = Vec::with_capacity(FILE_FRAME_HEADER_LEN + chunk.len());
+        frame.extend_from_slice(&hdr.to_bytes());
+        frame.extend_from_slice(chunk);
+        client.send(Message::Binary(frame)).await.unwrap();
+    }
+
+    match next_non_stats_control(&mut client, Duration::from_secs(3)).await {
+        ControlMessage::FileComplete {
+            transfer_id,
+            saved_path,
+        } => {
+            assert_eq!(transfer_id, 3);
+            assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+        }
+        other => panic!("期望 FileComplete(3)，实际 {other:?}"),
+    }
+
+    let mut saw_received = false;
+    while let Ok(ev) = events.try_recv() {
+        if matches!(ev, SessionEvent::FileReceived { transfer_id: 3, .. }) {
+            saw_received = true;
+        }
+    }
+    assert!(saw_received, "缺少 FileReceived(3) 会话事件");
+
+    drop(client);
+    server.stop();
+    let _ = std::fs::remove_dir_all(&recv_dir);
+}
+
+#[tokio::test]
+async fn host_transfers_file_to_viewer() {
+    let (server, port, mut events) = start_host("").await;
+    let mut client = connect(port).await;
+
+    send_json(
+        &mut client,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "file-rx-viewer".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+            audio: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_non_stats_control(&mut client, Duration::from_secs(3)).await,
+        ControlMessage::Welcome { .. }
+    ));
+
+    // 等待服务端完成连接登记，确保 outbox 已就绪
+    let mut connected = false;
+    for _ in 0..20 {
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, SessionEvent::ClientConnected { .. }) {
+                connected = true;
+            }
+        }
+        if connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(connected);
+
+    let data = b"hello from host".to_vec();
+    server
+        .send_control(ControlMessage::FileOffer {
+            transfer_id: 2,
+            path: "from_host/note.txt".into(),
+            size: data.len() as u64,
+            is_dir: false,
+        })
+        .await
+        .unwrap();
+
+    match next_non_stats_control(&mut client, Duration::from_secs(3)).await {
+        ControlMessage::FileOffer {
+            transfer_id,
+            path,
+            size,
+            is_dir,
+        } => {
+            assert_eq!(transfer_id, 2);
+            assert_eq!(path, "from_host/note.txt");
+            assert_eq!(size, data.len() as u64);
+            assert!(!is_dir);
+        }
+        other => panic!("期望 FileOffer(2)，实际 {other:?}"),
+    }
+
+    send_json(&mut client, &ControlMessage::FileAccept { transfer_id: 2 }).await;
+    server
+        .send_file_chunk(2, 0, true, data.clone())
+        .await
+        .unwrap();
+
+    let mut received_payload = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let bin = next_binary(&mut client, Duration::from_secs(2)).await;
+        if u16::from_be_bytes([bin[0], bin[1]]) == FILE_FRAME_MAGIC {
+            let hdr = FileChunkHeader::from_bytes(&bin[..FILE_FRAME_HEADER_LEN]).unwrap();
+            assert_eq!(hdr.transfer_id, 2);
+            assert!(hdr.is_eof());
+            received_payload = Some(bin[FILE_FRAME_HEADER_LEN..].to_vec());
+            break;
+        }
+    }
+    assert_eq!(received_payload.as_deref(), Some(data.as_slice()));
+
+    drop(client);
+    server.stop();
+}
+
+struct UacSimSource {
+    info: DisplayInfo,
+    started: std::time::Instant,
+    state: CaptureFallbackState,
+    tick: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl FrameSource for UacSimSource {
+    fn display(&self) -> &DisplayInfo {
+        &self.info
+    }
+
+    fn next_frame(&mut self) -> anyhow::Result<RawFrame> {
+        let step = self
+            .tick
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let pts = self.started.elapsed().as_millis() as u64;
+        // 前 4 帧模拟正在打开 UAC 时连接（采集被安全桌面拒绝），随后恢复实时画面。
+        if step < 4 {
+            std::thread::sleep(Duration::from_millis(25));
+            Ok(self
+                .state
+                .on_capture_unavailable(self.info.width, self.info.height, pts))
+        } else {
+            let mut rgba = vec![0u8; (self.info.width * self.info.height * 4) as usize];
+            let v = ((step * 17) % 255) as u8;
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = v;
+                px[1] = 200;
+                px[2] = 90;
+                px[3] = 255;
+            }
+            Ok(self
+                .state
+                .on_polling_frame(self.info.width, self.info.height, rgba, pts))
+        }
+    }
+}
+
+#[tokio::test]
+async fn secure_desktop_hold_keeps_session_alive_and_recovers() {
+    let tick = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let factory: SourceFactory = Arc::new(move |_| {
+        Ok(Box::new(UacSimSource {
+            info: DisplayInfo {
+                id: 1,
+                name: "UAC Display".into(),
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 200,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            started: std::time::Instant::now(),
+            state: CaptureFallbackState::new(320),
+            tick: tick.clone(),
+        }) as Box<_>)
+    });
+    let mut opts = mock_options("");
+    opts.source_factory = factory;
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let server = HostServer::start(opts, tx).await.unwrap();
+    let port = server.addr().port();
+
+    let mut client = connect(port).await;
+    send_json(
+        &mut client,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "uac-viewer".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+            audio: false,
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        next_non_stats_control(&mut client, Duration::from_secs(3)).await,
+        ControlMessage::Welcome { .. }
+    ));
+
+    // 在安全桌面占位 + 恢复阶段，应至少收到占位首帧以及恢复后的后续画面帧，且不触发断连。
+    let mut received_sequences = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline && received_sequences.len() < 3 {
+        let bin = next_binary(&mut client, Duration::from_secs(2)).await;
+        if u16::from_be_bytes([bin[0], bin[1]]) == FRAME_MAGIC {
+            let hdr = FrameHeader::from_bytes(&bin[..FRAME_HEADER_LEN]).unwrap();
+            received_sequences.push(hdr.sequence);
+        }
+    }
+    assert!(
+        received_sequences.len() >= 3,
+        "预期至少收到 3 帧恢复视频流，实际 {:?}",
+        received_sequences
+    );
 
     drop(client);
     server.stop();

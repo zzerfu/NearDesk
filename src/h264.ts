@@ -25,6 +25,7 @@ export async function supportsWebCodecsH264(): Promise<boolean> {
     return false;
   }
   const probeConfigs: VideoDecoderConfig[] = [
+    { codec: "avc1.640033", hardwareAcceleration: "prefer-hardware", optimizeForLatency: true },
     { codec: "avc1.4D4029", hardwareAcceleration: "prefer-hardware", optimizeForLatency: true },
     { codec: "avc1.42E028", hardwareAcceleration: "no-preference", optimizeForLatency: true },
     { codec: "avc1.42E028" },

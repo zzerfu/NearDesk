@@ -2,15 +2,17 @@
 //!
 //! 通过零编译期 C 依赖的 FFmpeg 管道接入各平台原生 GPU 编码器：
 //! - **macOS**：`h264_videotoolbox`（Apple Silicon / Intel 硬件加速）→ `libx264`
-//! - **Windows**：`h264_amf`（AMD GPU）→ `h264_nvenc`（NVIDIA GPU）→ `h264_qsv`（Intel）→ `h264_mf` → `libx264`
+//! - **Windows**：`h264_amf`（AMD GPU）→ `h264_nvenc`（NVIDIA GPU）→ `h264_qsv`（Intel）→ `h264_mf`（硬件 MFT）
+//!   → `h264_mf`（软件 MFT，兜底老驱动/虚拟机/云主机）→ `libx264`
 //!
 //! 编码输出使用 `-f flv -flush_packets 1` 经 [`FlvTagReader`] 零前瞻拆帧并转换为标准 Annex-B，
 //! 支持分辨率变化自动重建编码器与按需强制生成 IDR 关键帧（PLI）。
 
 use crate::flv::{FlvTagReader, FlvVideoPacket};
+use crate::yuv;
 use crate::{EncodedFrame, EncoderConfig, VideoEncoder};
 use anyhow::{anyhow, Context, Result};
-use neardesk_capture::RawFrame;
+use neardesk_capture::{expected_frame_bytes, PixelFormat, RawFrame};
 use neardesk_protocol::VideoFormat;
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
@@ -21,6 +23,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// 支持的 H.264 编码后端类型。
+///
+/// [`H264Backend::MediaFoundation`] 与 [`H264Backend::MediaFoundationSoftware`] 是同一个
+/// FFmpeg 编码器 `h264_mf` 的两条路径：前者强制枚举 GPU 硬件 MFT（`-hw_encoding 1`），
+/// 后者不传该参数、`h264_mf` 回落到微软自带的软件 MFT。虚拟机的虚拟显卡、只装了通用
+/// 显示驱动的老机器、Server Core / N 版系统上都只有软件 MFT，需要这条兜底。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H264Backend {
     VideoToolbox,
@@ -28,6 +35,7 @@ pub enum H264Backend {
     Nvenc,
     Qsv,
     MediaFoundation,
+    MediaFoundationSoftware,
     LibX264,
 }
 
@@ -38,13 +46,25 @@ impl H264Backend {
             H264Backend::Amf => "h264_amf",
             H264Backend::Nvenc => "h264_nvenc",
             H264Backend::Qsv => "h264_qsv",
-            H264Backend::MediaFoundation => "h264_mf",
+            H264Backend::MediaFoundation | H264Backend::MediaFoundationSoftware => "h264_mf",
             H264Backend::LibX264 => "libx264",
         }
     }
 
+    /// 日志里用的可读标识，区分同一个 `h264_mf` 的硬件/软件两条路径。
+    pub const fn label(self) -> &'static str {
+        match self {
+            H264Backend::MediaFoundation => "h264_mf(hw)",
+            H264Backend::MediaFoundationSoftware => "h264_mf(sw)",
+            _ => self.ffmpeg_name(),
+        }
+    }
+
     pub const fn is_hardware(self) -> bool {
-        !matches!(self, H264Backend::LibX264)
+        !matches!(
+            self,
+            H264Backend::LibX264 | H264Backend::MediaFoundationSoftware
+        )
     }
 
     const fn pixel_format(self) -> &'static str {
@@ -60,22 +80,20 @@ impl H264Backend {
             H264Backend::VideoToolbox => vec![
                 "-realtime".into(),
                 "1".into(),
-                "-prio_speed".into(),
-                "1".into(),
                 "-allow_sw".into(),
                 "1".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
             ],
             H264Backend::Amf => vec![
                 "-usage".into(),
-                "ultralowlatency".into(),
+                "lowlatency".into(),
                 "-quality".into(),
-                "speed".into(),
+                "balanced".into(),
                 "-rc".into(),
                 "cbr".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
                 "-header_spacing".into(),
                 gop_str,
                 "-forced_idr".into(),
@@ -83,7 +101,7 @@ impl H264Backend {
             ],
             H264Backend::Nvenc => vec![
                 "-preset".into(),
-                "p1".into(),
+                "p4".into(),
                 "-tune".into(),
                 "ull".into(),
                 "-zerolatency".into(),
@@ -93,21 +111,31 @@ impl H264Backend {
                 "-rc".into(),
                 "cbr".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
                 "-forced-idr".into(),
                 "1".into(),
             ],
             H264Backend::Qsv => vec![
                 "-preset".into(),
-                "veryfast".into(),
+                "fast".into(),
                 "-async_depth".into(),
                 "1".into(),
                 "-rc".into(),
                 "cbr".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
             ],
             H264Backend::MediaFoundation => vec![
+                "-hw_encoding".into(),
+                "1".into(),
+                "-rate_control".into(),
+                "cbr".into(),
+                "-scenario".into(),
+                "live_streaming".into(),
+            ],
+            // 软件 MFT 不认 `-hw_encoding`（该参数是「只枚举硬件 MFT」的开关），
+            // 去掉它让 ffmpeg 使用微软自带的 H.264 软件编码器。
+            H264Backend::MediaFoundationSoftware => vec![
                 "-rate_control".into(),
                 "cbr".into(),
                 "-scenario".into(),
@@ -115,11 +143,11 @@ impl H264Backend {
             ],
             H264Backend::LibX264 => vec![
                 "-preset".into(),
-                "ultrafast".into(),
+                "veryfast".into(),
                 "-tune".into(),
                 "zerolatency".into(),
                 "-profile:v".into(),
-                "main".into(),
+                "high".into(),
             ],
         }
     }
@@ -152,6 +180,8 @@ pub fn platform_candidates() -> &'static [H264Backend] {
             H264Backend::Nvenc,
             H264Backend::Qsv,
             H264Backend::MediaFoundation,
+            // 硬件 MFT 不存在时的兜底：软件 MFT 帧率有限，但比回退 JPEG 好得多。
+            H264Backend::MediaFoundationSoftware,
             H264Backend::LibX264,
         ]
     }
@@ -220,7 +250,7 @@ fn probe_best_backend_uncached() -> Option<ResolvedH264Backend> {
     for &backend in platform_candidates() {
         if probe_single_backend(&ffmpeg_path, backend) {
             tracing::info!(
-                backend = backend.ffmpeg_name(),
+                backend = backend.label(),
                 hardware = backend.is_hardware(),
                 ffmpeg = %ffmpeg_path.display(),
                 "已检测到可用的 H.264 编码后端"
@@ -235,15 +265,13 @@ fn probe_best_backend_uncached() -> Option<ResolvedH264Backend> {
     None
 }
 
-/// 用一帧极小的 128x128 RGBA 画面验证真实硬件驱动与编码参数是否能正常工作。
+/// 用一帧极小的 128x128 NV12/YUV420P 画面验证真实硬件驱动与编码参数是否能正常工作。
 fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
     let width = 128u32;
     let height = 128u32;
     let mut cmd = build_ffmpeg_command(
         ffmpeg_path,
         backend,
-        width,
-        height,
         width,
         height,
         30,
@@ -260,7 +288,7 @@ fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
     };
 
     if let Some(mut stdin) = child.stdin.take() {
-        let frame = vec![0x80u8; (width * height * 4) as usize];
+        let frame = vec![0x80u8; ((width * height * 3) / 2) as usize];
         let _ = stdin.write_all(&frame);
     }
 
@@ -271,7 +299,7 @@ fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
     if !ok {
         let stderr = String::from_utf8_lossy(&output.stderr);
         tracing::debug!(
-            backend = backend.ffmpeg_name(),
+            backend = backend.label(),
             stderr = stderr.trim(),
             "H.264 编码后端探测未通过"
         );
@@ -279,12 +307,9 @@ fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
     ok
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_ffmpeg_command(
     ffmpeg_path: &Path,
     backend: H264Backend,
-    in_w: u32,
-    in_h: u32,
     out_w: u32,
     out_h: u32,
     fps: u32,
@@ -311,27 +336,35 @@ fn build_ffmpeg_command(
         "-f",
         "rawvideo",
         "-pixel_format",
-        "rgba",
+        backend.pixel_format(),
         "-video_size",
-        &format!("{in_w}x{in_h}"),
+        &format!("{out_w}x{out_h}"),
         "-framerate",
         &fps.to_string(),
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
         "-i",
         "pipe:0",
     ]);
 
-    if (in_w, in_h) != (out_w, out_h) {
-        cmd.args([
-            "-vf",
-            &format!("scale={out_w}:{out_h}:flags=fast_bilinear"),
-        ]);
-    }
-
-    cmd.args(["-pix_fmt", backend.pixel_format()]);
-    if backend.is_hardware() {
-        // 仅并行化 CPU 侧缩放与 RGBA->NV12 色彩转换，不再用 `-threads 1` 锁死 swscale 单核瓶颈。
-        cmd.args(["-filter_threads", "4"]);
-    }
+    cmd.args([
+        "-pix_fmt",
+        backend.pixel_format(),
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+    ]);
     cmd.args(["-c:v", backend.ffmpeg_name()]);
     for arg in backend.low_latency_args(gop) {
         cmd.arg(arg);
@@ -428,8 +461,6 @@ impl EncoderProcess {
         let mut cmd = build_ffmpeg_command(
             ffmpeg_path,
             backend,
-            in_w,
-            in_h,
             out_w,
             out_h,
             config.fps,
@@ -551,6 +582,7 @@ pub struct FfmpegH264Encoder {
     config: EncoderConfig,
     resolved: ResolvedH264Backend,
     process: Option<EncoderProcess>,
+    yuv_buf: Vec<u8>,
     sequence: u32,
 }
 
@@ -560,6 +592,7 @@ impl FfmpegH264Encoder {
             config: config.sanitized(),
             resolved,
             process: None,
+            yuv_buf: Vec::new(),
             sequence: 0,
         }
     }
@@ -702,13 +735,11 @@ impl VideoEncoder for FfmpegH264Encoder {
             }
         }
 
-        let expected = (frame.width as usize)
-            .checked_mul(frame.height as usize)
-            .and_then(|px| px.checked_mul(4))
+        let expected = expected_frame_bytes(frame.width, frame.height, frame.pixel_format)
             .context("画面尺寸溢出")?;
         if frame.rgba.len() < expected {
             anyhow::bail!(
-                "RGBA 缓冲长度不足：{} < {}（{}x{}）",
+                "帧缓冲长度不足：{} < {}（{}x{}）",
                 frame.rgba.len(),
                 expected,
                 frame.width,
@@ -718,19 +749,61 @@ impl VideoEncoder for FfmpegH264Encoder {
 
         let is_flush_write = frame.unchanged && !force_keyframe && already_emitted;
         let next_seq = self.sequence.wrapping_add(1);
-        let proc = self.ensure_process(frame.width, frame.height, force_keyframe)?;
-        if is_flush_write {
-            proc.flush_budget = proc.flush_budget.saturating_sub(1);
-        } else {
-            proc.flush_budget = 2;
-        }
-        proc.last_pts_ms = frame.pts_ms;
+        let backend = self.resolved.backend;
+        let (out_w, out_h) = {
+            let proc = self.ensure_process(frame.width, frame.height, force_keyframe)?;
+            if is_flush_write {
+                proc.flush_budget = proc.flush_budget.saturating_sub(1);
+            } else {
+                proc.flush_budget = 2;
+            }
+            proc.last_pts_ms = frame.pts_ms;
+            (proc.out_w, proc.out_h)
+        };
 
+        // 若上游已传入同尺寸 NV12（如 Windows DXGI GPU 转换路径），硬件编码后端直接零转换透传；
+        // 否则在 Rust 侧多线程完成缩放 + BT.709 NV12/YUV420P 打包。
+        let direct_nv12 = matches!(frame.pixel_format, PixelFormat::Nv12)
+            && !matches!(backend, H264Backend::LibX264)
+            && frame.width == out_w
+            && frame.height == out_h;
+        if !direct_nv12 {
+            match backend {
+                H264Backend::LibX264 => yuv::convert_to_yuv420p(
+                    &frame.rgba[..expected],
+                    frame.pixel_format,
+                    frame.width,
+                    frame.height,
+                    out_w,
+                    out_h,
+                    &mut self.yuv_buf,
+                ),
+                _ => yuv::convert_to_nv12(
+                    &frame.rgba[..expected],
+                    frame.pixel_format,
+                    frame.width,
+                    frame.height,
+                    out_w,
+                    out_h,
+                    &mut self.yuv_buf,
+                ),
+            }
+        }
+        let payload: &[u8] = if direct_nv12 {
+            &frame.rgba[..expected]
+        } else {
+            &self.yuv_buf
+        };
+
+        let proc = self
+            .process
+            .as_mut()
+            .ok_or_else(|| anyhow!("H.264 编码进程未就绪"))?;
         let stdin = proc
             .stdin
             .as_mut()
             .ok_or_else(|| anyhow!("FFmpeg stdin 已关闭"))?;
-        if let Err(err) = stdin.write_all(&frame.rgba[..expected]).and_then(|_| stdin.flush()) {
+        if let Err(err) = stdin.write_all(payload).and_then(|_| stdin.flush()) {
             let detail = proc.last_stderr();
             self.process = None;
             anyhow::bail!("写入 H.264 编码管道失败：{err}（{detail}）");
@@ -741,20 +814,20 @@ impl VideoEncoder for FfmpegH264Encoder {
         }
         proc.in_flight_pts.push_back(frame.pts_ms);
 
-        // 允许 1 帧异步在途重叠，让采集与硬件编码并行跑满帧率；
-        // 在途达到 2 帧及以上时施加背压等待，防止延迟膨胀。
+        // 允许最多 2 帧异步在途重叠，让采集、YUV 打包与硬件编码并行跑满 60fps；
+        // 在途达到 3 帧及以上时施加 16ms 背压等待，防止延迟膨胀。
         let recv_result = if proc.emitted_frames == 0 {
             proc.rx.recv_timeout(Duration::from_millis(500))
         } else if is_flush_write {
-            proc.rx.recv_timeout(Duration::from_millis(40))
-        } else if proc.in_flight <= 1 {
+            proc.rx.recv_timeout(Duration::from_millis(16))
+        } else if proc.in_flight <= 2 {
             match proc.rx.try_recv() {
                 Ok(item) => Ok(item),
                 Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
             }
         } else {
-            proc.rx.recv_timeout(Duration::from_millis(40))
+            proc.rx.recv_timeout(Duration::from_millis(16))
         };
 
         match recv_result {
@@ -805,7 +878,45 @@ mod tests {
         {
             assert!(candidates.contains(&H264Backend::Amf));
             assert!(candidates.contains(&H264Backend::Nvenc));
+            let hw = candidates
+                .iter()
+                .position(|b| *b == H264Backend::MediaFoundation)
+                .expect("候选表应包含硬件 MFT");
+            let sw = candidates
+                .iter()
+                .position(|b| *b == H264Backend::MediaFoundationSoftware)
+                .expect("候选表应包含软件 MFT 兜底");
+            assert_eq!(sw, hw + 1, "软件 MFT 兜底必须紧跟硬件 MFT");
         }
+    }
+
+    #[test]
+    fn media_foundation_software_fallback_reuses_encoder_without_hw_flag() {
+        let hw = H264Backend::MediaFoundation;
+        let sw = H264Backend::MediaFoundationSoftware;
+        assert_eq!(hw.ffmpeg_name(), sw.ffmpeg_name());
+        assert_eq!(sw.ffmpeg_name(), "h264_mf");
+        assert_eq!(hw.label(), "h264_mf(hw)");
+        assert_eq!(sw.label(), "h264_mf(sw)");
+        assert!(hw.is_hardware());
+        assert!(!sw.is_hardware(), "软件 MFT 不应被标记为硬件编码");
+        assert_eq!(sw.pixel_format(), "nv12");
+        let args = sw.low_latency_args(60);
+        assert!(
+            !args.iter().any(|a| a == "-hw_encoding"),
+            "软件 MFT 不能带 -hw_encoding，否则只枚举硬件 MFT"
+        );
+        assert!(args.iter().any(|a| a == "-rate_control"));
+    }
+
+    #[test]
+    fn media_foundation_enables_hardware_encoding_mft() {
+        let args = H264Backend::MediaFoundation.low_latency_args(60);
+        let pos = args
+            .iter()
+            .position(|a| a == "-hw_encoding")
+            .expect("h264_mf 必须显式传 -hw_encoding");
+        assert_eq!(args.get(pos + 1).map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -827,8 +938,6 @@ mod tests {
             H264Backend::VideoToolbox,
             1600,
             1000,
-            1600,
-            1000,
             30,
             8000,
             None,
@@ -840,13 +949,48 @@ mod tests {
         for pair in [
             ("-probesize", "32"),
             ("-analyzeduration", "0"),
-            ("-filter_threads", "4"),
-            ("-profile:v", "main"),
+            ("-pixel_format", "nv12"),
+            ("-profile:v", "high"),
+            ("-colorspace", "bt709"),
             ("-muxdelay", "0"),
             ("-muxpreload", "0"),
         ] {
             let pos = args.iter().position(|a| a == pair.0).expect(pair.0);
             assert_eq!(args.get(pos + 1).map(String::as_str), Some(pair.1));
         }
+        assert!(
+            !args.iter().any(|a| a == "-vf"),
+            "应直接输入预转换的 YUV 平面，避免启用 swscale -vf 滤镜：{args:?}"
+        );
+
+        let scaled = build_ffmpeg_command(
+            Path::new("ffmpeg"),
+            H264Backend::LibX264,
+            2560,
+            1440,
+            60,
+            40000,
+            None,
+        );
+        let scaled_args: Vec<String> = scaled
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let px_pos = scaled_args
+            .iter()
+            .position(|a| a == "-pixel_format")
+            .expect("-pixel_format");
+        assert_eq!(
+            scaled_args.get(px_pos + 1).map(String::as_str),
+            Some("yuv420p")
+        );
+        let size_pos = scaled_args
+            .iter()
+            .position(|a| a == "-video_size")
+            .expect("-video_size");
+        assert_eq!(
+            scaled_args.get(size_pos + 1).map(String::as_str),
+            Some("2560x1440")
+        );
     }
 }

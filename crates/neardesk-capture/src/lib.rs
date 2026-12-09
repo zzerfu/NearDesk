@@ -5,17 +5,20 @@
 //! 真实实现基于 `xcap`：macOS 走 ScreenCaptureKit（`SCStream`），Windows 优先走 DXGI 流式录制并在不可用时回落 `capture_image()`。
 
 use anyhow::{Context, Result};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::RecvTimeoutError,
     Arc, Condvar, Mutex,
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::thread::JoinHandle;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::time::Duration;
 use std::time::Instant;
+
+#[cfg(target_os = "windows")]
+mod dxgi_windows;
 
 #[cfg(feature = "test-util")]
 mod mock;
@@ -105,12 +108,46 @@ impl DisplayInfo {
     }
 }
 
-/// 一帧原始画面，RGBA8 紧密排列（无行对齐填充）。
+/// 原始帧像素格式（RGBA8 / BGRA8 / NV12 紧致排列）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PixelFormat {
+    #[default]
+    Rgba,
+    Bgra,
+    Nv12,
+}
+
+/// 根据宽高与像素格式计算原始缓冲区所需最少字节数。
+pub fn expected_frame_bytes(width: u32, height: u32, format: PixelFormat) -> Option<usize> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    match format {
+        PixelFormat::Rgba | PixelFormat::Bgra => pixels.checked_mul(4),
+        PixelFormat::Nv12 => pixels.checked_mul(3)?.checked_div(2),
+    }
+}
+
+/// 按 `max_width` 等比缩放并向下对齐到偶数尺寸（至少 2×2），用于 GPU 下采样与 NV12/H.264。
+pub fn scaled_capture_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (2, 2);
+    }
+    let cap_w = max_width.max(320);
+    let (raw_w, raw_h) = if width <= cap_w {
+        (width, height)
+    } else {
+        let scaled_h = ((u64::from(height) * u64::from(cap_w)) as f64 / f64::from(width)).round() as u32;
+        (cap_w, scaled_h)
+    };
+    ((raw_w & !1).max(2), (raw_h & !1).max(2))
+}
+
+/// 一帧原始画面，RGBA8/BGRA8 或 NV12 紧密排列（无行对齐填充）。
 #[derive(Debug, Clone)]
 pub struct RawFrame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    pub pixel_format: PixelFormat,
     /// 相对采集会话启动时刻的毫秒数。
     pub pts_ms: u64,
     /// 与上一帧相比是否没有变化。静止桌面时跳过编码可以省掉大量 CPU 与带宽。
@@ -123,6 +160,29 @@ impl RawFrame {
             width,
             height,
             rgba,
+            pixel_format: PixelFormat::Rgba,
+            pts_ms,
+            unchanged: false,
+        }
+    }
+
+    pub fn new_bgra(width: u32, height: u32, bgra: Vec<u8>, pts_ms: u64) -> Self {
+        Self {
+            width,
+            height,
+            rgba: bgra,
+            pixel_format: PixelFormat::Bgra,
+            pts_ms,
+            unchanged: false,
+        }
+    }
+
+    pub fn new_nv12(width: u32, height: u32, nv12: Vec<u8>, pts_ms: u64) -> Self {
+        Self {
+            width,
+            height,
+            rgba: nv12,
+            pixel_format: PixelFormat::Nv12,
             pts_ms,
             unchanged: false,
         }
@@ -133,6 +193,7 @@ impl RawFrame {
             width,
             height,
             rgba: Vec::new(),
+            pixel_format: PixelFormat::Rgba,
             pts_ms,
             unchanged: true,
         }
@@ -213,7 +274,7 @@ fn select_monitor(display_id: Option<u32>) -> Result<(xcap::Monitor, DisplayInfo
     chosen.or(fallback).context("没有找到可用的显示器")
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 struct FrameMailbox {
     latest: Option<xcap::Frame>,
     seq: u64,
@@ -221,7 +282,7 @@ struct FrameMailbox {
 }
 
 /// 封装 `xcap::VideoRecorder` 与独立邮箱排空线程，只保留最新一帧避免积压。
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 struct StreamRecorder {
     recorder: Option<xcap::VideoRecorder>,
     mailbox: Arc<(Mutex<FrameMailbox>, Condvar)>,
@@ -229,7 +290,7 @@ struct StreamRecorder {
     drainer: Option<JoinHandle<()>>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 impl StreamRecorder {
     fn start(monitor: &xcap::Monitor, opts: xcap::VideoRecorderOptions) -> Result<Self> {
         let (recorder, rx) = monitor
@@ -325,14 +386,14 @@ impl StreamRecorder {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 enum StreamWaitResult {
     Frame { frame: xcap::Frame, seq: u64 },
     Timeout,
     Closed,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 impl Drop for StreamRecorder {
     fn drop(&mut self) {
         // 必须先停止并释放 VideoRecorder（此时 drainer 仍在消费 rx，避免回调卡死在 sync_channel(0)），
@@ -369,15 +430,16 @@ pub struct XcapSource {
 #[cfg(target_os = "windows")]
 pub struct XcapSource {
     monitor: xcap::Monitor,
+    display_id: Option<u32>,
     info: DisplayInfo,
+    fps: u32,
+    max_width: u32,
     started: Instant,
-    last_signature: u64,
     last_seq: u64,
-    last_width: u32,
-    last_height: u32,
-    has_first_frame: bool,
+    last_stream_retry: Instant,
     frame_budget: Duration,
-    stream: Option<StreamRecorder>,
+    stream: Option<dxgi_windows::DxgiRecorder>,
+    state: CaptureFallbackState,
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -449,26 +511,26 @@ impl XcapSource {
 
         #[cfg(target_os = "windows")]
         {
-            let _ = opts.max_width;
             let fps = opts.fps.clamp(1, 60);
-            let rec_opts = xcap::VideoRecorderOptions::default().fps(fps);
-            // Windows 优先走 DXGI Desktop Duplication 流式采集，避免 GDI BitBlt 高频敲击内核驱动；
-            // 在 RDP / 无头环境等 DXGI 不可用场景下静默回落到单帧抓图。
-            let stream = StreamRecorder::start(&monitor, rec_opts).ok();
+            let max_width = opts.max_width;
+            // Windows 优先走 GPU 侧下采样 + NV12 转换后的直连 DXGI 流式采集；
+            // 在 UAC 安全桌面 / RDP / 无头环境等 DXGI 不可用场景下静默回落到单帧抓图或占位帧。
+            let stream = dxgi_windows::DxgiRecorder::start(&info, fps, max_width).ok();
             let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps))
                 .clamp(Duration::from_millis(8), Duration::from_millis(50));
 
             Ok(Self {
                 monitor,
+                display_id: opts.display_id,
                 info,
+                fps,
+                max_width,
                 started: Instant::now(),
-                last_signature: 0,
                 last_seq: 0,
-                last_width: 0,
-                last_height: 0,
-                has_first_frame: false,
+                last_stream_retry: Instant::now(),
                 frame_budget,
                 stream,
+                state: CaptureFallbackState::new(max_width),
             })
         }
 
@@ -489,29 +551,51 @@ impl XcapSource {
     }
 
     #[cfg(target_os = "windows")]
+    fn try_restart_stream(&mut self) {
+        if self.last_stream_retry.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_stream_retry = Instant::now();
+
+        let restarted = match dxgi_windows::DxgiRecorder::start(&self.info, self.fps, self.max_width) {
+            Ok(stream) => Some(stream),
+            Err(_) => {
+                if let Ok((monitor, info)) = select_monitor(self.display_id) {
+                    self.monitor = monitor;
+                    self.info = info;
+                    dxgi_windows::DxgiRecorder::start(&self.info, self.fps, self.max_width).ok()
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(stream) = restarted {
+            self.stream = Some(stream);
+            self.last_seq = 0;
+            self.state.on_stream_closed();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
     fn capture_polling(&mut self) -> Result<RawFrame> {
-        let image = self
-            .monitor
-            .capture_image()
-            .context("抓取屏幕失败，请确认已授予录屏权限")?;
-
-        let width = image.width();
-        let height = image.height();
-        let rgba = image.into_raw();
-        let signature = frame_signature(&rgba);
-        let unchanged = self.has_first_frame && signature == self.last_signature;
-        self.last_signature = signature;
-        self.last_width = width;
-        self.last_height = height;
-        self.has_first_frame = true;
-
-        Ok(RawFrame {
-            width,
-            height,
-            rgba,
-            pts_ms: self.started.elapsed().as_millis() as u64,
-            unchanged,
-        })
+        match self.monitor.capture_image() {
+            Ok(image) => Ok(self.state.on_polling_frame(
+                image.width(),
+                image.height(),
+                image.into_raw(),
+                self.started.elapsed().as_millis() as u64,
+            )),
+            Err(_) => {
+                // UAC / 锁屏等安全桌面会暂时拒绝普通进程读取屏幕，睡眠节流并保活占位/静止帧。
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(self.state.on_capture_unavailable(
+                    self.info.width,
+                    self.info.height,
+                    self.started.elapsed().as_millis() as u64,
+                ))
+            }
+        }
     }
 }
 
@@ -537,13 +621,12 @@ impl FrameSource for XcapSource {
                     self.last_height = frame.height;
                     // ScreenCaptureKit 只在有新画面时回调。这里不再做稀疏抽样指纹：
                     // 抽样会漏掉光标、文字闪烁等小幅变化，把真实更新误判为静止。
-                    Ok(RawFrame {
-                        width: frame.width,
-                        height: frame.height,
-                        rgba: frame.raw,
-                        pts_ms: self.started.elapsed().as_millis() as u64,
-                        unchanged: false,
-                    })
+                    Ok(RawFrame::new(
+                        frame.width,
+                        frame.height,
+                        frame.raw,
+                        self.started.elapsed().as_millis() as u64,
+                    ))
                 }
                 StreamWaitResult::Closed => {
                     anyhow::bail!("ScreenCaptureKit 录屏流已中断");
@@ -566,45 +649,45 @@ impl FrameSource for XcapSource {
 
         #[cfg(target_os = "windows")]
         {
+            if self.stream.is_none() {
+                self.try_restart_stream();
+            }
+
             if let Some(stream) = self.stream.as_ref() {
-                let wait = if !self.has_first_frame {
+                let wait = if !self.state.has_first_frame() {
                     Duration::from_millis(500)
                 } else {
                     self.frame_budget
                 };
 
-                match stream.wait_next(self.last_seq, wait)? {
-                    StreamWaitResult::Frame { frame, seq } => {
+                match stream.wait_next(self.last_seq, wait) {
+                    Ok(dxgi_windows::DxgiWaitResult::Frame { frame, seq }) => {
                         self.last_seq = seq;
-                        self.last_width = frame.width;
-                        self.last_height = frame.height;
-                        self.has_first_frame = true;
-
-                        // DXGI VideoRecorder 只在桌面产生新帧时回调；抽样指纹可能漏掉
-                        // 局部像素变化，因此流式路径直接交给编码器，轮询回退仍做去重。
-                        return Ok(RawFrame {
-                            width: frame.width,
-                            height: frame.height,
-                            rgba: frame.raw,
-                            pts_ms: self.started.elapsed().as_millis() as u64,
-                            unchanged: false,
-                        });
+                        // DXGI 已在 GPU 侧完成缩放与 NV12 打包，直接透传给编码器零拷贝写入。
+                        return Ok(self.state.on_stream_frame_with_format(
+                            frame.width,
+                            frame.height,
+                            frame.data,
+                            frame.pixel_format,
+                            self.started.elapsed().as_millis() as u64,
+                        ));
                     }
-                    StreamWaitResult::Closed => {
-                        // DXGI 会话因 UAC/锁屏/分辨率切换中断时，回落到单帧抓图保持连接不断开。
-                        // 重置首帧标记，避免轮询首帧与流式路径的旧指纹比较而被误判为静止。
-                        self.has_first_frame = false;
+                    Ok(dxgi_windows::DxgiWaitResult::Closed) | Err(_) => {
+                        // DXGI 会话因 UAC/锁屏/分辨率切换中断时，回落到单帧抓图/保活占位帧并定期重连 DXGI。
                         self.stream = None;
+                        self.last_seq = 0;
+                        self.last_stream_retry = Instant::now();
+                        self.state.on_stream_closed();
                         return self.capture_polling();
                     }
-                    StreamWaitResult::Timeout => {
-                        if !self.has_first_frame {
+                    Ok(dxgi_windows::DxgiWaitResult::Timeout) => {
+                        if !self.state.has_first_frame() {
                             // 刚连接时若桌面完全静止，DXGI 可能尚未产生脏帧，先用单帧抓图吐出首帧。
                             return self.capture_polling();
                         }
                         return Ok(RawFrame::unchanged(
-                            self.last_width,
-                            self.last_height,
+                            self.state.last_width().max(self.info.width),
+                            self.state.last_height().max(self.info.height),
                             self.started.elapsed().as_millis() as u64,
                         ));
                     }
@@ -632,9 +715,161 @@ impl FrameSource for XcapSource {
                 width,
                 height,
                 rgba,
+                pixel_format: PixelFormat::Rgba,
                 pts_ms: self.started.elapsed().as_millis() as u64,
                 unchanged,
             })
+        }
+    }
+}
+
+/// 为安全桌面（如 Windows UAC / 锁屏）等暂时无法读取像素的场景生成深色占位帧。
+///
+/// 尺寸等比缩放到 `max_width` 内并向下取偶数（至少 16×16），确保 H.264 / JPEG 编码器均可直接接收。
+pub fn secure_desktop_placeholder(
+    display_width: u32,
+    display_height: u32,
+    max_width: u32,
+    pts_ms: u64,
+) -> RawFrame {
+    let src_w = display_width.max(16);
+    let src_h = display_height.max(16);
+    let cap_w = max_width.max(320);
+
+    let (raw_w, raw_h) = if src_w > cap_w {
+        let scaled_h = ((u64::from(src_h) * u64::from(cap_w)) / u64::from(src_w)) as u32;
+        (cap_w, scaled_h.max(16))
+    } else {
+        (src_w, src_h)
+    };
+
+    let width = (raw_w & !1).max(16);
+    let height = (raw_h & !1).max(16);
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[0] = 18;
+        pixel[1] = 22;
+        pixel[2] = 30;
+        pixel[3] = 255;
+    }
+    RawFrame::new(width, height, rgba, pts_ms)
+}
+
+/// 跨平台的采集降级与安全桌面恢复状态机（供 Windows 采集源与单元测试共用）。
+#[derive(Debug, Clone)]
+pub struct CaptureFallbackState {
+    max_width: u32,
+    last_signature: Option<u64>,
+    last_width: u32,
+    last_height: u32,
+    has_first_frame: bool,
+    capture_blocked: bool,
+}
+
+impl CaptureFallbackState {
+    pub fn new(max_width: u32) -> Self {
+        Self {
+            max_width,
+            last_signature: None,
+            last_width: 0,
+            last_height: 0,
+            has_first_frame: false,
+            capture_blocked: false,
+        }
+    }
+
+    pub fn has_first_frame(&self) -> bool {
+        self.has_first_frame
+    }
+
+    pub fn last_width(&self) -> u32 {
+        self.last_width
+    }
+
+    pub fn last_height(&self) -> u32 {
+        self.last_height
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.capture_blocked
+    }
+
+    pub fn on_stream_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        pts_ms: u64,
+    ) -> RawFrame {
+        self.on_stream_frame_with_format(width, height, rgba, PixelFormat::Rgba, pts_ms)
+    }
+
+    pub fn on_stream_frame_with_format(
+        &mut self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        pixel_format: PixelFormat,
+        pts_ms: u64,
+    ) -> RawFrame {
+        self.has_first_frame = true;
+        self.capture_blocked = false;
+        self.last_width = width;
+        self.last_height = height;
+        self.last_signature = None;
+        match pixel_format {
+            PixelFormat::Rgba => RawFrame::new(width, height, pixels, pts_ms),
+            PixelFormat::Bgra => RawFrame::new_bgra(width, height, pixels, pts_ms),
+            PixelFormat::Nv12 => RawFrame::new_nv12(width, height, pixels, pts_ms),
+        }
+    }
+
+    pub fn on_stream_closed(&mut self) {
+        self.last_signature = None;
+    }
+
+    pub fn on_polling_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        pts_ms: u64,
+    ) -> RawFrame {
+        let sig = frame_signature(&rgba);
+        let unchanged =
+            self.has_first_frame && !self.capture_blocked && self.last_signature == Some(sig);
+        self.capture_blocked = false;
+        self.last_signature = Some(sig);
+        self.last_width = width;
+        self.last_height = height;
+        self.has_first_frame = true;
+        if unchanged {
+            RawFrame::unchanged(width, height, pts_ms)
+        } else {
+            RawFrame::new(width, height, rgba, pts_ms)
+        }
+    }
+
+    pub fn on_capture_unavailable(
+        &mut self,
+        display_width: u32,
+        display_height: u32,
+        pts_ms: u64,
+    ) -> RawFrame {
+        self.capture_blocked = true;
+        self.last_signature = None;
+        if self.has_first_frame {
+            RawFrame::unchanged(
+                self.last_width.max(display_width),
+                self.last_height.max(display_height),
+                pts_ms,
+            )
+        } else {
+            let frame = secure_desktop_placeholder(display_width, display_height, self.max_width, pts_ms);
+            self.has_first_frame = true;
+            self.last_width = frame.width;
+            self.last_height = frame.height;
+            frame
         }
     }
 }
@@ -729,5 +964,77 @@ mod tests {
         assert_eq!(opts.display_id, None);
         assert_eq!(opts.fps, 60);
         assert_eq!(opts.max_width, 2560);
+    }
+
+    #[test]
+    fn secure_desktop_placeholder_is_even_and_respects_max_width() {
+        let frame = secure_desktop_placeholder(3841, 2161, 1920, 42);
+        assert_eq!(frame.width, 1920);
+        assert_eq!(frame.height % 2, 0);
+        assert!(frame.height >= 16);
+        assert!(!frame.unchanged);
+        assert_eq!(frame.pts_ms, 42);
+        assert_eq!(frame.rgba.len(), (frame.width * frame.height * 4) as usize);
+        assert_eq!(&frame.rgba[..4], &[18, 22, 30, 255]);
+    }
+
+    #[test]
+    fn fallback_state_handles_connect_during_uac_and_recovers() {
+        let mut state = CaptureFallbackState::new(1920);
+
+        // 1. 刚连接时若正处于 UAC 桌面：首帧返回占位画面，避免采集报错断开。
+        let first = state.on_capture_unavailable(2560, 1440, 10);
+        assert!(!first.unchanged);
+        assert!(state.has_first_frame());
+        assert!(state.is_blocked());
+        assert_eq!((first.width, first.height), (1920, 1080));
+
+        // 2. UAC 持续期间后续轮询返回 unchanged，避免重复编码占位帧。
+        let hold = state.on_capture_unavailable(2560, 1440, 90);
+        assert!(hold.unchanged);
+        assert!(hold.rgba.is_empty());
+
+        // 3. 退出 UAC 后恢复抓屏，必须立即输出完整新帧。
+        let pixels = vec![120u8; 32 * 32 * 4];
+        let recovered = state.on_polling_frame(32, 32, pixels.clone(), 170);
+        assert!(!recovered.unchanged);
+        assert!(!state.is_blocked());
+        assert_eq!(recovered.rgba.len(), pixels.len());
+
+        // 4. 恢复后画面未再变化才判定为 unchanged。
+        let idle = state.on_polling_frame(32, 32, pixels, 250);
+        assert!(idle.unchanged);
+    }
+
+    #[test]
+    fn fallback_state_handles_mid_session_uac_and_identical_recovery_frame() {
+        let mut state = CaptureFallbackState::new(2560);
+        let desktop_pixels = vec![44u8; 64 * 64 * 4];
+
+        let f1 = state.on_polling_frame(64, 64, desktop_pixels.clone(), 10);
+        assert!(!f1.unchanged);
+
+        // DXGI 中断 + 安全桌面阻止抓图：不应清空 has_first_frame，保持 unchanged 保活连接。
+        state.on_stream_closed();
+        let hold = state.on_capture_unavailable(64, 64, 50);
+        assert!(state.has_first_frame());
+        assert!(hold.unchanged);
+
+        // 关掉 UAC 后即使桌面像素和打开前完全一致，恢复首帧也必须重发以覆盖占位/旧帧。
+        let f2 = state.on_polling_frame(64, 64, desktop_pixels, 120);
+        assert!(!f2.unchanged);
+        assert!(!state.is_blocked());
+    }
+
+    #[test]
+    fn scaled_capture_size_keeps_aspect_ratio_and_even_bounds() {
+        assert_eq!(scaled_capture_size(3840, 2160, 1920), (1920, 1080));
+        assert_eq!(scaled_capture_size(3840, 2160, 2560), (2560, 1440));
+        assert_eq!(scaled_capture_size(1921, 1081, 3840), (1920, 1080));
+        assert_eq!(scaled_capture_size(2560, 1440, 100), (320, 180));
+        assert_eq!(
+            expected_frame_bytes(1920, 1080, PixelFormat::Nv12),
+            Some(1920 * 1080 * 3 / 2)
+        );
     }
 }

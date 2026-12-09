@@ -4,6 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>NearDesk</title>
+    <script>
+      (() => {
+        try {
+          const pref = localStorage.getItem("neardesk.theme") || "system";
+          const isLight =
+            pref === "light" ||
+            (pref !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);
+          document.documentElement.dataset.theme = isLight ? "light" : "dark";
+        } catch {}
+      })();
+    </script>
   </head>
   <body>
     <div id="app" class="app">
@@ -24,7 +35,7 @@
             <svg class="brand-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <rect x="2" y="3" width="11" height="8" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
               <path d="M7 11v3M5 14h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-              <rect x="8.5" y="7.5" width="9.5" height="7" rx="1.4" fill="#16171b" stroke="currentColor" stroke-width="1.5"/>
+              <rect x="8.5" y="7.5" width="9.5" height="7" rx="1.4" fill="var(--surface)" stroke="currentColor" stroke-width="1.5"/>
               <path d="M13.25 14.5V17M11.5 17h3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
             </svg>
             <span class="brand-name" data-tauri-drag-region>NearDesk</span>
@@ -83,11 +94,34 @@
               <div><dt>密码</dt><dd id="hostToken">未设置</dd></div>
             </dl>
 
+            <div id="hostTextBox" class="received-text-box hidden">
+              <div class="received-text-head">
+                <span>收到文本</span>
+                <div class="received-text-actions">
+                  <button id="btnCopyReceivedText" class="mini-link" type="button">复制</button>
+                  <button id="btnClearReceivedText" class="mini-link" type="button">清空</button>
+                </div>
+              </div>
+              <div id="hostTextList" class="received-text-list"></div>
+            </div>
+
+            <div id="hostFileBox" class="file-box">
+              <div class="received-text-head">
+                <span>文件传输</span>
+                <div class="received-text-actions">
+                  <button id="btnHostOpenDir" class="mini-link" type="button">打开目录</button>
+                  <button id="btnHostPickFiles" class="mini-link hidden" type="button">发文件</button>
+                  <button id="btnHostPickDir" class="mini-link hidden" type="button">发文件夹</button>
+                </div>
+              </div>
+              <div id="hostFileHint" class="file-hint">默认接收至 下载/NearDesk</div>
+              <div id="hostTransferList" class="transfer-list hidden"></div>
+              <input id="inputHostFiles" class="hidden" type="file" multiple />
+              <input id="inputHostDir" class="hidden" type="file" webkitdirectory multiple />
+            </div>
+
             <p id="permissionHint" class="hint hidden">
               首次被控需要系统授权：<a id="linkScreen" href="#">录屏权限</a> · <a id="linkAccess" href="#">辅助功能</a>
-            </p>
-            <p id="winServiceHint" class="hint hidden">
-              <span id="winServiceText"></span><a id="linkWinServiceAction" href="#" class="hidden"></a><span id="winServiceSep" class="hidden"> · </span><a id="linkWinServiceUninstall" href="#" class="hidden">卸载</a>
             </p>
           </section>
 
@@ -138,19 +172,86 @@
               <span id="hudKbps">0 kbps</span>
               <span id="hudLatency">— ms</span>
               <span id="hudResolution">—</span>
-              <span class="hud-sep"></span>
-              <div class="hud-actions">
-                <button id="btnAudio" class="hud-btn" type="button" title="开关远程声音">声音</button>
-                <input id="audioVolume" class="hud-volume" type="range" min="0" max="100" step="1" value="100" title="音量" aria-label="远程音量" />
-                <button id="btnKeyframe" class="hud-btn" type="button">刷新画面</button>
-                <button id="btnTextToggle" class="hud-btn" type="button">输入文本</button>
-                <button id="btnFullscreen" class="hud-btn" type="button">全屏</button>
-                <button id="btnDisconnect" class="hud-btn danger" type="button">断开</button>
-              </div>
             </div>
 
             <div id="textPopover" class="text-popover hidden">
-              <input id="inputText" class="text-send" type="text" placeholder="输入文字后回车发送到被控端" />
+              <input id="inputText" class="text-send" type="text" placeholder="输入文字，回车键入远端光标并同步到被控端" />
+              <button id="btnSendText" class="player-btn send" type="button" title="发送文本" aria-label="发送文本">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4 10h11m-4.5-4.5L15 10l-4.5 4.5"/>
+                </svg>
+              </button>
+            </div>
+
+            <div id="filePopover" class="file-popover hidden">
+              <div class="file-popover-head">
+                <span>文件传输</span>
+                <button id="btnViewerOpenDir" class="mini-link" type="button">打开接收目录</button>
+              </div>
+              <div class="file-popover-actions">
+                <button id="btnViewerPickFiles" class="btn mini" type="button">选择文件</button>
+                <button id="btnViewerPickDir" class="btn mini" type="button">选择文件夹</button>
+              </div>
+              <div class="file-drop-hint">也可直接将文件或文件夹拖入画面窗口发送</div>
+              <div id="viewerTransferList" class="transfer-list hidden"></div>
+              <input id="inputViewerFiles" class="hidden" type="file" multiple />
+              <input id="inputViewerDir" class="hidden" type="file" webkitdirectory multiple />
+            </div>
+
+            <div id="viewerDropOverlay" class="drop-overlay hidden">
+              <p>松开鼠标，将文件或文件夹发送到被控端</p>
+            </div>
+
+            <div class="player-bar" id="playerBar">
+              <div class="player-audio">
+                <button id="btnAudio" class="player-btn" type="button" title="开关远程声音" aria-label="开关远程声音">
+                  <svg id="iconAudioOn" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 8v4h3.5l4.5 3.6V4.4L6.5 8H3Z"/>
+                    <path d="M14 7.2a4 4 0 0 1 0 5.6"/>
+                    <path d="M16.2 5a7 7 0 0 1 0 10"/>
+                  </svg>
+                  <svg id="iconAudioOff" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 8v4h3.5l4.5 3.6V4.4L6.5 8H3Z"/>
+                    <path d="M14.2 8l3.6 4m0-4l-3.6 4"/>
+                  </svg>
+                </button>
+                <input id="audioVolume" class="hud-volume" type="range" min="0" max="100" step="1" value="100" title="远程音量" aria-label="远程音量" />
+              </div>
+              <span class="player-sep"></span>
+              <button id="btnTextToggle" class="player-btn" type="button" title="发送文本到被控端" aria-label="发送文本到被控端">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2.5" y="4.5" width="15" height="11" rx="2"/>
+                  <path d="M5.5 8.2h1.5m2.2 0h1.6m2.2 0h1.5M5.5 11.8h9"/>
+                </svg>
+              </button>
+              <button id="btnFileToggle" class="player-btn has-dot" type="button" title="传输文件 / 文件夹" aria-label="传输文件或文件夹">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.7l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5Z"/>
+                  <path d="M10 13V8.5M7.8 10.6L10 8.4l2.2 2.2"/>
+                </svg>
+                <span id="fileActiveDot" class="btn-dot hidden"></span>
+              </button>
+              <button id="btnKeyframe" class="player-btn" type="button" title="刷新画面" aria-label="刷新画面">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M16 10a6 6 0 1 1-1.6-4.1"/>
+                  <path d="M16 3.5v3.2h-3.2"/>
+                </svg>
+              </button>
+              <button id="btnFullscreen" class="player-btn" type="button" title="全屏 (⌘/Ctrl+Alt+F)" aria-label="全屏">
+                <svg id="iconFsEnter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3.5 7.5V4h3.5M16.5 7.5V4H13M3.5 12.5V16h3.5M16.5 12.5V16H13"/>
+                </svg>
+                <svg id="iconFsExit" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M7.5 3.5V7H4M12.5 3.5V7H16M7.5 16.5V13H4M12.5 16.5V13H16"/>
+                </svg>
+              </button>
+              <span class="player-sep"></span>
+              <button id="btnDisconnect" class="player-btn danger" type="button" title="断开连接" aria-label="断开连接">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10 3v6"/>
+                  <path d="M5.6 5.6a6.5 6.5 0 1 0 8.8 0"/>
+                </svg>
+              </button>
             </div>
 
             <div id="overlay" class="overlay hidden">
@@ -238,15 +339,35 @@
                 <input id="setToken" type="password" placeholder="留空表示免密码" autocomplete="off" />
               </label>
             </div>
+            <label class="field">
+              <span class="field-label">文件接收目录</span>
+              <div class="path-row">
+                <input id="setDownloadDir" type="text" placeholder="默认：下载/NearDesk" autocomplete="off" />
+                <button id="btnOpenSettingsDir" class="btn" type="button">打开目录</button>
+              </div>
+            </label>
           </div>
 
           <div class="settings-group">
             <div class="group-label">控制选项</div>
+            <label class="field">
+              <span class="field-label">外观主题</span>
+              <select id="setTheme">
+                <option value="system">跟随系统</option>
+                <option value="light">日间模式</option>
+                <option value="dark">夜间模式</option>
+              </select>
+            </label>
             <div class="check-list">
               <label class="check"><input id="setSwap" type="checkbox" /> 互换 ⌘ / Ctrl（mac 控制 Windows 时建议开启）</label>
               <label class="check"><input id="setAllowInput" type="checkbox" /> 允许主控端操作本机键鼠</label>
               <label class="check"><input id="setEnableAudio" type="checkbox" /> 共享系统声音到主控端</label>
+              <label class="check"><input id="setLaunchOnStartup" type="checkbox" /> 开机自动启动 NearDesk</label>
               <label class="check"><input id="setAutoStart" type="checkbox" /> 启动 NearDesk 时自动开启被控服务</label>
+              <label id="winServiceSetting" class="check hidden">
+                <input id="setWinService" type="checkbox" />
+                <span id="winServiceLabel">支持管理员窗口（系统输入服务）</span>
+              </label>
             </div>
           </div>
         </div>

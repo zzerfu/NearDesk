@@ -52,13 +52,12 @@ impl FrameSource for MockFrameSource {
             pixel[2] = 255u8.wrapping_sub(base);
             pixel[3] = 255;
         }
-        Ok(RawFrame {
-            width: self.width,
-            height: self.height,
+        Ok(RawFrame::new(
+            self.width,
+            self.height,
             rgba,
-            pts_ms: self.started.elapsed().as_millis() as u64,
-            unchanged: false,
-        })
+            self.started.elapsed().as_millis() as u64,
+        ))
     }
 }
 

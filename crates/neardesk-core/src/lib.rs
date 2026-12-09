@@ -13,17 +13,23 @@ use neardesk_net::{
     advertise, scan_peers, spawn_responder, DiscoveryResponder, HostServer, SessionEvent,
     SessionOptions, StreamStats,
 };
-use neardesk_protocol::{PeerInfo, ScreenInfo, CONTROL_PORT, DISCOVERY_PORT, PROTOCOL_VERSION};
+use neardesk_protocol::{
+    ControlMessage, PeerInfo, ScreenInfo, CONTROL_PORT, DISCOVERY_PORT, PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 
+pub mod autostart;
+
 pub use neardesk_capture as capture;
 pub use neardesk_codec as codec;
 pub use neardesk_input as input;
 pub use neardesk_net as net;
+pub use neardesk_net::{default_download_dir, ChunkOutcome, FileReceiver, OfferOutcome};
 pub use neardesk_protocol as protocol;
 
 fn default_bitrate_kbps() -> u32 {
@@ -60,6 +66,9 @@ pub struct HostConfig {
     /// 是否向主控端共享系统声音。
     #[serde(default = "default_enable_audio")]
     pub enable_audio: bool,
+    /// 文件接收目录；为空或 None 时使用系统「下载/NearDesk」。
+    #[serde(default)]
+    pub receive_dir: Option<String>,
 }
 
 impl Default for HostConfig {
@@ -76,6 +85,7 @@ impl Default for HostConfig {
             swap_cmd_ctrl: true,
             allow_input: true,
             enable_audio: default_enable_audio(),
+            receive_dir: None,
         }
     }
 }
@@ -180,6 +190,14 @@ impl Engine {
             old.join().await;
         }
 
+        let receive_dir = config
+            .receive_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_download_dir);
+
         let token_required = !config.token.is_empty();
         let options = SessionOptions {
             port: config.port,
@@ -196,6 +214,7 @@ impl Engine {
             swap_cmd_ctrl: config.swap_cmd_ctrl,
             allow_input: config.allow_input,
             enable_audio: config.enable_audio,
+            receive_dir,
             source_factory: neardesk_net::default_source_factory(),
             audio_source_factory: neardesk_net::default_audio_source_factory(),
         };
@@ -280,9 +299,39 @@ impl Engine {
                 guard.stats.screen_height = *height;
             }
             SessionEvent::Stats { stats } => guard.stats = *stats,
-            SessionEvent::Clipboard { .. } => {}
+            SessionEvent::Clipboard { .. }
+            | SessionEvent::TextReceived { .. }
+            | SessionEvent::FileIncoming { .. }
+            | SessionEvent::FileProgress { .. }
+            | SessionEvent::FileReceived { .. }
+            | SessionEvent::FileFailed { .. }
+            | SessionEvent::FileSignal { .. } => {}
             SessionEvent::Error { message } => guard.last_error = Some(message.clone()),
         }
+    }
+
+    /// 通过当前运行中的被控端向主控端发送一条控制消息（例如文件传输信令）。
+    pub async fn send_control(&self, msg: ControlMessage) -> Result<()> {
+        let slot = self.host.lock().await;
+        let server = slot
+            .as_ref()
+            .ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        server.send_control(msg).await
+    }
+
+    /// 通过当前运行中的被控端向主控端发送一个文件分片。
+    pub async fn send_file_chunk(
+        &self,
+        transfer_id: u32,
+        offset: u64,
+        eof: bool,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let slot = self.host.lock().await;
+        let server = slot
+            .as_ref()
+            .ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        server.send_file_chunk(transfer_id, offset, eof, data).await
     }
 
     /// 局域网扫描（自动过滤本机回环与本机局域网 IP，防止误连自己形成套娃）。

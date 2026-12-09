@@ -9,11 +9,13 @@ pub mod flv;
 pub mod h264;
 #[cfg(all(feature = "hw-encode", target_os = "macos"))]
 pub mod videotoolbox;
+pub mod yuv;
+pub use crate::yuv::nv12_to_rgb;
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
-use neardesk_capture::RawFrame;
+use neardesk_capture::{expected_frame_bytes, PixelFormat, RawFrame};
 use neardesk_protocol::VideoFormat;
 use serde::{Deserialize, Serialize};
 
@@ -146,13 +148,11 @@ impl VideoEncoder for JpegFrameEncoder {
             return Ok(None);
         }
 
-        let expected = (frame.width as usize)
-            .checked_mul(frame.height as usize)
-            .and_then(|px| px.checked_mul(4))
+        let expected = expected_frame_bytes(frame.width, frame.height, frame.pixel_format)
             .context("画面尺寸溢出")?;
         if frame.rgba.len() < expected {
             anyhow::bail!(
-                "RGBA 缓冲长度不足：{} < {}（{}x{}）",
+                "帧缓冲长度不足：{} < {}（{}x{}）",
                 frame.rgba.len(),
                 expected,
                 frame.width,
@@ -163,15 +163,27 @@ impl VideoEncoder for JpegFrameEncoder {
         let (target_w, target_h) =
             Self::scaled_size(frame.width, frame.height, self.config.max_width);
 
-        // 单遍 RGBA -> RGB 缩放写入复用缓冲，避免 image::resize 的多份临时分配。
-        downscale_rgba_to_rgb(
-            &frame.rgba[..expected],
-            frame.width,
-            frame.height,
-            target_w,
-            target_h,
-            &mut self.rgb_buf,
-        );
+        if frame.pixel_format == PixelFormat::Nv12 {
+            yuv::nv12_to_rgb(
+                &frame.rgba[..expected],
+                frame.width,
+                frame.height,
+                target_w,
+                target_h,
+                &mut self.rgb_buf,
+            );
+        } else {
+            // 单遍 RGBA/BGRA -> RGB 缩放写入复用缓冲，避免 image::resize 的多份临时分配。
+            downscale_to_rgb(
+                &frame.rgba[..expected],
+                frame.pixel_format,
+                frame.width,
+                frame.height,
+                target_w,
+                target_h,
+                &mut self.rgb_buf,
+            );
+        }
 
         let est_cap = ((target_w as usize) * (target_h as usize) / 4).max(4096);
         let mut out = Vec::with_capacity(est_cap);
@@ -203,17 +215,39 @@ pub fn downscale_rgba_to_rgb(
     dst_h: u32,
     dst: &mut Vec<u8>,
 ) {
+    downscale_to_rgb(src, PixelFormat::Rgba, src_w, src_h, dst_w, dst_h, dst);
+}
+
+/// 并行 RGBA8 / BGRA8 到 RGB8 的双线性缩放器（支持原尺寸快速拷贝），复用目标缓冲区。
+pub fn downscale_to_rgb(
+    src: &[u8],
+    format: PixelFormat,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut Vec<u8>,
+) {
     let dst_len = (dst_w as usize) * (dst_h as usize) * 3;
     dst.resize(dst_len, 0);
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return;
     }
 
+    let (r_idx, b_idx) = match format {
+        PixelFormat::Rgba => (0usize, 2usize),
+        PixelFormat::Bgra => (2usize, 0usize),
+        PixelFormat::Nv12 => {
+            nv12_to_rgb(src, src_w, src_h, dst_w, dst_h, dst);
+            return;
+        }
+    };
+
     if dst_w == src_w && dst_h == src_h {
         for (px, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-            out[0] = px[0];
+            out[0] = px[r_idx];
             out[1] = px[1];
-            out[2] = px[2];
+            out[2] = px[b_idx];
         }
         return;
     }
@@ -245,29 +279,56 @@ pub fn downscale_rgba_to_rgb(
         x_map.push((x0 * 4, x1 * 4, wx0, wx1));
     }
 
-    for dy in 0..dh {
-        let sy_fp = (dy as u64) * step_y_fp;
-        let y0 = ((sy_fp >> 16) as usize).min(sh - 1);
-        let y1 = (y0 + 1).min(sh - 1);
-        let wy1 = (sy_fp & 0xFFFF) as u64;
-        let wy0 = 65536 - wy1;
+    let workers = if dw * dh >= 640 * 480 && dh >= 8 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+    } else {
+        1
+    };
 
-        let row0 = &src[y0 * src_stride..(y0 + 1) * src_stride];
-        let row1 = &src[y1 * src_stride..(y1 + 1) * src_stride];
-        let out_row = &mut dst[dy * dw * 3..(dy + 1) * dw * 3];
+    let process_band = |dy_start: usize, out_band: &mut [u8]| {
+        let rows = out_band.len() / (dw * 3);
+        for local_y in 0..rows {
+            let dy = dy_start + local_y;
+            let sy_fp = (dy as u64) * step_y_fp;
+            let y0 = ((sy_fp >> 16) as usize).min(sh - 1);
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy1 = (sy_fp & 0xFFFF) as u64;
+            let wy0 = 65536 - wy1;
 
-        for (dx, &(x0_off, x1_off, wx0, wx1)) in x_map.iter().enumerate() {
-            let out_off = dx * 3;
-            for c in 0..3 {
-                let p00 = row0[x0_off + c] as u32;
-                let p10 = row0[x1_off + c] as u32;
-                let p01 = row1[x0_off + c] as u32;
-                let p11 = row1[x1_off + c] as u32;
-                let top = (p00 * wx0 + p10 * wx1) as u64;
-                let bot = (p01 * wx0 + p11 * wx1) as u64;
-                out_row[out_off + c] = (((top * wy0 + bot * wy1) + (1u64 << 31)) >> 32) as u8;
+            let row0 = &src[y0 * src_stride..(y0 + 1) * src_stride];
+            let row1 = &src[y1 * src_stride..(y1 + 1) * src_stride];
+            let out_row = &mut out_band[local_y * dw * 3..(local_y + 1) * dw * 3];
+
+            for (dx, &(x0_off, x1_off, wx0, wx1)) in x_map.iter().enumerate() {
+                let out_off = dx * 3;
+                for (c_out, c_in) in [(0usize, r_idx), (1usize, 1usize), (2usize, b_idx)] {
+                    let p00 = row0[x0_off + c_in] as u32;
+                    let p10 = row0[x1_off + c_in] as u32;
+                    let p01 = row1[x0_off + c_in] as u32;
+                    let p11 = row1[x1_off + c_in] as u32;
+                    let top = (p00 * wx0 + p10 * wx1) as u64;
+                    let bot = (p01 * wx0 + p11 * wx1) as u64;
+                    out_row[out_off + c_out] =
+                        (((top * wy0 + bot * wy1) + (1u64 << 31)) >> 32) as u8;
+                }
             }
         }
+    };
+
+    if workers == 1 {
+        process_band(0, dst);
+    } else {
+        let rows_per_band = dh.div_ceil(workers).max(1);
+        let row_bytes = dw * 3;
+        std::thread::scope(|scope| {
+            for (idx, chunk) in dst.chunks_mut(rows_per_band * row_bytes).enumerate() {
+                let dy_start = idx * rows_per_band;
+                scope.spawn(move || process_band(dy_start, chunk));
+            }
+        });
     }
 }
 
@@ -320,6 +381,7 @@ mod tests {
             width,
             height,
             rgba,
+            pixel_format: PixelFormat::Rgba,
             pts_ms: 16,
             unchanged,
         }
@@ -364,6 +426,7 @@ mod tests {
             width: 100,
             height: 100,
             rgba: vec![0u8; 16],
+            pixel_format: PixelFormat::Rgba,
             pts_ms: 0,
             unchanged: false,
         };

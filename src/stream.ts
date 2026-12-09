@@ -14,6 +14,9 @@ const FRAME_MAGIC = 0x4e44;
 const FRAME_HEADER_LEN = 28;
 const AUDIO_FRAME_MAGIC = 0x4e41;
 const AUDIO_FRAME_HEADER_LEN = 24;
+const FILE_FRAME_MAGIC = 0x4e46;
+const FILE_FRAME_HEADER_LEN = 24;
+const FILE_FLAG_EOF = 1;
 const PROTOCOL_VERSION = 1;
 const FORMAT_JPEG = 1;
 const FORMAT_H264 = 2;
@@ -61,10 +64,27 @@ export interface FrameInfo {
   keyframe: boolean;
 }
 
+export type FileControlMessage =
+  | { t: "file_offer"; transfer_id: number; path: string; size: number; is_dir?: boolean }
+  | { t: "file_accept"; transfer_id: number }
+  | { t: "file_ack"; transfer_id: number; received_bytes: number }
+  | { t: "file_complete"; transfer_id: number; saved_path: string }
+  | { t: "file_error"; transfer_id: number; message: string }
+  | { t: "file_cancel"; transfer_id: number };
+
+export interface IncomingFileChunk {
+  transferId: number;
+  offset: number;
+  eof: boolean;
+  data: Uint8Array;
+}
+
 export interface StreamHandlers {
   onWelcome?: (info: WelcomeInfo) => void;
   onFrame?: (frame: FrameInfo) => void;
   onAudio?: (frame: AudioFrameInfo) => void;
+  onFileControl?: (msg: FileControlMessage) => void;
+  onFileChunk?: (chunk: IncomingFileChunk) => void;
   onStats?: (stats: WireStats) => void;
   onLatency?: (ms: number) => void;
   onClosed?: (reason: string) => void;
@@ -162,6 +182,30 @@ export class StreamClient {
 
   get connected(): boolean {
     return this.socket?.readyState === WebSocket.OPEN;
+  }
+
+  get bufferedAmount(): number {
+    return this.socket?.bufferedAmount ?? 0;
+  }
+
+  sendFileControl(payload: FileControlMessage): void {
+    this.sendJson(payload as unknown as Record<string, unknown>);
+  }
+
+  sendFileChunk(transferId: number, offset: number, eof: boolean, chunk: Uint8Array): void {
+    if (this.socket?.readyState !== WebSocket.OPEN) {
+      throw new Error("连接已关闭，无法发送文件分片");
+    }
+    const packet = new Uint8Array(FILE_FRAME_HEADER_LEN + chunk.byteLength);
+    const view = new DataView(packet.buffer);
+    view.setUint16(0, FILE_FRAME_MAGIC, false);
+    view.setUint16(2, PROTOCOL_VERSION, false);
+    view.setUint32(4, transferId, false);
+    view.setBigUint64(8, BigInt(offset), false);
+    view.setUint32(16, chunk.byteLength, false);
+    view.setUint32(20, eof ? FILE_FLAG_EOF : 0, false);
+    packet.set(chunk, FILE_FRAME_HEADER_LEN);
+    this.socket.send(packet);
   }
 
   requestKeyframe(): void {
@@ -276,6 +320,15 @@ export class StreamClient {
         this.handleClose(String(message.reason ?? "对方主动断开"));
         break;
       }
+      case "file_offer":
+      case "file_accept":
+      case "file_ack":
+      case "file_complete":
+      case "file_error":
+      case "file_cancel": {
+        this.handlers.onFileControl?.(message as unknown as FileControlMessage);
+        break;
+      }
       default:
         break;
     }
@@ -324,6 +377,18 @@ export class StreamClient {
       const ptsMs = Number(view.getBigUint64(16, false));
       const pcm = new Uint8Array(buffer, AUDIO_FRAME_HEADER_LEN);
       this.handlers.onAudio?.({ sampleRate, channels, pcm, ptsMs });
+      return;
+    }
+
+    if (magic === FILE_FRAME_MAGIC) {
+      const transferId = view.getUint32(4, false);
+      const offset = Number(view.getBigUint64(8, false));
+      const length = view.getUint32(16, false);
+      const flags = view.getUint32(20, false);
+      const eof = (flags & FILE_FLAG_EOF) !== 0;
+      const payload = new Uint8Array(buffer, FILE_FRAME_HEADER_LEN);
+      if (payload.byteLength !== length) return;
+      this.handlers.onFileChunk?.({ transferId, offset, eof, data: payload });
       return;
     }
 

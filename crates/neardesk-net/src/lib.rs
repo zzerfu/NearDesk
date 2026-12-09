@@ -2,11 +2,16 @@
 
 mod discovery;
 mod session;
+mod transfer;
 
 pub use discovery::{scan_peers, spawn_responder, DiscoveredPeer, DiscoveryResponder};
 pub use session::{
     advertise, default_audio_source_factory, default_source_factory, AudioSourceFactory,
     HostServer, SessionEvent, SessionOptions, SourceFactory, StreamStats,
+};
+pub use transfer::{
+    default_download_dir, sanitize_relative_path, unique_file_path, ChunkOutcome, FileReceiver,
+    OfferOutcome,
 };
 
 use std::net::UdpSocket;

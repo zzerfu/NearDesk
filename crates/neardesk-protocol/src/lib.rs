@@ -37,6 +37,14 @@ pub const AUDIO_FRAME_MAGIC: u16 = 0x4E41;
 pub const AUDIO_FRAME_HEADER_LEN: usize = 24;
 /// 单包音频载荷上限。
 pub const MAX_AUDIO_FRAME_BYTES: usize = 512 * 1024;
+/// 二进制文件分片帧魔数 `"NF"`。
+pub const FILE_FRAME_MAGIC: u16 = 0x4E46;
+/// 二进制文件分片帧头长度。
+pub const FILE_FRAME_HEADER_LEN: usize = 24;
+/// 单片文件载荷上限（1 MiB）。
+pub const MAX_FILE_CHUNK_BYTES: usize = 1024 * 1024;
+/// 文件分片标志位：该分片为当前文件最后一块。
+pub const FILE_FLAG_EOF: u32 = 1;
 /// 单条发现回包的上限，超过即丢弃。
 pub const DISCOVERY_MAX_DATAGRAM: usize = 1400;
 
@@ -310,6 +318,30 @@ pub enum ControlMessage {
     Pong { ts_ms: u64 },
     /// 主动断开。
     Bye { reason: String },
+    /// 发起文件或目录传输请求。
+    FileOffer {
+        transfer_id: u32,
+        path: String,
+        size: u64,
+        #[serde(default)]
+        is_dir: bool,
+    },
+    /// 接收端同意接收该文件。
+    FileAccept { transfer_id: u32 },
+    /// 接收端确认已落盘字节进度（用于流控）。
+    FileAck {
+        transfer_id: u32,
+        received_bytes: u64,
+    },
+    /// 文件或目录接收完成并落盘。
+    FileComplete {
+        transfer_id: u32,
+        saved_path: String,
+    },
+    /// 文件传输发生错误。
+    FileError { transfer_id: u32, message: String },
+    /// 主动取消文件传输。
+    FileCancel { transfer_id: u32 },
 }
 
 /// 输入事件，坐标一律使用相对被控端屏幕的比例（0.0 ~ 1.0），避免 DPI 差异。
@@ -525,6 +557,88 @@ pub fn check_audio_frame_size(payload_len: usize) -> Result<(), ProtocolError> {
     Ok(())
 }
 
+/// 二进制文件分片帧头。
+///
+/// 布局（大端）：
+///
+/// ```text
+/// 0..2   魔数 0x4E46 ("NF")
+/// 2..4   协议版本 u16
+/// 4..8   transfer_id u32
+/// 8..16  offset u64
+/// 16..20 length u32
+/// 20..24 flags u32（bit0 = EOF）
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileChunkHeader {
+    pub transfer_id: u32,
+    pub offset: u64,
+    pub length: u32,
+    pub flags: u32,
+}
+
+impl FileChunkHeader {
+    pub fn new(transfer_id: u32, offset: u64, length: u32, eof: bool) -> Self {
+        Self {
+            transfer_id,
+            offset,
+            length,
+            flags: if eof { FILE_FLAG_EOF } else { 0 },
+        }
+    }
+
+    pub const fn is_eof(self) -> bool {
+        (self.flags & FILE_FLAG_EOF) != 0
+    }
+
+    pub fn to_bytes(self) -> [u8; FILE_FRAME_HEADER_LEN] {
+        let mut buf = [0u8; FILE_FRAME_HEADER_LEN];
+        buf[0..2].copy_from_slice(&FILE_FRAME_MAGIC.to_be_bytes());
+        buf[2..4].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        buf[4..8].copy_from_slice(&self.transfer_id.to_be_bytes());
+        buf[8..16].copy_from_slice(&self.offset.to_be_bytes());
+        buf[16..20].copy_from_slice(&self.length.to_be_bytes());
+        buf[20..24].copy_from_slice(&self.flags.to_be_bytes());
+        buf
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < FILE_FRAME_HEADER_LEN {
+            return Err(ProtocolError::Truncated);
+        }
+        let magic = u16::from_be_bytes([buf[0], buf[1]]);
+        if magic != FILE_FRAME_MAGIC {
+            return Err(ProtocolError::BadMagic);
+        }
+        let version = u16::from_be_bytes([buf[2], buf[3]]);
+        if version != PROTOCOL_VERSION {
+            return Err(ProtocolError::VersionMismatch {
+                local: PROTOCOL_VERSION,
+                remote: version,
+            });
+        }
+        Ok(Self {
+            transfer_id: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            offset: u64::from_be_bytes([
+                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
+            ]),
+            length: u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            flags: u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        })
+    }
+}
+
+/// 校验文件分片载荷长度是否在允许范围内。
+pub fn check_file_chunk_size(payload_len: usize) -> Result<(), ProtocolError> {
+    if payload_len > MAX_FILE_CHUNK_BYTES {
+        return Err(ProtocolError::Oversized {
+            size: payload_len,
+            limit: MAX_FILE_CHUNK_BYTES,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,5 +840,75 @@ mod tests {
     fn oversized_audio_frame_is_rejected() {
         assert!(check_audio_frame_size(MAX_AUDIO_FRAME_BYTES).is_ok());
         assert!(check_audio_frame_size(MAX_AUDIO_FRAME_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn file_chunk_header_roundtrip() {
+        let header = FileChunkHeader::new(7, 1024 * 1024 * 5, 262_144, true);
+        let bytes = header.to_bytes();
+        assert_eq!(bytes.len(), FILE_FRAME_HEADER_LEN);
+        let parsed = FileChunkHeader::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed, header);
+        assert!(parsed.is_eof());
+    }
+
+    #[test]
+    fn file_chunk_header_rejects_bad_input() {
+        assert!(matches!(
+            FileChunkHeader::from_bytes(&[0u8; 10]),
+            Err(ProtocolError::Truncated)
+        ));
+
+        let mut bad_magic = FileChunkHeader::new(1, 0, 128, false).to_bytes();
+        bad_magic[1] = 0;
+        assert!(matches!(
+            FileChunkHeader::from_bytes(&bad_magic),
+            Err(ProtocolError::BadMagic)
+        ));
+
+        assert!(check_file_chunk_size(MAX_FILE_CHUNK_BYTES).is_ok());
+        assert!(check_file_chunk_size(MAX_FILE_CHUNK_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn file_control_messages_json_roundtrip() {
+        let messages = vec![
+            ControlMessage::FileOffer {
+                transfer_id: 1,
+                path: "docs/readme.txt".into(),
+                size: 4096,
+                is_dir: false,
+            },
+            ControlMessage::FileAccept { transfer_id: 1 },
+            ControlMessage::FileAck {
+                transfer_id: 1,
+                received_bytes: 262_144,
+            },
+            ControlMessage::FileComplete {
+                transfer_id: 1,
+                saved_path: "/tmp/NearDesk/docs/readme.txt".into(),
+            },
+            ControlMessage::FileError {
+                transfer_id: 1,
+                message: "disk full".into(),
+            },
+            ControlMessage::FileCancel { transfer_id: 1 },
+        ];
+        for msg in messages {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
+        }
+
+        let legacy_offer = r#"{"t":"file_offer","transfer_id":3,"path":"a.txt","size":10}"#;
+        let parsed: ControlMessage = serde_json::from_str(legacy_offer).unwrap();
+        assert_eq!(
+            parsed,
+            ControlMessage::FileOffer {
+                transfer_id: 3,
+                path: "a.txt".into(),
+                size: 10,
+                is_dir: false,
+            }
+        );
     }
 }
