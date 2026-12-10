@@ -5,8 +5,8 @@ mod session;
 mod transfer;
 
 pub use discovery::{
-    scan_peers, scan_peers_excluding, usable_physical_nics, DiscoveredPeer, DiscoveryResponder,
-    NicSubnet,
+    scan_peers, scan_peers_excluding, spawn_responder, usable_physical_nics, DiscoveredPeer,
+    DiscoveryResponder, NicSubnet,
 };
 pub use session::{
     advertise, default_audio_source_factory, default_source_factory, AudioSourceFactory,

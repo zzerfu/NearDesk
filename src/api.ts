@@ -49,6 +49,7 @@ export interface PeerView {
   os: string;
   version: string;
   address: string;
+  alt_addresses: string[];
   port: number;
   serving: boolean;
   requires_token: boolean;
@@ -232,6 +233,7 @@ export async function localInfo(): Promise<PeerView> {
     os: "web",
     version: "0.1.0",
     address: "127.0.0.1",
+    alt_addresses: [],
     port: defaultSettings.port,
     serving: false,
     requires_token: false,

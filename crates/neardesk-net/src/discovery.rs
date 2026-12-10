@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
+const DISCOVERY_CANDIDATE_CAPACITY: usize = 256;
+
 /// 扫描到的一台设备（已按设备身份去重并优选主地址）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredPeer {
@@ -35,6 +37,8 @@ pub struct NicSubnet {
     pub ip: Ipv4Addr,
     pub netmask: Ipv4Addr,
     pub broadcast: Option<Ipv4Addr>,
+    /// 系统接口索引，用于把 Socket 真正绑定到指定网卡。
+    pub index: Option<u32>,
 }
 
 impl NicSubnet {
@@ -53,6 +57,64 @@ impl NicSubnet {
             self.broadcast
                 .unwrap_or_else(|| Ipv4Addr::from(u32::from(self.ip) | !mask)),
         )
+    }
+}
+
+fn bind_socket_to_interface(socket: &UdpSocket, nic: &NicSubnet) -> std::io::Result<()> {
+    let Some(index) = nic.index else {
+        return Ok(());
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_UNICAST_IF};
+
+        let interface_index = index.to_be();
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                (&interface_index as *const u32).cast(),
+                std::mem::size_of::<u32>() as i32,
+            )
+        };
+        return if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    ))]
+    {
+        let index = std::num::NonZeroU32::new(index).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "网卡索引不能为 0")
+        })?;
+        socket2::SockRef::from(socket).bind_device_by_index_v4(Some(index))
+    }
+
+    #[cfg(not(any(
+        windows,
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos"
+    )))]
+    {
+        Ok(())
     }
 }
 
@@ -85,13 +147,11 @@ impl Drop for DiscoveryResponder {
 }
 
 /// 启动发现应答器。`peer` 是共享的自身信息，调用方可以在启停被控服务时更新它。
-pub async fn spawn_responder(
-    peer: Arc<RwLock<PeerInfo>>,
-    port: u16,
-) -> Result<DiscoveryResponder> {
+pub async fn spawn_responder(peer: Arc<RwLock<PeerInfo>>, port: u16) -> Result<DiscoveryResponder> {
     let socket = UdpSocket::bind(("0.0.0.0", port))
         .await
         .with_context(|| format!("无法监听发现端口 UDP {port}"))?;
+    let bound_port = socket.local_addr()?.port();
 
     let shutdown = Arc::new(tokio::sync::Notify::new());
     let shutdown_for_task = shutdown.clone();
@@ -132,7 +192,7 @@ pub async fn spawn_responder(
     });
 
     Ok(DiscoveryResponder {
-        port,
+        port: bound_port,
         shutdown,
         task: Some(task),
     })
@@ -165,6 +225,14 @@ async fn scan_peers_on(
             continue;
         };
         let _ = sock.set_broadcast(true);
+        if let Err(err) = bind_socket_to_interface(&sock, nic) {
+            tracing::debug!(
+                error = %err,
+                ip = %nic.ip,
+                interface_index = ?nic.index,
+                "无法绑定发现网卡，退回按本机 IP 路由"
+            );
+        }
         let mut targets = Vec::with_capacity(2);
         if let Some(bcast) = nic.directed_broadcast() {
             targets.push(SocketAddr::new(IpAddr::V4(bcast), port));
@@ -195,7 +263,8 @@ async fn scan_peers_on(
         anyhow::bail!("无法创建任何局域网发现套接字");
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(SocketAddr, PeerInfo)>();
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<(SocketAddr, PeerInfo)>(DISCOVERY_CANDIDATE_CAPACITY);
     let mut recv_tasks = Vec::with_capacity(sockets.len());
 
     // 探测包分散在扫描窗口内发送，避开 Wi-Fi DTIM 省电休眠窗口。
@@ -217,7 +286,9 @@ async fn scan_peers_on(
                     let due = started + wave_delays[next_wave];
                     if Instant::now() >= due {
                         for &target in &targets {
-                            let _ = sock.send_to(neardesk_protocol::DISCOVERY_MAGIC, target).await;
+                            let _ = sock
+                                .send_to(neardesk_protocol::DISCOVERY_MAGIC, target)
+                                .await;
                         }
                         next_wave += 1;
                         continue;
@@ -226,7 +297,7 @@ async fn scan_peers_on(
                     match tokio::time::timeout(wait, sock.recv_from(&mut buf)).await {
                         Ok(Ok((len, addr))) => {
                             if let Ok(info) = decode_discovery_reply(&buf[..len]) {
-                                let _ = tx.send((addr, info));
+                                let _ = tx.try_send((addr, info));
                             }
                         }
                         Ok(Err(_)) => break,
@@ -236,7 +307,7 @@ async fn scan_peers_on(
                     match sock.recv_from(&mut buf).await {
                         Ok((len, addr)) => {
                             if let Ok(info) = decode_discovery_reply(&buf[..len]) {
-                                let _ = tx.send((addr, info));
+                                let _ = tx.try_send((addr, info));
                             }
                         }
                         Err(_) => break,
@@ -423,6 +494,7 @@ pub fn usable_physical_nics() -> Vec<NicSubnet> {
             ip: v4.ip,
             netmask: v4.netmask,
             broadcast: v4.broadcast,
+            index: iface.index,
         };
         if !out.contains(&subnet) {
             out.push(subnet);
@@ -458,6 +530,7 @@ mod tests {
             ip: Ipv4Addr::new(192, 168, 1, 15),
             netmask: Ipv4Addr::new(255, 255, 255, 0),
             broadcast: Some(Ipv4Addr::new(192, 168, 1, 255)),
+            index: None,
         }];
 
         let mut merged = BTreeMap::new();
@@ -466,9 +539,24 @@ mod tests {
         let apipa_addr: SocketAddr = "169.254.10.2:9527".parse().unwrap();
 
         // 模拟 WSL2 虚拟网卡先回包，真实局域网网卡后回包
-        merge_peer(&mut merged, wsl_addr, sample_info("Win-PC", "inst-abc"), &local_nics);
-        merge_peer(&mut merged, lan_addr, sample_info("Win-PC", "inst-abc"), &local_nics);
-        merge_peer(&mut merged, apipa_addr, sample_info("Win-PC", "inst-abc"), &local_nics);
+        merge_peer(
+            &mut merged,
+            wsl_addr,
+            sample_info("Win-PC", "inst-abc"),
+            &local_nics,
+        );
+        merge_peer(
+            &mut merged,
+            lan_addr,
+            sample_info("Win-PC", "inst-abc"),
+            &local_nics,
+        );
+        merge_peer(
+            &mut merged,
+            apipa_addr,
+            sample_info("Win-PC", "inst-abc"),
+            &local_nics,
+        );
 
         assert_eq!(merged.len(), 1, "同一 instance_id 必须合并为一个条目");
         let peer = merged.values().next().unwrap();
@@ -491,14 +579,8 @@ mod tests {
     async fn responder_replies_and_excludes_self_instance() {
         let peer = Arc::new(RwLock::new(sample_info("unit-test", "self-uuid-001")));
 
-        let port = 29528;
-        let responder = match spawn_responder(peer, port).await {
-            Ok(responder) => responder,
-            Err(err) => {
-                eprintln!("跳过发现测试：{err}");
-                return;
-            }
-        };
+        let responder = spawn_responder(peer, 0).await.unwrap();
+        let port = responder.port();
 
         // 不排除自身时可以扫到
         let found = scan_peers_on(port, Duration::from_millis(600), None)
@@ -510,7 +592,9 @@ mod tests {
         let filtered = scan_peers_on(port, Duration::from_millis(300), Some("self-uuid-001"))
             .await
             .unwrap();
-        assert!(!filtered.iter().any(|p| p.info.instance_id == "self-uuid-001"));
+        assert!(!filtered
+            .iter()
+            .any(|p| p.info.instance_id == "self-uuid-001"));
 
         responder_stop(responder);
     }

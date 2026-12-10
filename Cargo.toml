@@ -28,6 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
 if-addrs = "0.13"
+socket2 = { version = "0.6", features = ["all"] }
 tokio-tungstenite = "0.24"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 xcap = "0.9"

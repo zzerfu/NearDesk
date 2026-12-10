@@ -458,7 +458,7 @@ function renderPeers(): void {
         showTokenPrompt(card, peer);
         return;
       }
-      void connectTo(peer.address, peer.port, "", peer.name);
+      void connectTo(connectionAddresses(peer), peer.port, "", peer.name);
     });
 
     card.append(info, action);
@@ -483,7 +483,7 @@ function showTokenPrompt(card: HTMLElement, peer: PeerView): void {
   confirm.textContent = "确认";
 
   const submit = (): void => {
-    void connectTo(peer.address, peer.port, input.value, peer.name);
+    void connectTo(connectionAddresses(peer), peer.port, input.value, peer.name);
   };
   confirm.addEventListener("click", submit);
   input.addEventListener("keydown", (event) => {
@@ -835,7 +835,20 @@ function leaveViewer(): void {
   canvasCtx?.clearRect(0, 0, canvas.width, canvas.height);
 }
 
-async function connectTo(address: string, port: number, token: string, name: string): Promise<void> {
+function connectionAddresses(peer: PeerView): string[] {
+  const candidates = [peer.address, ...(peer.alt_addresses ?? [])]
+    .map((address) => address.trim())
+    .filter((address) => address.length > 0);
+  return Array.from(new Set(candidates));
+}
+
+async function connectTo(addresses: string[], port: number, token: string, name: string): Promise<void> {
+  const address = addresses[0];
+  if (!address) {
+    toast("设备没有可用地址", "error");
+    return;
+  }
+  const fallbackAddresses = addresses.slice(1);
   if (!isTauri) {
     toast("浏览器预览模式无法发起真实连接，请用 npm run tauri dev 启动桌面应用", "error");
     return;
@@ -1089,6 +1102,11 @@ async function connectTo(address: string, port: number, token: string, name: str
   } catch (error) {
     if (stream === client) {
       stream = null;
+    }
+    client.disconnect("尝试备用地址");
+    if (fallbackAddresses.length > 0) {
+      await connectTo(fallbackAddresses, port, token, name);
+      return;
     }
     leaveViewer();
     toast(error instanceof Error ? error.message : String(error), "error");
@@ -1681,7 +1699,7 @@ async function bootstrap(): Promise<void> {
       toast("请填写形如 192.168.1.20:9527 的地址", "error");
       return;
     }
-    void connectTo(parsed.host, parsed.port, dom.inputToken.value.trim(), parsed.host);
+    void connectTo([parsed.host], parsed.port, dom.inputToken.value.trim(), parsed.host);
   });
   dom.playerDockHandle.addEventListener("mouseenter", () => {
     if (activeButtons !== 0) return;
