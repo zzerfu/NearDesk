@@ -197,6 +197,9 @@ pub struct PeerInfo {
     pub serving: bool,
     /// 是否设置了连接密码。
     pub requires_token: bool,
+    /// 实例唯一标识，用于在多网卡环境下合并同一台设备并过滤本机回环。
+    #[serde(default)]
+    pub instance_id: String,
 }
 
 impl PeerInfo {
@@ -209,8 +212,25 @@ impl PeerInfo {
             screen: None,
             serving: false,
             requires_token: false,
+            instance_id: String::new(),
         }
     }
+
+    pub fn with_instance_id(mut self, instance_id: impl Into<String>) -> Self {
+        self.instance_id = instance_id.into();
+        self
+    }
+}
+
+#[derive(Deserialize)]
+struct LegacyPeerInfo {
+    name: String,
+    os: String,
+    version: String,
+    control_port: u16,
+    screen: Option<ScreenInfo>,
+    serving: bool,
+    requires_token: bool,
 }
 
 /// 把 [`PeerInfo`] 打包成发现回包。
@@ -222,12 +242,25 @@ pub fn encode_discovery_reply(info: &PeerInfo) -> Result<Vec<u8>, ProtocolError>
     Ok(out)
 }
 
-/// 解析发现回包。
+/// 解析发现回包（兼容未携带 `instance_id` 的旧版回包）。
 pub fn decode_discovery_reply(buf: &[u8]) -> Result<PeerInfo, ProtocolError> {
     let body = buf
         .strip_prefix(PEER_MAGIC)
         .ok_or(ProtocolError::BadMagic)?;
-    Ok(bincode::deserialize(body)?)
+    if let Ok(info) = bincode::deserialize::<PeerInfo>(body) {
+        return Ok(info);
+    }
+    let legacy: LegacyPeerInfo = bincode::deserialize(body)?;
+    Ok(PeerInfo {
+        name: legacy.name,
+        os: legacy.os,
+        version: legacy.version,
+        control_port: legacy.control_port,
+        screen: legacy.screen,
+        serving: legacy.serving,
+        requires_token: legacy.requires_token,
+        instance_id: String::new(),
+    })
 }
 
 /// 判断一个 UDP 载荷是不是发现请求。
@@ -359,7 +392,7 @@ pub enum InputEvent {
         down: bool,
     },
     Text { content: String },
-    /// 释放所有可能卡住的修饰键与鼠标按键（主控窗口失焦或断连时触发）。
+    /// 释放所有可能卡住的修饰键与鼠标按钮（主控窗口失焦或断连时触发）。
     ReleaseModifiers,
 }
 
@@ -647,7 +680,7 @@ mod tests {
         PeerInfo {
             name: "zzerfu-mbp".into(),
             os: "macos".into(),
-            version: "0.1.0".into(),
+            version: "0.1.5".into(),
             control_port: CONTROL_PORT,
             screen: Some(ScreenInfo {
                 width: 3024,
@@ -658,6 +691,7 @@ mod tests {
             }),
             serving: true,
             requires_token: false,
+            instance_id: "inst-mbp-1".into(),
         }
     }
 
@@ -698,11 +732,36 @@ mod tests {
     }
 
     #[test]
-    fn discovery_roundtrip() {
+    fn discovery_roundtrip_and_legacy_fallback() {
         let peer = sample_peer();
         let datagram = encode_discovery_reply(&peer).unwrap();
         assert!(datagram.len() <= DISCOVERY_MAX_DATAGRAM);
         assert_eq!(decode_discovery_reply(&datagram).unwrap(), peer);
+
+        #[derive(Serialize)]
+        struct LegacyWire {
+            name: String,
+            os: String,
+            version: String,
+            control_port: u16,
+            screen: Option<ScreenInfo>,
+            serving: bool,
+            requires_token: bool,
+        }
+        let legacy_wire = LegacyWire {
+            name: "old-pc".into(),
+            os: "windows".into(),
+            version: "0.1.5".into(),
+            control_port: CONTROL_PORT,
+            screen: None,
+            serving: true,
+            requires_token: false,
+        };
+        let mut legacy_datagram = Vec::from(PEER_MAGIC);
+        legacy_datagram.extend_from_slice(&bincode::serialize(&legacy_wire).unwrap());
+        let decoded = decode_discovery_reply(&legacy_datagram).unwrap();
+        assert_eq!(decoded.name, "old-pc");
+        assert!(decoded.instance_id.is_empty());
     }
 
     #[test]

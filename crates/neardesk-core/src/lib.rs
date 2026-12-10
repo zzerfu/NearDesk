@@ -10,7 +10,7 @@
 
 use anyhow::{anyhow, Result};
 use neardesk_net::{
-    advertise, scan_peers, spawn_responder, DiscoveryResponder, HostServer, SessionEvent,
+    advertise, scan_peers_excluding, spawn_responder, DiscoveryResponder, HostServer, SessionEvent,
     SessionOptions, StreamStats,
 };
 use neardesk_protocol::{
@@ -18,8 +18,9 @@ use neardesk_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -113,12 +114,24 @@ pub struct PeerView {
     pub name: String,
     pub os: String,
     pub version: String,
-    /// 纯 IP，前端拼 `ws://{address}:{port}`。
+    /// 优选局域网 IP，前端拼 `ws://{address}:{port}`。
     pub address: String,
+    /// 同一台设备在其它网卡上的备用 IP。
+    pub alt_addresses: Vec<String>,
     pub port: u16,
     pub serving: bool,
     pub requires_token: bool,
     pub screen: Option<ScreenInfo>,
+}
+
+fn generate_instance_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, seq)
 }
 
 /// 会话编排器。整个应用只创建一个，作为 Tauri 托管的全局状态。
@@ -132,12 +145,14 @@ pub struct Engine {
     events_tx: mpsc::UnboundedSender<SessionEvent>,
     events_rx: AsyncMutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
     name: String,
+    instance_id: String,
 }
 
 impl Engine {
     /// 创建编排器并启动 UDP 发现应答器（失败只记日志，不影响被控功能）。
     pub async fn new(name: String) -> Self {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let instance_id = generate_instance_id();
 
         let peer = PeerInfo {
             name: name.clone(),
@@ -147,6 +162,7 @@ impl Engine {
             screen: None,
             serving: false,
             requires_token: false,
+            instance_id: instance_id.clone(),
         };
 
         let snapshot = HostSnapshot {
@@ -174,6 +190,7 @@ impl Engine {
             events_tx,
             events_rx: AsyncMutex::new(Some(events_rx)),
             name,
+            instance_id,
         }
     }
 
@@ -334,9 +351,9 @@ impl Engine {
         server.send_file_chunk(transfer_id, offset, eof, data).await
     }
 
-    /// 局域网扫描（自动过滤本机回环与本机局域网 IP，防止误连自己形成套娃）。
+    /// 局域网扫描（自动过滤本机实例与本机网卡 IP，按设备 ID 去重并优选主地址）。
     pub async fn scan_peers(&self, timeout: Duration) -> Result<Vec<PeerView>> {
-        let peers = scan_peers(timeout).await?;
+        let peers = scan_peers_excluding(timeout, Some(&self.instance_id)).await?;
         let local_ips = neardesk_net::local_ipv4_addresses();
         let mut views: Vec<PeerView> = peers
             .into_iter()
@@ -349,6 +366,11 @@ impl Engine {
                 os: peer.info.os,
                 version: peer.info.version,
                 address: peer.addr.ip().to_string(),
+                alt_addresses: peer
+                    .alt_addrs
+                    .into_iter()
+                    .map(|addr| addr.ip().to_string())
+                    .collect(),
                 port: peer.info.control_port,
                 serving: peer.info.serving,
                 requires_token: peer.info.requires_token,
@@ -371,6 +393,7 @@ impl Engine {
                 .clone()
                 .or_else(|| neardesk_net::local_ipv4_addresses().into_iter().next())
                 .unwrap_or_else(|| "127.0.0.1".to_string()),
+            alt_addresses: Vec::new(),
             port: snapshot.port,
             serving: snapshot.running,
             requires_token: snapshot.requires_token,
