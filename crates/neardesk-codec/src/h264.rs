@@ -6,7 +6,7 @@
 //!   → `h264_mf`（软件 MFT，兜底老驱动/虚拟机/云主机）→ `libx264`
 //!
 //! 编码输出使用 `-f flv -flush_packets 1` 经 [`FlvTagReader`] 零前瞻拆帧并转换为标准 Annex-B，
-//! 支持分辨率变化自动重建编码器与按需强制生成 IDR 关键帧（PLI）。
+//! 支持分辨率变化自动重建编码器；推流过程中依靠 1 秒固定 GOP 自然恢复关键帧，避免因普通 PLI 反复重启 FFmpeg 导致卡死。
 
 use crate::flv::{FlvTagReader, FlvVideoPacket};
 use crate::yuv;
@@ -21,6 +21,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// 仅当距离上一关键帧超过该冷却时间且显式收到恢复请求（例如静止桌面长时间无 IDR）时，
+/// 才允许通过重建 FFmpeg 进程强制产出关键帧；活跃推流期间依靠 1 秒 GOP 自然出 IDR，避免重启卡死。
+const KEYFRAME_RESTART_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// 支持的 H.264 编码后端类型。
 ///
@@ -316,7 +320,8 @@ fn build_ffmpeg_command(
     bitrate_kbps: u32,
     max_frames: Option<u32>,
 ) -> Command {
-    let gop = (fps.max(1) * 2).clamp(15, 120);
+    // 1 秒固定 GOP：活跃画面下解码器丢帧或窗口切换最多 1 秒内自然自愈，无需杀进程重启 FFmpeg。
+    let gop = fps.clamp(15, 60);
     let bitrate = format!("{bitrate_kbps}k");
     let bufsize = format!("{}k", bitrate_kbps.max(1000));
 
@@ -430,6 +435,13 @@ pub fn scaled_even_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
     (even_w, even_h)
 }
 
+fn should_restart_for_keyframe(emitted_frames: u64, last_keyframe_at: Option<Instant>) -> bool {
+    emitted_frames > 0
+        && last_keyframe_at
+            .map(|t| t.elapsed() >= KEYFRAME_RESTART_COOLDOWN)
+            .unwrap_or(false)
+}
+
 struct EncoderProcess {
     in_w: u32,
     in_h: u32,
@@ -541,7 +553,12 @@ impl EncoderProcess {
             .unwrap_or_default()
     }
 
-    fn take_packet(&mut self, pkt: FlvVideoPacket, fallback_pts_ms: u64, sequence: u32) -> EncodedFrame {
+    fn take_packet(
+        &mut self,
+        pkt: FlvVideoPacket,
+        fallback_pts_ms: u64,
+        sequence: u32,
+    ) -> EncodedFrame {
         self.in_flight = self.in_flight.saturating_sub(1);
         if self.in_flight == 0 {
             self.flush_budget = 0;
@@ -602,17 +619,21 @@ impl FfmpegH264Encoder {
         Some(Self::new(config, resolved))
     }
 
-    fn ensure_process(&mut self, in_w: u32, in_h: u32, force_keyframe: bool) -> Result<&mut EncoderProcess> {
+    fn ensure_process(
+        &mut self,
+        in_w: u32,
+        in_h: u32,
+        force_keyframe: bool,
+    ) -> Result<&mut EncoderProcess> {
         let needs_restart = match self.process.as_ref() {
             None => true,
             Some(proc) => {
                 if proc.in_w != in_w || proc.in_h != in_h {
                     true
-                } else if force_keyframe && proc.emitted_frames > 0 {
-                    // 刚发过关键帧的 1500ms 内忽略重复 PLI，避免握手/弱网时反复杀掉并重启编码器。
-                    proc.last_keyframe_at
-                        .map(|t| t.elapsed() >= Duration::from_millis(1500))
-                        .unwrap_or(true)
+                } else if force_keyframe {
+                    // 活跃推流期间 1 秒 GOP 会自然刷新 IDR；仅当超过 5 秒未产出关键帧时才重建进程兜底，
+                    // 彻底避免窗口缩放或轻微抖动触发 PLI 时反复杀掉并重启 FFmpeg 引发数百毫秒卡顿。
+                    should_restart_for_keyframe(proc.emitted_frames, proc.last_keyframe_at)
                 } else {
                     false
                 }
@@ -696,7 +717,11 @@ impl VideoEncoder for FfmpegH264Encoder {
         Ok(out)
     }
 
-    fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+    fn encode(
+        &mut self,
+        frame: &RawFrame,
+        force_keyframe: bool,
+    ) -> Result<Option<EncodedFrame>> {
         let already_emitted = self
             .process
             .as_ref()
@@ -824,7 +849,9 @@ impl VideoEncoder for FfmpegH264Encoder {
             match proc.rx.try_recv() {
                 Ok(item) => Ok(item),
                 Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
-                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(mpsc::RecvTimeoutError::Disconnected)
+                }
             }
         } else {
             proc.rx.recv_timeout(Duration::from_millis(16))
@@ -932,6 +959,17 @@ mod tests {
     }
 
     #[test]
+    fn keyframe_request_avoids_restarting_during_active_stream() {
+        assert!(!should_restart_for_keyframe(0, None));
+        assert!(!should_restart_for_keyframe(10, None));
+        assert!(!should_restart_for_keyframe(60, Some(Instant::now())));
+        assert!(should_restart_for_keyframe(
+            60,
+            Some(Instant::now() - Duration::from_secs(6))
+        ));
+    }
+
+    #[test]
     fn build_ffmpeg_command_sets_low_latency_flags() {
         let cmd = build_ffmpeg_command(
             Path::new("ffmpeg"),
@@ -953,6 +991,7 @@ mod tests {
             ("-profile:v", "high"),
             ("-colorspace", "bt709"),
             ("-color_trc", "iec61966-2-1"),
+            ("-g", "30"),
             ("-muxdelay", "0"),
             ("-muxpreload", "0"),
         ] {
@@ -1003,5 +1042,10 @@ mod tests {
             scaled_args.get(size_pos + 1).map(String::as_str),
             Some("2560x1440")
         );
+        let gop_pos = scaled_args
+            .iter()
+            .position(|a| a == "-g")
+            .expect("-g");
+        assert_eq!(scaled_args.get(gop_pos + 1).map(String::as_str), Some("60"));
     }
 }

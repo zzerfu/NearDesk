@@ -10,7 +10,8 @@
 //!         统计: Stats / Ping / Pong               (JSON 文本帧)
 //! ```
 //!
-//! 同一时刻只服务一个主控端：被占用时后来的连接会收到 `Reject{Busy}`。
+//! 同一时刻只服务一个主控端：被占用时后来的连接会收到 `Reject{Busy}`；
+//! 若旧会话因 Wi-Fi 掉线处于半开僵死状态（超过 5 秒无任何来包），允许新连接抢占接管。
 //! 采集与编码跑在独立的阻塞线程上，避免拖慢 tokio 运行时。
 
 use crate::transfer::{default_download_dir, ChunkOutcome, FileReceiver, OfferOutcome};
@@ -29,15 +30,25 @@ use neardesk_protocol::{
     FILE_FRAME_HEADER_LEN, FILE_FRAME_MAGIC, FRAME_HEADER_LEN, PROTOCOL_VERSION,
 };
 use serde::Serialize;
+use socket2::{SockRef, TcpKeepalive};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+
+/// 主控端心跳（3 秒一次）超过此时间无任何入站消息则判定断线。
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+/// 旧会话超过此时间无任何入站消息时，允许新连接抢占接管，避免半开连接把被控端锁死在 Busy。
+const STALE_PREEMPT_MS: u64 = 5_000;
+/// WebSocket 单次发送超时，防止半开链路永久阻塞发送任务。
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 局域网高码率推流 TCP 收发缓冲区大小（2 MiB）。
+const TCP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// 采集源工厂。默认用真实屏幕，测试可替换成 [`neardesk_capture::MockFrameSource`]。
 pub type SourceFactory =
@@ -172,6 +183,11 @@ struct ActiveOutbox {
     file_tx: mpsc::Sender<Message>,
 }
 
+struct ActiveSessionHandle {
+    last_activity_ms: Arc<AtomicU64>,
+    cancel: Arc<Notify>,
+}
+
 /// 运行中的被控端服务。
 pub struct HostServer {
     addr: SocketAddr,
@@ -183,7 +199,10 @@ pub struct HostServer {
 
 impl HostServer {
     /// 绑定端口并开始接受连接；立即返回，不阻塞调用方。
-    pub async fn start(opts: SessionOptions, events: mpsc::UnboundedSender<SessionEvent>) -> Result<Self> {
+    pub async fn start(
+        opts: SessionOptions,
+        events: mpsc::UnboundedSender<SessionEvent>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", opts.port))
             .await
             .with_context(|| format!("控制端口 TCP {} 无法监听，可能已被占用", opts.port))?;
@@ -193,6 +212,8 @@ impl HostServer {
         let stats = Arc::new(Mutex::new(StreamStats::default()));
         let outbox = Arc::new(Mutex::new(None));
         let busy = Arc::new(AtomicBool::new(false));
+        let active_session = Arc::new(Mutex::new(None));
+        let server_started = Instant::now();
 
         let task = tokio::spawn(accept_loop(
             listener,
@@ -202,6 +223,8 @@ impl HostServer {
             stats.clone(),
             outbox.clone(),
             busy,
+            active_session,
+            server_started,
         ));
 
         Ok(Self {
@@ -260,7 +283,10 @@ impl HostServer {
     }
 
     pub fn snapshot(&self) -> StreamStats {
-        *self.stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        *self
+            .stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 通知服务退出；已建立的会话会随连接关闭而结束。
@@ -289,6 +315,27 @@ impl Drop for HostServer {
     }
 }
 
+fn elapsed_ms(origin: Instant) -> u64 {
+    origin.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// 配置 TCP 套接字：关闭 Nagle、开启 TCP Keepalive 并增大收发缓冲区。
+fn configure_tcp_stream(stream: &TcpStream) {
+    // 禁用 Nagle 算法，消除高频鼠标指令与心跳包的 40~200ms 延迟抖动。
+    let _ = stream.set_nodelay(true);
+
+    let sock = SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2));
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+    let _ = sock.set_send_buffer_size(TCP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(TCP_SOCKET_BUFFER_BYTES);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: TcpListener,
     opts: SessionOptions,
@@ -297,6 +344,8 @@ async fn accept_loop(
     stats: Arc<Mutex<StreamStats>>,
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     busy: Arc<AtomicBool>,
+    active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+    server_started: Instant,
 ) {
     while !shutdown.load(Ordering::SeqCst) {
         let accepted = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await;
@@ -310,22 +359,74 @@ async fn accept_loop(
             Err(_) => continue,
         };
 
-        // 禁用 Nagle 算法，消除高频鼠标指令与心跳包的 40~200ms 延迟抖动。
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
 
         if busy.swap(true, Ordering::SeqCst) {
-            tokio::spawn(reject_connection(stream, RejectReason::Busy));
-            continue;
+            // 若旧连接超过 STALE_PREEMPT_MS 无任何入站包（如 Wi-Fi 掉线半开），主动断开并让位。
+            let stale_cancel = {
+                let guard = active_session
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                guard.as_ref().and_then(|handle| {
+                    let now_ms = elapsed_ms(server_started);
+                    let last_ms = handle.last_activity_ms.load(Ordering::Relaxed);
+                    (now_ms.saturating_sub(last_ms) >= STALE_PREEMPT_MS)
+                        .then(|| handle.cancel.clone())
+                })
+            };
+
+            let mut claimed = false;
+            if let Some(cancel) = stale_cancel {
+                tracing::info!(%peer, "检测到旧连接疑似僵死，尝试抢占释放会话槽位");
+                cancel.notify_waiters();
+                let wait_until = Instant::now() + Duration::from_millis(600);
+                while Instant::now() < wait_until {
+                    if busy
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        claimed = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+
+            if !claimed {
+                tokio::spawn(reject_connection(stream, RejectReason::Busy));
+                continue;
+            }
         }
+
+        let last_activity_ms = Arc::new(AtomicU64::new(elapsed_ms(server_started)));
+        let session_cancel = Arc::new(Notify::new());
+        *active_session.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveSessionHandle {
+            last_activity_ms: last_activity_ms.clone(),
+            cancel: session_cancel.clone(),
+        });
 
         let opts = opts.clone();
         let events = events.clone();
         let stats = stats.clone();
         let outbox = outbox.clone();
         let busy = busy.clone();
+        let active_session = active_session.clone();
         let server_shutdown = shutdown.clone();
         tokio::spawn(async move {
-            handle_client(stream, peer, opts, events, stats, outbox, server_shutdown).await;
+            handle_client(
+                stream,
+                peer,
+                opts,
+                events,
+                stats,
+                outbox,
+                server_shutdown,
+                server_started,
+                last_activity_ms,
+                session_cancel,
+            )
+            .await;
+            *active_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
             busy.store(false, Ordering::SeqCst);
         });
     }
@@ -378,14 +479,16 @@ impl FlowControl {
             self.notify_all();
             return;
         }
-        let updated = self.acked_seq.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            let diff = seq.wrapping_sub(cur);
-            if diff > 0 && diff < u32::MAX / 2 {
-                Some(seq)
-            } else {
-                None
-            }
-        });
+        let updated = self
+            .acked_seq
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let diff = seq.wrapping_sub(cur);
+                if diff > 0 && diff < u32::MAX / 2 {
+                    Some(seq)
+                } else {
+                    None
+                }
+            });
         if updated.is_ok() {
             self.notify_all();
         }
@@ -440,6 +543,7 @@ impl FlowControl {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_client(
     stream: TcpStream,
     peer: SocketAddr,
@@ -448,8 +552,24 @@ async fn handle_client(
     stats: Arc<Mutex<StreamStats>>,
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     server_shutdown: Arc<AtomicBool>,
+    server_started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+    session_cancel: Arc<Notify>,
 ) {
-    match run_session(stream, peer, opts, events.clone(), stats, outbox, server_shutdown).await {
+    match run_session(
+        stream,
+        peer,
+        opts,
+        events.clone(),
+        stats,
+        outbox,
+        server_shutdown,
+        server_started,
+        last_activity_ms,
+        session_cancel,
+    )
+    .await
+    {
         Ok(reason) => {
             let _ = events.send(SessionEvent::ClientDisconnected { reason });
         }
@@ -462,6 +582,7 @@ async fn handle_client(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     stream: TcpStream,
     peer: SocketAddr,
@@ -470,6 +591,9 @@ async fn run_session(
     stats: Arc<Mutex<StreamStats>>,
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     server_shutdown: Arc<AtomicBool>,
+    server_started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+    session_cancel: Arc<Notify>,
 ) -> Result<String> {
     let ws = tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::accept_async(stream))
         .await
@@ -482,6 +606,7 @@ async fn run_session(
         Some(hello) => hello,
         None => return Ok("对端在握手阶段断开".to_string()),
     };
+    last_activity_ms.store(elapsed_ms(server_started), Ordering::Relaxed);
 
     let (version, client, token, client_codecs, client_audio) = match hello {
         ControlMessage::Hello {
@@ -499,7 +624,9 @@ async fn run_session(
 
     if version != PROTOCOL_VERSION {
         send_reject(&mut sink, RejectReason::VersionMismatch).await;
-        return Ok(format!("协议版本不一致（对端 v{version}，本机 v{PROTOCOL_VERSION}）"));
+        return Ok(format!(
+            "协议版本不一致（对端 v{version}，本机 v{PROTOCOL_VERSION}）"
+        ));
     }
 
     if !opts.token.is_empty() && token != opts.token {
@@ -633,6 +760,8 @@ async fn run_session(
         flow.clone(),
         events.clone(),
         opts.receive_dir,
+        server_started,
+        last_activity_ms,
     ));
 
     let audio_handle = if let Some(src) = audio_source {
@@ -670,7 +799,7 @@ async fn run_session(
         shutdown.clone(),
     ));
 
-    // 任一方向结束、采集线程异常退出、或者被控端停止服务，会话即结束。
+    // 任一方向结束、采集线程异常退出、旧会话被抢占、或者被控端停止服务，会话即结束。
     let mut stop_poll = tokio::time::interval(Duration::from_millis(300));
     stop_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let reason = tokio::select! {
@@ -679,6 +808,7 @@ async fn run_session(
         capture_reason = &mut capture_done_rx => {
             capture_reason.unwrap_or_else(|_| "画面采集线程已停止".to_string())
         }
+        _ = session_cancel.notified() => "被新连接接管（旧连接无响应）".to_string(),
         _ = async {
             loop {
                 stop_poll.tick().await;
@@ -707,7 +837,9 @@ async fn run_session(
     }
     drop(capture);
     drop(input);
-    *stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = StreamStats {
+    *stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = StreamStats {
         screen_width: screen.width,
         screen_height: screen.height,
         ..Default::default()
@@ -718,7 +850,8 @@ async fn run_session(
 
 async fn read_hello<S>(incoming: &mut S) -> Result<Option<ControlMessage>>
 where
-    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -786,8 +919,10 @@ async fn writer_loop(
                 }
             },
         };
-        if sink.send(message).await.is_err() {
-            return "网络发送失败".to_string();
+        match tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(message)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => return "网络发送失败".to_string(),
+            Err(_) => return "网络发送超时，连接可能已中断".to_string(),
         }
     }
     let _ = sink.close().await;
@@ -810,17 +945,21 @@ async fn reader_loop(
     flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
     receive_dir: PathBuf,
+    server_started: Instant,
+    last_activity_ms: Arc<AtomicU64>,
 ) -> String {
-    // 主控端每 3 秒发一次 Ping；45 秒收不到任何消息就认为对方已经掉线。
-    let idle_timeout = Duration::from_secs(45);
+    // 主控端每 3 秒发一次 Ping；12 秒收不到任何消息即判定掉线，避免长时间占死会话槽位。
     let mut file_receiver = FileReceiver::new(receive_dir);
     loop {
-        let next = tokio::time::timeout(idle_timeout, incoming.next()).await;
+        let next = tokio::time::timeout(SESSION_IDLE_TIMEOUT, incoming.next()).await;
         let message = match next {
             Err(_) => return "心跳超时，主控端可能已离线".to_string(),
             Ok(None) => return "主控端已断开".to_string(),
             Ok(Some(Err(err))) => return format!("连接异常：{err}"),
-            Ok(Some(Ok(message))) => message,
+            Ok(Some(Ok(message))) => {
+                last_activity_ms.store(elapsed_ms(server_started), Ordering::Relaxed);
+                message
+            }
         };
 
         match message {
@@ -1046,6 +1185,46 @@ impl Drop for CaptureExitGuard {
     }
 }
 
+/// Windows 采集会话期间将系统定时器精度提升至 1ms，避免默认 15.6ms 粒度导致 sleep 过睡掉帧。
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        Self(unsafe { timeBeginPeriod(1) } == 0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(period: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct HighResTimerGuard;
+
+#[cfg(not(windows))]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        Self
+    }
+}
+
 fn dispatch_encoded_frame(
     packet: EncodedFrame,
     video_tx: &mpsc::Sender<Message>,
@@ -1162,16 +1341,19 @@ fn spawn_capture(
     capture_done_tx: oneshot::Sender<String>,
 ) -> std::thread::JoinHandle<()> {
     let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+    // 预留 2ms 相位容差：DXGI / ScreenCaptureKit 流式采集自带 VSync 节拍，
+    // 避免采集线程再做二次 sleep 与显示器刷新相位拍频导致 60fps 掉到 40+ fps。
+    let pace_floor = frame_budget.saturating_sub(Duration::from_millis(2));
     let max_in_flight = if encoder.format() == VideoFormat::H264 { 12 } else { 3 };
 
     std::thread::Builder::new()
         .name("neardesk-capture".into())
         .spawn(move || {
+            let _timer_guard = HighResTimerGuard::acquire();
             let mut exit_guard = CaptureExitGuard {
                 tx: Some(capture_done_tx),
                 reason: "画面采集已停止".to_string(),
             };
-            let mut next_tick = Instant::now();
             let mut last_sent_seq = 0u32;
             let mut last_sent_at = Instant::now();
             let mut last_frame: Option<RawFrame> = None;
@@ -1184,13 +1366,12 @@ fn spawn_capture(
                     &shutdown,
                     &keyframe_request,
                     Duration::from_millis(250),
-                ) {
-                    next_tick = Instant::now();
-                    if shutdown.load(Ordering::SeqCst) {
-                        break;
-                    }
+                ) && shutdown.load(Ordering::SeqCst)
+                {
+                    break;
                 }
 
+                let iter_start = Instant::now();
                 let force_keyframe = keyframe_request.swap(false, Ordering::SeqCst);
 
                 match source.next_frame() {
@@ -1263,13 +1444,14 @@ fn spawn_capture(
                     }
                 }
 
-                next_tick += frame_budget;
-                let now = Instant::now();
-                if next_tick > now {
-                    std::thread::sleep(next_tick - now);
-                } else {
-                    // 采集慢于目标帧率时不要追帧，否则会让画面呈现不规律的抖动。
-                    next_tick = now;
+                // 仅当采集源未阻塞（如 MockFrameSource 或无节流轮询）且明显快于目标帧间隔时补齐睡眠；
+                // 剩余不足 1ms 时不再 sleep，防止 OS 调度器过睡。
+                let elapsed = iter_start.elapsed();
+                if elapsed < pace_floor {
+                    let sleep_for = frame_budget.saturating_sub(elapsed);
+                    if sleep_for > Duration::from_millis(1) {
+                        std::thread::sleep(sleep_for);
+                    }
                 }
             }
         })
@@ -1316,7 +1498,9 @@ async fn stats_loop(
             screen_height: screen.height,
         };
 
-        *stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
+        *stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot;
         let _ = events.send(SessionEvent::Stats { stats: snapshot });
 
         let message = ControlMessage::Stats {
@@ -1363,6 +1547,7 @@ mod session_tests {
             port: 0,
             source_factory: factory,
             allow_input: false,
+            enable_audio: false,
             ..Default::default()
         }
     }

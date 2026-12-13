@@ -3,9 +3,10 @@
  *
  * 协议见 crates/neardesk-protocol：
  * - 文本帧：JSON 控制消息（握手 / 输入 / 心跳 / 统计）
- * - 二进制帧：28 字节头 + H.264 (Annex-B) 或 JPEG 载荷
+ * - 二进制帧：28 字节头 + H.264 (Annex-B) 或 JPEG 载荷；24 字节头 + PCM 音频或文件分片
  *
  * H.264 帧直接交由 WebCodecs `VideoDecoder` 硬解，JPEG 帧走 `createImageBitmap`。
+ * 已建立的会话遇到短暂网络波动时自动按指数退避重连（500ms / 1.5s / 3s），无需立刻踢回大厅。
  */
 
 import { H264WebCodecsDecoder, supportsWebCodecsH264 } from "./h264";
@@ -23,6 +24,15 @@ const FORMAT_H264 = 2;
 const AUDIO_FORMAT_PCM_S16LE = 1;
 const HANDSHAKE_TIMEOUT_MS = 6000;
 const PING_INTERVAL_MS = 3000;
+const CLIENT_IDLE_TIMEOUT_MS = 10_000;
+const RECONNECT_DELAYS_MS = [500, 1500, 3000];
+
+const NON_RETRYABLE_REJECTS = new Set([
+  "bad_token",
+  "version_mismatch",
+  "shutting_down",
+  "unavailable",
+]);
 
 export interface AudioStreamInfo {
   format: string;
@@ -87,6 +97,8 @@ export interface StreamHandlers {
   onFileChunk?: (chunk: IncomingFileChunk) => void;
   onStats?: (stats: WireStats) => void;
   onLatency?: (ms: number) => void;
+  onReconnecting?: (attempt: number, maxAttempts: number, reason: string) => void;
+  onReconnected?: () => void;
   onClosed?: (reason: string) => void;
 }
 
@@ -110,7 +122,18 @@ export class StreamClient {
   private h264Decoder: H264WebCodecsDecoder | null = null;
   private pingTimer: number | null = null;
   private handshakeTimer: number | null = null;
+  private reconnectTimer: number | null = null;
   private pendingConnect: { resolve: () => void; reject: (error: Error) => void } | null = null;
+  private savedParams: {
+    url: string;
+    token: string;
+    clientName: string;
+    codecs: string[];
+  } | null = null;
+  private hasEstablished = false;
+  private manualDisconnect = false;
+  private reconnectAttempt = 0;
+  private lastActivityAt = 0;
   private closed = false;
 
   constructor(handlers: StreamHandlers) {
@@ -120,64 +143,78 @@ export class StreamClient {
   /** 建立连接并在收到 Welcome 后 resolve。 */
   async connect(url: string, token: string, clientName: string): Promise<void> {
     this.closed = false;
+    this.manualDisconnect = false;
+    this.hasEstablished = false;
+    this.reconnectAttempt = 0;
     const canH264 = await supportsWebCodecsH264();
     const codecs = canH264 ? ["h264", "jpeg"] : ["jpeg"];
+    this.savedParams = { url, token, clientName, codecs };
 
     return new Promise<void>((resolve, reject) => {
       this.pendingConnect = { resolve, reject };
-
-      let socket: WebSocket;
-      try {
-        socket = new WebSocket(url);
-      } catch (error) {
-        this.pendingConnect = null;
-        reject(new Error(`无法创建 WebSocket：${String(error)}`));
-        return;
-      }
-      socket.binaryType = "arraybuffer";
-      this.socket = socket;
-
-      this.handshakeTimer = window.setTimeout(() => {
-        this.closed = true;
-        this.fail(new Error("连接超时，对方没有响应握手"), false);
-      }, HANDSHAKE_TIMEOUT_MS);
-
-      socket.onopen = () => {
-        socket.send(
-          JSON.stringify({
-            t: "hello",
-            version: PROTOCOL_VERSION,
-            client: clientName,
-            token,
-            codecs,
-            audio: true,
-          }),
-        );
-      };
-
-      socket.onmessage = (event) => {
-        if (typeof event.data === "string") {
-          this.handleText(event.data);
-        } else if (event.data instanceof ArrayBuffer) {
-          this.handleBinaryFrame(event.data);
-        }
-      };
-
-      socket.onerror = () => {
-        const wasConnecting = this.pendingConnect !== null;
-        if (wasConnecting) {
-          this.closed = true;
-        }
-        this.fail(
-          new Error("网络连接异常，请确认对方开启了被控服务且防火墙已放行"),
-          !wasConnecting,
-        );
-      };
-
-      socket.onclose = (event) => {
-        this.handleClose(event.reason || "连接已关闭");
-      };
+      this.openSocket();
     });
+  }
+
+  private openSocket(): void {
+    const params = this.savedParams;
+    if (!params || this.closed || this.manualDisconnect) return;
+
+    this.cleanupTransport();
+
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(params.url);
+    } catch (error) {
+      this.handleTransportDrop(`无法创建 WebSocket：${String(error)}`, false);
+      return;
+    }
+    socket.binaryType = "arraybuffer";
+    this.socket = socket;
+    this.lastActivityAt = Date.now();
+
+    this.handshakeTimer = window.setTimeout(() => {
+      if (this.socket !== socket) return;
+      this.handleTransportDrop("连接超时，对方没有响应握手", this.hasEstablished);
+    }, HANDSHAKE_TIMEOUT_MS);
+
+    socket.onopen = () => {
+      if (this.socket !== socket) return;
+      this.lastActivityAt = Date.now();
+      socket.send(
+        JSON.stringify({
+          t: "hello",
+          version: PROTOCOL_VERSION,
+          client: params.clientName,
+          token: params.token,
+          codecs: params.codecs,
+          audio: true,
+        }),
+      );
+    };
+
+    socket.onmessage = (event) => {
+      if (this.socket !== socket) return;
+      this.lastActivityAt = Date.now();
+      if (typeof event.data === "string") {
+        this.handleText(event.data);
+      } else if (event.data instanceof ArrayBuffer) {
+        this.handleBinaryFrame(event.data);
+      }
+    };
+
+    socket.onerror = () => {
+      if (this.socket !== socket) return;
+      this.handleTransportDrop(
+        "网络连接异常，请确认对方开启了被控服务且防火墙已放行",
+        this.hasEstablished,
+      );
+    };
+
+    socket.onclose = (event) => {
+      if (this.socket !== socket) return;
+      this.handleTransportDrop(event.reason || "连接已关闭", this.hasEstablished);
+    };
   }
 
   get connected(): boolean {
@@ -240,13 +277,18 @@ export class StreamClient {
   }
 
   disconnect(reason = "用户主动断开"): void {
+    this.manualDisconnect = true;
+    this.clearReconnectTimer();
     if (this.socket?.readyState === WebSocket.OPEN) {
       this.releaseModifiers();
       this.sendJson({ t: "bye", reason });
-      this.socket.close();
     }
-    this.fail(new Error(reason), false);
-    this.handleClose(reason);
+    const pending = this.pendingConnect;
+    this.pendingConnect = null;
+    if (pending) {
+      pending.reject(new Error(reason));
+    }
+    this.terminate(reason, false);
   }
 
   private sendJson(payload: Record<string, unknown>): void {
@@ -268,13 +310,20 @@ export class StreamClient {
           window.clearTimeout(this.handshakeTimer);
           this.handshakeTimer = null;
         }
+        const wasReconnecting = this.hasEstablished && this.reconnectAttempt > 0;
+        this.hasEstablished = true;
+        this.reconnectAttempt = 0;
+        this.lastActivityAt = Date.now();
+
         const format = String(message.format ?? "jpeg");
         const encoder = String(message.encoder ?? format);
         if (format === "h264") {
           this.initH264Decoder();
         }
-        this.pendingConnect?.resolve();
+        const pending = this.pendingConnect;
         this.pendingConnect = null;
+        pending?.resolve();
+
         this.startPing();
         this.handlers.onWelcome?.({
           host: String(message.host ?? "未知设备"),
@@ -287,16 +336,17 @@ export class StreamClient {
           encoder,
           audio: (message.audio as AudioStreamInfo | null | undefined) ?? null,
         });
+        if (wasReconnecting) {
+          this.handlers.onReconnected?.();
+        }
         break;
       }
       case "reject": {
         const reason = String(message.reason ?? "unknown");
         const text = rejectText(reason);
-        const wasConnecting = this.pendingConnect !== null;
-        if (wasConnecting) {
-          this.closed = true;
-        }
-        this.fail(new Error(text), !wasConnecting);
+        // 已连接后的自动重连阶段若撞上 busy（旧半开连接尚未释放），允许继续按退避重试。
+        const retryable = this.hasEstablished && !NON_RETRYABLE_REJECTS.has(reason);
+        this.handleTransportDrop(text, retryable);
         break;
       }
       case "stats": {
@@ -317,7 +367,8 @@ export class StreamClient {
         break;
       }
       case "bye": {
-        this.handleClose(String(message.reason ?? "对方主动断开"));
+        // 被控端明确下发 Bye（例如停止服务或主动断开），直接结束会话不再重连。
+        this.terminate(String(message.reason ?? "对方主动断开"), true);
         break;
       }
       case "file_offer":
@@ -368,6 +419,12 @@ export class StreamClient {
   private startPing(): void {
     if (this.pingTimer !== null) return;
     this.pingTimer = window.setInterval(() => {
+      if (this.socket?.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - this.lastActivityAt > CLIENT_IDLE_TIMEOUT_MS) {
+        // 超过 10 秒未收到任何视频帧、统计或 Pong，判定为半开死连接并触发自动重连。
+        this.handleTransportDrop("连接响应超时，正在尝试重新连接", true);
+        return;
+      }
       this.sendJson({ t: "ping", ts_ms: Date.now() });
     }, PING_INTERVAL_MS);
     this.sendJson({ t: "ping", ts_ms: Date.now() });
@@ -461,28 +518,66 @@ export class StreamClient {
     }
   }
 
-  private fail(error: Error, notify = true): void {
-    const pending = this.pendingConnect;
-    this.pendingConnect = null;
-    if (pending) pending.reject(error);
-    else if (notify) this.handlers.onClosed?.(error.message);
-    this.cleanupResources();
-    try {
-      this.socket?.close();
-    } catch {
-      /* 已经关闭 */
+  private handleTransportDrop(reason: string, allowReconnect: boolean): void {
+    if (this.closed) return;
+
+    // 首次建连阶段失败直接 reject，交由上层切换备用 IP 或弹窗提示。
+    if (this.pendingConnect) {
+      const pending = this.pendingConnect;
+      this.pendingConnect = null;
+      this.closed = true;
+      this.cleanupTransport();
+      pending.reject(new Error(reason));
+      return;
     }
-    this.socket = null;
+
+    if (
+      allowReconnect &&
+      this.hasEstablished &&
+      !this.manualDisconnect &&
+      this.savedParams &&
+      this.reconnectAttempt < RECONNECT_DELAYS_MS.length
+    ) {
+      this.scheduleReconnect(reason);
+      return;
+    }
+
+    this.terminate(reason, true);
   }
 
-  private handleClose(reason: string): void {
+  private scheduleReconnect(reason: string): void {
+    this.cleanupTransport();
+    if (this.reconnectTimer !== null) return;
+
+    const delay = RECONNECT_DELAYS_MS[this.reconnectAttempt];
+    this.reconnectAttempt += 1;
+    this.handlers.onReconnecting?.(this.reconnectAttempt, RECONNECT_DELAYS_MS.length, reason);
+
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.closed || this.manualDisconnect) return;
+      this.openSocket();
+    }, delay);
+  }
+
+  private terminate(reason: string, notify: boolean): void {
     if (this.closed) return;
     this.closed = true;
-    this.cleanupResources();
-    this.handlers.onClosed?.(reason);
+    this.clearReconnectTimer();
+    this.cleanupTransport();
+    if (notify) {
+      this.handlers.onClosed?.(reason);
+    }
   }
 
-  private cleanupResources(): void {
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private cleanupTransport(): void {
     if (this.pingTimer !== null) {
       window.clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -490,6 +585,19 @@ export class StreamClient {
     if (this.handshakeTimer !== null) {
       window.clearTimeout(this.handshakeTimer);
       this.handshakeTimer = null;
+    }
+    const oldSocket = this.socket;
+    this.socket = null;
+    if (oldSocket) {
+      oldSocket.onopen = null;
+      oldSocket.onmessage = null;
+      oldSocket.onerror = null;
+      oldSocket.onclose = null;
+      try {
+        oldSocket.close();
+      } catch {
+        /* 已经关闭 */
+      }
     }
     this.pendingJpegFrame = null;
     this.h264Decoder?.close();
