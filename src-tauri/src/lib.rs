@@ -4,9 +4,13 @@
 //! 真正的远程控制逻辑（握手、推流、注入）都在 `neardesk-*` crates 里。
 
 mod commands;
+mod screensaver;
 mod settings;
 
+use neardesk_core::net::SessionEvent;
 use neardesk_core::{default_download_dir, Engine, FileReceiver};
+use screensaver::ScreensaverController;
+use settings::Settings;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 
@@ -14,6 +18,7 @@ use tauri::{Emitter, Manager};
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub viewer_receiver: Mutex<FileReceiver>,
+    pub screensaver: Arc<ScreensaverController>,
 }
 
 fn init_tracing() {
@@ -38,6 +43,8 @@ fn build_macos_menu<R: tauri::Runtime>(
 
     let about = AboutMetadataBuilder::new()
         .name(Some("NearDesk"))
+        .version(Some(app.package_info().version.to_string()))
+        .short_version(app.config().bundle.macos.bundle_version.clone())
         .authors(Some(vec!["zzerfu".to_string()]))
         .credits(Some("局域网直连、零云端中转的双向远程控制工具"))
         .copyright(Some("© 2026 zzerfu · MIT License"))
@@ -97,11 +104,24 @@ pub fn run() {
 
     let engine = tauri::async_runtime::block_on(Engine::new(neardesk_core::system_name()));
     let engine = Arc::new(engine);
+    let screensaver = ScreensaverController::new(false, 180);
 
     tauri::Builder::default()
         .manage(AppState {
             engine: engine.clone(),
             viewer_receiver: Mutex::new(FileReceiver::new(default_download_dir())),
+            screensaver: screensaver.clone(),
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                )
+            {
+                let app = window.app_handle();
+                app.state::<AppState>().screensaver.on_host_stopped(app);
+            }
         })
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -114,11 +134,29 @@ pub fn run() {
                     rx.set_root(downloads.join("NearDesk"));
                 }
             }
+            let saved = Settings::load(app.handle());
+            screensaver.update_config(
+                app.handle(),
+                saved.screensaver_enabled,
+                saved.screensaver_timeout_secs,
+            );
+            screensaver.start_watchdog(app.handle().clone());
+
             let handle = app.handle().clone();
             let engine = engine.clone();
-            // 会话事件泵：把 Rust 侧的连接 / 统计 / 错误推给前端。
+            let screensaver_ev = screensaver.clone();
+            // 会话事件泵：把 Rust 侧的连接 / 统计 / 错误推给前端，并驱动被控端屏保状态。
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = engine.next_event().await {
+                    match &event {
+                        SessionEvent::ClientConnected { .. } => {
+                            screensaver_ev.on_client_connected();
+                        }
+                        SessionEvent::ClientDisconnected { .. } => {
+                            screensaver_ev.on_client_disconnected(&handle);
+                        }
+                        _ => {}
+                    }
                     let _ = handle.emit("neardesk-session", &event);
                 }
             });
@@ -130,6 +168,7 @@ pub fn run() {
             commands::scan_peers,
             commands::start_host,
             commands::stop_host,
+            commands::disconnect_host_client,
             commands::host_status,
             commands::list_displays,
             commands::load_settings,

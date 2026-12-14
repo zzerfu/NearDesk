@@ -186,6 +186,7 @@ struct ActiveOutbox {
 struct ActiveSessionHandle {
     last_activity_ms: Arc<AtomicU64>,
     cancel: Arc<Notify>,
+    cancel_reason: Arc<Mutex<Option<String>>>,
 }
 
 /// 运行中的被控端服务。
@@ -194,6 +195,7 @@ pub struct HostServer {
     shutdown: Arc<AtomicBool>,
     stats: Arc<Mutex<StreamStats>>,
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
+    active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -223,7 +225,7 @@ impl HostServer {
             stats.clone(),
             outbox.clone(),
             busy,
-            active_session,
+            active_session.clone(),
             server_started,
         ));
 
@@ -232,8 +234,30 @@ impl HostServer {
             shutdown,
             stats,
             outbox,
+            active_session,
             task: Some(task),
         })
+    }
+
+    /// 主动断开当前已连接的主控端会话，但保持被控端监听服务继续运行。
+    pub fn disconnect_client(&self) -> bool {
+        let handle = {
+            let guard = self
+                .active_session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .map(|h| (h.cancel.clone(), h.cancel_reason.clone()))
+        };
+        if let Some((cancel, cancel_reason)) = handle {
+            *cancel_reason.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("被控端主动断开连接".to_string());
+            cancel.notify_waiters();
+            true
+        } else {
+            false
+        }
     }
 
     /// 向当前已连接的主控端发送控制消息（用于文件传输信令等）。
@@ -400,9 +424,11 @@ async fn accept_loop(
 
         let last_activity_ms = Arc::new(AtomicU64::new(elapsed_ms(server_started)));
         let session_cancel = Arc::new(Notify::new());
+        let cancel_reason = Arc::new(Mutex::new(None));
         *active_session.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveSessionHandle {
             last_activity_ms: last_activity_ms.clone(),
             cancel: session_cancel.clone(),
+            cancel_reason: cancel_reason.clone(),
         });
 
         let opts = opts.clone();
@@ -424,6 +450,7 @@ async fn accept_loop(
                 server_started,
                 last_activity_ms,
                 session_cancel,
+                cancel_reason,
             )
             .await;
             *active_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -555,6 +582,7 @@ async fn handle_client(
     server_started: Instant,
     last_activity_ms: Arc<AtomicU64>,
     session_cancel: Arc<Notify>,
+    cancel_reason: Arc<Mutex<Option<String>>>,
 ) {
     match run_session(
         stream,
@@ -567,6 +595,7 @@ async fn handle_client(
         server_started,
         last_activity_ms,
         session_cancel,
+        cancel_reason,
     )
     .await
     {
@@ -594,6 +623,7 @@ async fn run_session(
     server_started: Instant,
     last_activity_ms: Arc<AtomicU64>,
     session_cancel: Arc<Notify>,
+    cancel_reason: Arc<Mutex<Option<String>>>,
 ) -> Result<String> {
     let ws = tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::accept_async(stream))
         .await
@@ -808,7 +838,13 @@ async fn run_session(
         capture_reason = &mut capture_done_rx => {
             capture_reason.unwrap_or_else(|_| "画面采集线程已停止".to_string())
         }
-        _ = session_cancel.notified() => "被新连接接管（旧连接无响应）".to_string(),
+        _ = session_cancel.notified() => {
+            cancel_reason
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+                .unwrap_or_else(|| "被新连接接管（旧连接无响应）".to_string())
+        }
         _ = async {
             loop {
                 stop_poll.tick().await;
@@ -1341,9 +1377,6 @@ fn spawn_capture(
     capture_done_tx: oneshot::Sender<String>,
 ) -> std::thread::JoinHandle<()> {
     let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
-    // 预留 2ms 相位容差：DXGI / ScreenCaptureKit 流式采集自带 VSync 节拍，
-    // 避免采集线程再做二次 sleep 与显示器刷新相位拍频导致 60fps 掉到 40+ fps。
-    let pace_floor = frame_budget.saturating_sub(Duration::from_millis(2));
     let max_in_flight = if encoder.format() == VideoFormat::H264 { 12 } else { 3 };
 
     std::thread::Builder::new()
@@ -1444,11 +1477,11 @@ fn spawn_capture(
                     }
                 }
 
-                // 仅当采集源未阻塞（如 MockFrameSource 或无节流轮询）且明显快于目标帧间隔时补齐睡眠；
-                // 剩余不足 1ms 时不再 sleep，防止 OS 调度器过睡。
-                let elapsed = iter_start.elapsed();
-                if elapsed < pace_floor {
-                    let sleep_for = frame_budget.saturating_sub(elapsed);
+                // 自控节拍的流式采集源（DXGI / ScreenCaptureKit）内部已完成节流，不再补 sleep，
+                // 防止 144Hz 交替出来的 13.89ms 快帧被二次睡慢；
+                // 仅对 MockFrameSource 及轮询源按目标帧间隔补齐睡眠（剩余不足 1ms 时跳过，避免 OS 调度器过睡）。
+                if !source.is_self_paced() {
+                    let sleep_for = frame_budget.saturating_sub(iter_start.elapsed());
                     if sleep_for > Duration::from_millis(1) {
                         std::thread::sleep(sleep_for);
                     }
@@ -1558,5 +1591,85 @@ mod session_tests {
         let server = HostServer::start(mock_opts(), tx).await.unwrap();
         server.stop();
         server.join().await;
+    }
+
+    struct FastSelfPacedSource {
+        info: neardesk_capture::DisplayInfo,
+        delivered: Arc<AtomicU32>,
+        limit: u32,
+        shutdown: Arc<AtomicBool>,
+    }
+
+    impl FrameSource for FastSelfPacedSource {
+        fn display(&self) -> &neardesk_capture::DisplayInfo {
+            &self.info
+        }
+
+        fn is_self_paced(&self) -> bool {
+            true
+        }
+
+        fn next_frame(&mut self) -> Result<RawFrame> {
+            let n = self.delivered.fetch_add(1, Ordering::SeqCst) + 1;
+            if n >= self.limit {
+                self.shutdown.store(true, Ordering::SeqCst);
+            }
+            Ok(RawFrame::unchanged(self.info.width, self.info.height, u64::from(n)))
+        }
+    }
+
+    #[test]
+    fn spawn_capture_does_not_sleep_for_self_paced_source() {
+        let delivered = Arc::new(AtomicU32::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let source = Box::new(FastSelfPacedSource {
+            info: neardesk_capture::DisplayInfo {
+                id: 1,
+                name: "SelfPaced".into(),
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 48,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+            delivered: delivered.clone(),
+            limit: 6,
+            shutdown: shutdown.clone(),
+        });
+        let encoder = select_encoder(
+            EncoderConfig {
+                fps: 10,
+                codec: neardesk_codec::VideoCodecPreference::Jpeg,
+                ..Default::default()
+            },
+            &[VideoFormat::Jpeg],
+        );
+        let (video_tx, _video_rx) = mpsc::channel(8);
+        let (events_tx, _events_rx) = mpsc::unbounded_channel();
+        let (done_tx, _done_rx) = oneshot::channel();
+
+        let start = Instant::now();
+        // fps = 10 对应单帧 100ms；若错误补睡，6 帧会耗时 ~500ms+
+        let handle = spawn_capture(
+            source,
+            encoder,
+            10,
+            video_tx,
+            shutdown,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Counters::default()),
+            Arc::new(FlowControl::new()),
+            events_tx,
+            done_tx,
+        );
+        handle.join().unwrap();
+
+        assert_eq!(delivered.load(Ordering::SeqCst), 6);
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "自控节拍采集源不应触发 spawn_capture 二次补睡，实际耗时 {:?}",
+            start.elapsed()
+        );
     }
 }

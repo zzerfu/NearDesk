@@ -262,6 +262,16 @@ impl Engine {
         Ok(self.snapshot())
     }
 
+    /// 主动断开当前已连接的主控端会话，同时保持被控服务继续监听。
+    pub async fn disconnect_client(&self) -> Result<HostSnapshot> {
+        let slot = self.host.lock().await;
+        let server = slot
+            .as_ref()
+            .ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        server.disconnect_client();
+        Ok(self.snapshot())
+    }
+
     /// 停止被控服务，并等待监听端口完全释放。
     pub async fn stop_host(&self) -> HostSnapshot {
         let mut slot = self.host.lock().await;

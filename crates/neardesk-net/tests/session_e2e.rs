@@ -770,3 +770,69 @@ async fn secure_desktop_hold_keeps_session_alive_and_recovers() {
     drop(client);
     server.stop();
 }
+
+#[tokio::test]
+async fn host_disconnect_client_kicks_viewer_and_keeps_server_running() {
+    let (server, port, mut events) = start_host("").await;
+    let mut client = connect(port).await;
+
+    send_json(
+        &mut client,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "kick-test".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+            audio: false,
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        next_non_stats_control(&mut client, Duration::from_secs(3)).await,
+        ControlMessage::Welcome { .. }
+    ));
+
+    // 由被控端主动断开当前主控端，主控端应收到 Bye 且被控服务继续监听。
+    assert!(server.disconnect_client());
+
+    let bye = next_non_stats_control(&mut client, Duration::from_secs(3)).await;
+    assert!(
+        matches!(bye, ControlMessage::Bye { ref reason } if reason.contains("被控端")),
+        "主控端应收到被控端主动断开的 Bye，实际 {bye:?}"
+    );
+    drop(client);
+
+    let mut saw_disconnected = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+        {
+            if matches!(ev, SessionEvent::ClientDisconnected { .. }) {
+                saw_disconnected = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_disconnected, "预期收到 ClientDisconnected 事件");
+
+    let mut client2 = connect(port).await;
+    send_json(
+        &mut client2,
+        &ControlMessage::Hello {
+            version: PROTOCOL_VERSION,
+            client: "reconnect-after-kick".into(),
+            token: String::new(),
+            codecs: vec![VideoFormat::Jpeg],
+            audio: false,
+        },
+    )
+    .await;
+    assert!(matches!(
+        next_non_stats_control(&mut client2, Duration::from_secs(3)).await,
+        ControlMessage::Welcome { .. }
+    ));
+
+    drop(client2);
+    server.stop();
+}

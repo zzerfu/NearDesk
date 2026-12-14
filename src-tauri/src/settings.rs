@@ -36,6 +36,10 @@ pub struct Settings {
     pub launch_on_startup: bool,
     /// 界面外观主题（默认跟随系统）。
     pub theme: ThemePreference,
+    /// 是否开启被控端自动屏保（被控且超过设定时间无本地键鼠操作后自动开启黑底防烧屏屏保）。
+    pub screensaver_enabled: bool,
+    /// 被控端自动屏保等待时间（秒）。
+    pub screensaver_timeout_secs: u32,
 }
 
 impl Default for Settings {
@@ -56,6 +60,8 @@ impl Default for Settings {
             auto_start_host: false,
             launch_on_startup: false,
             theme: ThemePreference::System,
+            screensaver_enabled: false,
+            screensaver_timeout_secs: 180,
         }
     }
 }

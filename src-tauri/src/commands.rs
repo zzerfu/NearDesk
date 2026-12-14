@@ -132,8 +132,21 @@ pub async fn start_host(
 }
 
 #[tauri::command]
-pub async fn stop_host(state: State<'_, AppState>) -> Result<HostSnapshot, String> {
+pub async fn stop_host(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HostSnapshot, String> {
+    state.screensaver.on_host_stopped(&app);
     Ok(state.engine.stop_host().await)
+}
+
+#[tauri::command]
+pub async fn disconnect_host_client(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<HostSnapshot, String> {
+    state.screensaver.on_client_disconnected(&app);
+    state.engine.disconnect_client().await.map_err(to_error)
 }
 
 #[tauri::command]
@@ -173,11 +186,21 @@ pub fn load_settings(app: AppHandle) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+pub fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: Settings,
+) -> Result<(), String> {
     if neardesk_core::autostart::is_supported() {
         neardesk_core::autostart::set_enabled(settings.launch_on_startup).map_err(to_error)?;
     }
-    settings.save(&app)
+    settings.save(&app)?;
+    state.screensaver.update_config(
+        &app,
+        settings.screensaver_enabled,
+        settings.screensaver_timeout_secs,
+    );
+    Ok(())
 }
 
 #[tauri::command]

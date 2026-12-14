@@ -107,6 +107,8 @@ export interface Settings {
   auto_start_host: boolean;
   launch_on_startup: boolean;
   theme: ThemePreference;
+  screensaver_enabled: boolean;
+  screensaver_timeout_secs: number;
 }
 
 export interface HostConfig {
@@ -164,6 +166,8 @@ export const defaultSettings: Settings = {
   auto_start_host: false,
   launch_on_startup: false,
   theme: "system",
+  screensaver_enabled: false,
+  screensaver_timeout_secs: 180,
 };
 
 const SETTINGS_KEY = "neardesk.settings";
@@ -256,6 +260,11 @@ export async function startHost(config: HostConfig): Promise<HostSnapshot> {
 export async function stopHost(): Promise<HostSnapshot> {
   if (!isTauri) return { ...mockHost };
   return invoke<HostSnapshot>("stop_host");
+}
+
+export async function disconnectHostClient(): Promise<HostSnapshot> {
+  if (!isTauri) return { ...mockHost };
+  return invoke<HostSnapshot>("disconnect_host_client");
 }
 
 export async function hostStatus(): Promise<HostSnapshot> {

@@ -17,6 +17,7 @@ import {
   type ThemePreference,
   type VideoCodecPreference,
   defaultSettings,
+  disconnectHostClient,
   getAppInfo,
   getInputServiceStatus,
   hostStatus,
@@ -72,6 +73,7 @@ const dom = {
   netBadge: el<HTMLSpanElement>("netBadge"),
   toggleHost: el<HTMLInputElement>("toggleHost"),
   hostState: el<HTMLParagraphElement>("hostState"),
+  btnHostDisconnect: el<HTMLButtonElement>("btnHostDisconnect"),
   hostAddressBtn: el<HTMLButtonElement>("hostAddressBtn"),
   hostAddress: el<HTMLElement>("hostAddress"),
   hostPort: el<HTMLElement>("hostPort"),
@@ -82,11 +84,17 @@ const dom = {
   hostTextList: el<HTMLDivElement>("hostTextList"),
   btnCopyReceivedText: el<HTMLButtonElement>("btnCopyReceivedText"),
   btnClearReceivedText: el<HTMLButtonElement>("btnClearReceivedText"),
+  btnHostTransfers: el<HTMLButtonElement>("btnHostTransfers"),
+  hostTransferBadge: el<HTMLSpanElement>("hostTransferBadge"),
+  hostTransferActiveDot: el<HTMLSpanElement>("hostTransferActiveDot"),
+  transferDialog: el<HTMLDialogElement>("transferDialog"),
+  btnTransferClose: el<HTMLButtonElement>("btnTransferClose"),
   hostFileBox: el<HTMLDivElement>("hostFileBox"),
   btnHostOpenDir: el<HTMLButtonElement>("btnHostOpenDir"),
   btnHostPickFiles: el<HTMLButtonElement>("btnHostPickFiles"),
   btnHostPickDir: el<HTMLButtonElement>("btnHostPickDir"),
   hostFileHint: el<HTMLDivElement>("hostFileHint"),
+  hostTransferEmpty: el<HTMLDivElement>("hostTransferEmpty"),
   hostTransferList: el<HTMLDivElement>("hostTransferList"),
   inputHostFiles: el<HTMLInputElement>("inputHostFiles"),
   inputHostDir: el<HTMLInputElement>("inputHostDir"),
@@ -134,6 +142,9 @@ const dom = {
   inputViewerFiles: el<HTMLInputElement>("inputViewerFiles"),
   inputViewerDir: el<HTMLInputElement>("inputViewerDir"),
   viewerDropOverlay: el<HTMLDivElement>("viewerDropOverlay"),
+  btnWindowFullscreen: el<HTMLButtonElement>("btnWindowFullscreen"),
+  iconWinFsEnter: el<SVGSVGElement>("iconWinFsEnter"),
+  iconWinFsExit: el<SVGSVGElement>("iconWinFsExit"),
   btnFullscreen: el<HTMLButtonElement>("btnFullscreen"),
   iconFsEnter: el<SVGSVGElement>("iconFsEnter"),
   iconFsExit: el<SVGSVGElement>("iconFsExit"),
@@ -166,6 +177,9 @@ const dom = {
   setLaunchOnStartup: el<HTMLInputElement>("setLaunchOnStartup"),
   setAutoStart: el<HTMLInputElement>("setAutoStart"),
   setTheme: el<HTMLSelectElement>("setTheme"),
+  setScreensaverEnabled: el<HTMLInputElement>("setScreensaverEnabled"),
+  setScreensaverTimeout: el<HTMLInputElement>("setScreensaverTimeout"),
+  screensaverTimeoutField: el<HTMLLabelElement>("screensaverTimeoutField"),
 };
 
 let settings: Settings = { ...defaultSettings };
@@ -178,7 +192,9 @@ let audioAvailable = false;
 let audioMuted = false;
 let displays: DisplayDto[] = [];
 let canvasCtx: CanvasRenderingContext2D | null = null;
+let isWindowFullscreen = false;
 let isFullscreenActive = false;
+let hostDisconnecting = false;
 let winServiceBusy = false;
 let nativeSystemTheme: "light" | "dark" | null = null;
 let receivedTexts: string[] = [];
@@ -331,12 +347,14 @@ function renderHost(): void {
     dom.hostState.textContent = "浏览器预览模式，请在 Tauri 窗口中运行被控";
   }
   const showHostSend = Boolean(isTauri && running && snapshot?.connected);
+  dom.btnHostDisconnect.classList.toggle("hidden", !showHostSend);
+  dom.btnHostDisconnect.disabled = hostDisconnecting;
   dom.btnHostPickFiles.classList.toggle("hidden", !showHostSend);
   dom.btnHostPickDir.classList.toggle("hidden", !showHostSend);
   const receiveDir =
     settings.download_dir.trim() || appInfo?.default_download_dir || "下载/NearDesk";
   dom.hostFileHint.textContent = showHostSend
-    ? "可点上方按钮或拖拽文件/文件夹到此处发送"
+    ? `可点上方按钮或拖拽文件/文件夹到此窗口发送 · 接收目录：${receiveDir}`
     : `接收目录：${receiveDir}`;
   dom.hostFileHint.title = receiveDir;
   if (dom.dialog.open) {
@@ -668,12 +686,17 @@ function expandPlayerBar(autoHideAfterMs?: number): void {
 }
 
 function renderHostTransfers(): void {
-  renderTransferList(
+  const hasActive = renderTransferList(
     dom.hostTransferList,
     hostSendBatches,
     hostReceiveItems,
     (batchId) => hostSender?.cancelBatch(batchId),
   );
+  const totalCount = hostSendBatches.length + hostReceiveItems.size;
+  dom.hostTransferEmpty.classList.toggle("hidden", totalCount > 0);
+  dom.hostTransferBadge.textContent = String(totalCount);
+  dom.hostTransferBadge.classList.toggle("hidden", totalCount === 0);
+  dom.hostTransferActiveDot.classList.toggle("hidden", !hasActive);
 }
 
 function createHostSender(): FileSendQueue {
@@ -736,6 +759,7 @@ function sendEntriesFromHost(entries: TransferEntry[]): void {
 
 function enterViewer(peerName: string): void {
   dom.app.classList.add("is-viewing");
+  setWindowFullscreenUi(false);
   dom.welcome.classList.add("hidden");
   dom.viewer.classList.remove("hidden");
   dom.textPopover.classList.add("hidden");
@@ -783,6 +807,7 @@ function renderAudioControls(): void {
 }
 
 function leaveViewer(): void {
+  setWindowFullscreenUi(false);
   void exitFullscreenIfNeeded();
   if (renderRafId !== null) {
     window.cancelAnimationFrame(renderRafId);
@@ -876,11 +901,11 @@ async function connectTo(addresses: string[], port: number, token: string, name:
   };
   const renderResolution = (): void => {
     if (remote.screenWidth <= 0 || remote.screenHeight <= 0) return;
-    const source = `${remote.screenWidth} × ${remote.screenHeight}`;
+    const source = `${remote.screenWidth}×${remote.screenHeight}`;
     dom.hudResolution.textContent =
       remote.encodedWidth > 0 &&
       (remote.encodedWidth !== remote.screenWidth || remote.encodedHeight !== remote.screenHeight)
-        ? `${source} → ${remote.encodedWidth} × ${remote.encodedHeight}`
+        ? `${source}→${remote.encodedWidth}×${remote.encodedHeight}`
         : source;
   };
 
@@ -984,9 +1009,6 @@ async function connectTo(addresses: string[], port: number, token: string, name:
                 transfer_id: id,
                 saved_path: res.saved_path,
               });
-              if (!isDir) {
-                toast(`已接收文件：${msg.path}`);
-              }
             }
           } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -1052,7 +1074,6 @@ async function connectTo(addresses: string[], port: number, token: string, name:
               transfer_id: id,
               saved_path: res.saved_path,
             });
-            toast(`已接收文件：${item?.name ?? id}`);
           }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
@@ -1326,6 +1347,7 @@ function bindInputHandlers(): void {
       if (!stream) return;
       // 过滤输入法组合态按键，避免中文输入法敲拼音时漏发原始字母。
       if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
+      if (dom.dialog.open || dom.transferDialog.open) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
 
@@ -1347,6 +1369,7 @@ function bindInputHandlers(): void {
     (event) => {
       if (!stream) return;
       if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
+      if (dom.dialog.open || dom.transferDialog.open) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       stream.sendInput({ kind: "key", code: event.code, key: event.key, down: false });
@@ -1394,9 +1417,31 @@ function sendCurrentText(): void {
   toast("已发送文本");
 }
 
+function setWindowFullscreenUi(active: boolean): void {
+  isWindowFullscreen = active;
+  dom.app.classList.toggle("is-window-fullscreen", active);
+  dom.btnWindowFullscreen.classList.toggle("active", active);
+  dom.iconWinFsEnter.classList.toggle("hidden", active);
+  dom.iconWinFsExit.classList.toggle("hidden", !active);
+  const label = active ? "退出窗口全屏（恢复右侧显示）" : "窗口全屏";
+  dom.btnWindowFullscreen.title = label;
+  dom.btnWindowFullscreen.setAttribute("aria-label", active ? "退出窗口全屏" : "窗口全屏");
+  canvasLayout.dirty = true;
+}
+
+async function toggleWindowFullscreen(): Promise<void> {
+  if (isFullscreenActive) {
+    await exitFullscreenIfNeeded();
+    setWindowFullscreenUi(true);
+    return;
+  }
+  setWindowFullscreenUi(!isWindowFullscreen);
+}
+
 function setFullscreenUi(active: boolean): void {
   isFullscreenActive = active;
   dom.app.classList.toggle("is-fullscreen", active);
+  dom.btnFullscreen.classList.toggle("active", active);
   dom.iconFsEnter.classList.toggle("hidden", active);
   dom.iconFsExit.classList.toggle("hidden", !active);
   const label = active ? "退出全屏 (⌘/Ctrl+Alt+F)" : "全屏 (⌘/Ctrl+Alt+F)";
@@ -1515,7 +1560,29 @@ async function toggleHost(enabled: boolean): Promise<void> {
   }
 }
 
+async function disconnectCurrentHostClient(): Promise<void> {
+  if (hostDisconnecting || !snapshot?.connected) return;
+  hostDisconnecting = true;
+  renderHost();
+  try {
+    snapshot = await disconnectHostClient();
+    toast("已断开主控端连接");
+  } catch (error) {
+    toast(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    hostDisconnecting = false;
+    snapshot = await hostStatus().catch(() => snapshot);
+    renderHost();
+  }
+}
+
 /* ---------------------------------------------------------------- 设置 */
+
+function syncScreensaverFields(): void {
+  const enabled = dom.setScreensaverEnabled.checked;
+  dom.setScreensaverTimeout.disabled = !enabled;
+  dom.screensaverTimeoutField.classList.toggle("is-disabled", !enabled);
+}
 
 function syncSlider(
   input: HTMLInputElement,
@@ -1597,6 +1664,11 @@ async function openSettings(): Promise<void> {
   dom.setEnableAudio.checked = settings.enable_audio;
   dom.setLaunchOnStartup.checked = settings.launch_on_startup;
   dom.setAutoStart.checked = settings.auto_start_host;
+  dom.setScreensaverEnabled.checked = settings.screensaver_enabled;
+  dom.setScreensaverTimeout.value = String(
+    clampNumber(String(settings.screensaver_timeout_secs), 180, 5, 3600),
+  );
+  syncScreensaverFields();
   renderWinServiceSetting();
   void refreshWinServiceStatus();
 
@@ -1657,6 +1729,13 @@ async function saveSettingsFromForm(): Promise<void> {
     auto_start_host: dom.setAutoStart.checked,
     launch_on_startup: dom.setLaunchOnStartup.checked,
     theme: parseThemePreference(dom.setTheme.value),
+    screensaver_enabled: dom.setScreensaverEnabled.checked,
+    screensaver_timeout_secs: clampNumber(
+      dom.setScreensaverTimeout.value,
+      settings.screensaver_timeout_secs,
+      5,
+      3600,
+    ),
   };
 
   applyTheme(settings.theme, true);
@@ -1839,6 +1918,45 @@ async function bootstrap(): Promise<void> {
       .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
   });
 
+  dom.btnHostDisconnect.addEventListener("click", () => void disconnectCurrentHostClient());
+  dom.btnHostTransfers.addEventListener("click", () => {
+    renderHostTransfers();
+    if (!dom.transferDialog.open) {
+      dom.transferDialog.showModal();
+    }
+  });
+  dom.btnTransferClose.addEventListener("click", () => {
+    if (dom.transferDialog.open) {
+      dom.transferDialog.close();
+    }
+  });
+  dom.transferDialog.addEventListener("click", (event) => {
+    if (event.target === dom.transferDialog) {
+      dom.transferDialog.close();
+    }
+  });
+  dom.btnHostTransfers.addEventListener("dragover", (event) => {
+    if (!snapshot?.connected || !isFileDrag(event)) return;
+    event.preventDefault();
+    dom.btnHostTransfers.classList.add("drag-over");
+  });
+  dom.btnHostTransfers.addEventListener("dragleave", () => {
+    dom.btnHostTransfers.classList.remove("drag-over");
+  });
+  dom.btnHostTransfers.addEventListener("drop", (event) => {
+    dom.btnHostTransfers.classList.remove("drag-over");
+    if (!snapshot?.connected || !event.dataTransfer) return;
+    event.preventDefault();
+    void collectDroppedEntries(event.dataTransfer)
+      .then((entries) => {
+        sendEntriesFromHost(entries);
+        if (entries.length > 0 && !dom.transferDialog.open) {
+          dom.transferDialog.showModal();
+        }
+      })
+      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
+  });
+
   dom.btnHostOpenDir.addEventListener("click", () => {
     void openReceiveDir(settings.download_dir).catch((err) =>
       toast(err instanceof Error ? err.message : String(err), "error"),
@@ -1919,6 +2037,7 @@ async function bootstrap(): Promise<void> {
     canvasObserver.observe(dom.canvas);
   }
   window.addEventListener("resize", () => markCanvasDirty());
+  dom.btnWindowFullscreen.addEventListener("click", () => void toggleWindowFullscreen());
   dom.btnFullscreen.addEventListener("click", () => void toggleFullscreen());
   document.addEventListener("fullscreenchange", () => {
     if (!isTauri) {
@@ -1977,6 +2096,7 @@ async function bootstrap(): Promise<void> {
   dom.setWinService.addEventListener("change", () => {
     void handleWinServiceToggle(dom.setWinService.checked);
   });
+  dom.setScreensaverEnabled.addEventListener("change", syncScreensaverFields);
 
   try {
     const [info, loaded] = await Promise.all([getAppInfo(), loadSettings()]);
@@ -2108,9 +2228,6 @@ async function bootstrap(): Promise<void> {
           });
         }
         renderHostTransfers();
-        if (!event.is_dir) {
-          toast(`已接收文件：${event.path}`);
-        }
         break;
       }
       case "file_failed": {

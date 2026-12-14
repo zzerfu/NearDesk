@@ -23,3 +23,13 @@ tracing-subscriber.workspace = true
 neardesk-core.workspace = true
 neardesk-protocol.workspace = true
 neardesk-capture.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
