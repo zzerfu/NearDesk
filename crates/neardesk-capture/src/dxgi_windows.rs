@@ -1093,6 +1093,25 @@ fn copy_mapped_bgra(
     }
 }
 
+const PACING_TOLERANCE: Duration = Duration::from_millis(1);
+
+fn is_frame_due(now: Instant, next_due: Option<Instant>) -> bool {
+    match next_due {
+        Some(due) => due.saturating_duration_since(now) <= PACING_TOLERANCE,
+        None => true,
+    }
+}
+
+fn advance_next_due(now: Instant, next_due: Option<Instant>, min_interval: Duration) -> Instant {
+    match next_due {
+        // 相位累加器：固定步长推进 min_interval，使 144Hz 等非 60 整倍数刷新率自动以
+        // 2 VSync（13.89ms）与 3 VSync（20.83ms）交替采帧，平均间隔精准对齐 16.67ms（60.0 fps）；
+        // 仅当桌面静止落后超过 2 帧周期时才重置到当前时间，避免恢复变化后短时突刺。
+        Some(due) if now.saturating_duration_since(due) <= min_interval * 2 => due + min_interval,
+        _ => now + min_interval,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     dev: SendDevice,
@@ -1109,7 +1128,7 @@ fn capture_loop(
     let context = ctx.0;
     let duplication = dup.0;
     let mut pipeline: Option<GpuReadbackPipeline> = None;
-    let mut last_frame_at: Option<Instant> = None;
+    let mut next_due: Option<Instant> = None;
     let mut work_buf: Vec<u8> = Vec::new();
     let mut sdr_white_scale = query_sdr_white_scale(&device_name);
     let mut last_sdr_white_refresh = Instant::now();
@@ -1138,14 +1157,12 @@ fn capture_loop(
         }
 
         let now = Instant::now();
-        if let Some(prev) = last_frame_at {
-            // 1ms 容差保证 60Hz 显示器在 60fps 上限下不会因微秒抖动隔帧丢帧。
-            if now.saturating_duration_since(prev) + Duration::from_millis(1) < min_interval {
-                unsafe {
-                    let _ = duplication.ReleaseFrame();
-                }
-                continue;
+        // 1ms 容差保证 60Hz/120Hz 显示器在 60fps 上限下不会因微秒抖动隔帧丢帧。
+        if !is_frame_due(now, next_due) {
+            unsafe {
+                let _ = duplication.ReleaseFrame();
             }
+            continue;
         }
 
         let Some(resource) = resource else {
@@ -1360,7 +1377,7 @@ fn capture_loop(
             context.Unmap(Some(&staging_res), 0);
         }
 
-        last_frame_at = Some(now);
+        next_due = Some(advance_next_due(now, next_due, min_interval));
         let (lock, cvar) = &*mailbox;
         if let Ok(mut guard) = lock.lock() {
             let prev = guard.latest.take().map(|f| f.data);
@@ -1383,5 +1400,58 @@ fn capture_loop(
     if let Ok(mut guard) = lock.lock() {
         guard.closed = true;
         cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase_accumulator_alternates_2_and_3_vsync_at_144hz_for_60fps() {
+        let origin = Instant::now();
+        let min_interval = Duration::from_micros(1_000_000 / 60);
+        let mut next_due: Option<Instant> = None;
+        let mut accepted_vsyncs = Vec::new();
+
+        // 模拟 144Hz 显示器连续 1 秒（144 个 VSync）
+        for vsync in 0u64..=144 {
+            let now = origin + Duration::from_nanos(vsync * 1_000_000_000 / 144);
+            if is_frame_due(now, next_due) {
+                accepted_vsyncs.push(vsync);
+                next_due = Some(advance_next_due(now, next_due, min_interval));
+            }
+        }
+
+        // 0..=144 共跨越 1.0s，应采样 61 次（含第 0 帧，即 60 个完整帧间隔）
+        assert_eq!(accepted_vsyncs.len(), 61);
+        for pair in accepted_vsyncs.windows(2) {
+            let delta = pair[1] - pair[0];
+            assert!(
+                delta == 2 || delta == 3,
+                "144Hz 下每帧间隔应严格为 2 或 3 VSync，实际为 {delta}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_accumulator_resets_when_idle_exceeds_two_frames() {
+        let origin = Instant::now();
+        let min_interval = Duration::from_micros(1_000_000 / 60);
+        let due = origin + min_interval;
+
+        // 落后 1.5 帧（未超过 2 帧周期）：保持固定累加 due + min_interval
+        let slight_lag = due + Duration::from_millis(25);
+        assert_eq!(
+            advance_next_due(slight_lag, Some(due), min_interval),
+            due + min_interval
+        );
+
+        // 桌面静止落后超过 2 帧周期：重置到当前时间 + min_interval
+        let idle_wake = due + min_interval * 2 + Duration::from_millis(1);
+        assert_eq!(
+            advance_next_due(idle_wake, Some(due), min_interval),
+            idle_wake + min_interval
+        );
     }
 }

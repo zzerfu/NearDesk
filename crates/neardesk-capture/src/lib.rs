@@ -205,6 +205,14 @@ impl RawFrame {
 pub trait FrameSource: Send {
     fn display(&self) -> &DisplayInfo;
     fn next_frame(&mut self) -> Result<RawFrame>;
+
+    /// 采集源内部是否已自控帧率节拍（如 DXGI / ScreenCaptureKit 流式采集）。
+    ///
+    /// 返回 `true` 时，上层采集循环不再补 `sleep`，防止 144Hz 交替产生的 13.89ms 快帧被二次睡慢。
+    /// 默认返回 `false`（适用于 `MockFrameSource` 及轮询采集源）。
+    fn is_self_paced(&self) -> bool {
+        false
+    }
 }
 
 /// 枚举当前机器的所有显示器。
@@ -477,6 +485,21 @@ impl XcapSource {
 impl FrameSource for XcapSource {
     fn display(&self) -> &DisplayInfo {
         &self.info
+    }
+
+    fn is_self_paced(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            true
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.stream.is_some()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
     }
 
     fn next_frame(&mut self) -> Result<RawFrame> {
@@ -925,5 +948,12 @@ mod tests {
             expected_frame_bytes(1920, 1080, PixelFormat::Nv12),
             Some(1920 * 1080 * 3 / 2)
         );
+    }
+
+    #[cfg(feature = "test-util")]
+    #[test]
+    fn mock_frame_source_is_not_self_paced() {
+        let source = MockFrameSource::new(64, 48);
+        assert!(!source.is_self_paced());
     }
 }
