@@ -2501,6 +2501,7 @@ dependencies = [
  "anyhow",
  "bincode",
  "futures-util",
+ "getrandom 0.3.4",
  "if-addrs",
  "neardesk-capture",
  "neardesk-codec",
@@ -2508,6 +2509,7 @@ dependencies = [
  "neardesk-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tokio",
  "tokio-tungstenite",
@@ -2522,6 +2524,7 @@ dependencies = [
  "bincode",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

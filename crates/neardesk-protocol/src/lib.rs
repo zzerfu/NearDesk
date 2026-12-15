@@ -10,10 +10,11 @@
 //! 视频帧走二进制是为了避免 base64 带来的 33% 带宽浪费。
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// 协议版本。握手时版本不一致会被直接拒绝，避免两端对着不兼容的字段互相误判。
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// 控制 / 视频 WebSocket 端口。
 pub const CONTROL_PORT: u16 = 9527;
@@ -47,6 +48,59 @@ pub const MAX_FILE_CHUNK_BYTES: usize = 1024 * 1024;
 pub const FILE_FLAG_EOF: u32 = 1;
 /// 单条发现回包的上限，超过即丢弃。
 pub const DISCOVERY_MAX_DATAGRAM: usize = 1400;
+
+/// 把字节转成小写十六进制字符串。
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// 用连接密码对握手随机数计算 HMAC-SHA256 证明，避免密码明文出现在局域网中。
+pub fn auth_proof(token: &str, nonce: &str) -> String {
+    const BLOCK_SIZE: usize = 64;
+    let mut block_key = [0u8; BLOCK_SIZE];
+    let key = token.as_bytes();
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        block_key[..digest.len()].copy_from_slice(&digest);
+    } else {
+        block_key[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner_pad = [0x36u8; BLOCK_SIZE];
+    let mut outer_pad = [0x5cu8; BLOCK_SIZE];
+    for idx in 0..BLOCK_SIZE {
+        inner_pad[idx] ^= block_key[idx];
+        outer_pad[idx] ^= block_key[idx];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(nonce.as_bytes());
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    hex_encode(&outer.finalize())
+}
+
+/// 常量时间字节比较，避免通过响应耗时逐字节推断密码证明。
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    let max_len = left.len().max(right.len());
+    for idx in 0..max_len {
+        let a = left.get(idx).copied().unwrap_or(0);
+        let b = right.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
 
 #[derive(Debug, Error)]
 pub enum ProtocolError {
@@ -282,18 +336,36 @@ pub enum RejectReason {
     ShuttingDown,
     /// 被控端无法采集画面（多半是没给录屏权限）。
     Unavailable,
+    /// 同一来源连续多次密码错误，暂时锁定握手。
+    TooManyAttempts,
+}
+
+/// 被控端显示器简要信息（会话内切换显示器用）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayOption {
+    pub id: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub is_primary: bool,
 }
 
 /// 控制通道消息，以 JSON 文本帧收发。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ControlMessage {
+    /// 被控端在 WebSocket 建连后立即下发的随机数，主控端需用 `HMAC-SHA256(token, nonce)` 应答。
+    Challenge {
+        nonce: String,
+    },
     /// 主控端发出的第一条消息。
     Hello {
         version: u16,
         client: String,
+        /// 对 `Challenge.nonce` 计算得到的 HMAC-SHA256 小写十六进制证明；无密码时为空。
         #[serde(default)]
-        token: String,
+        proof: String,
         /// 主控端支持的视频解码格式（按偏好顺序，例如 `["h264", "jpeg"]`）。
         /// 省略或为空时视为仅支持 JPEG，保持向后兼容。
         #[serde(default)]
@@ -322,19 +394,52 @@ pub enum ControlMessage {
         /// 本次会话是否启用了系统音频推送及其格式参数。
         #[serde(default)]
         audio: Option<AudioStreamInfo>,
+        /// 被控端可选显示器列表，供主控端会话中动态切换。
+        #[serde(default)]
+        displays: Vec<DisplayOption>,
+        /// 当前正在采集的显示器 id。
+        #[serde(default)]
+        active_display_id: Option<u32>,
+        /// 被控端是否启用了 Cmd/Ctrl 互换（主控端据此显示按键提示）。
+        #[serde(default)]
+        swap_cmd_ctrl: bool,
+        /// 被控端是否允许注入键鼠；false 表示只读观看。
+        #[serde(default)]
+        allow_input: bool,
     },
     /// 主控端动态开关音频推流（如静音/取消静音时通知被控端暂停或恢复发送）。
-    SetAudio { enabled: bool },
+    SetAudio {
+        enabled: bool,
+    },
+    /// 主控端会话中动态调整画质参数（不切换编码格式）。
+    SetQuality {
+        fps: u32,
+        bitrate_kbps: u32,
+        max_width: u32,
+        jpeg_quality: u8,
+    },
+    /// 主控端会话中动态切换被控端共享的显示器。
+    SetDisplay {
+        display_id: Option<u32>,
+    },
     /// 拒绝连接，随后被控端会关闭连接。
-    Reject { reason: RejectReason },
+    Reject {
+        reason: RejectReason,
+    },
     /// 主控端请求一个关键帧（画面花屏或刚切回窗口时用）。
     RequestKeyframe,
     /// 主控端确认已收到/渲染的视频帧序号，用于端到端流控、防止 TCP 缓冲膨胀。
-    FrameAck { sequence: u32 },
+    FrameAck {
+        sequence: u32,
+    },
     /// 一条输入事件。
-    Input { event: InputEvent },
+    Input {
+        event: InputEvent,
+    },
     /// 剪贴板文本同步。
-    Clipboard { text: String },
+    Clipboard {
+        text: String,
+    },
     /// 被控端每秒推送一次的推流统计。
     Stats {
         /// 实际编码并发送的帧率。
@@ -347,10 +452,16 @@ pub enum ControlMessage {
         dropped: u64,
     },
     /// 心跳，用于计算往返延迟。
-    Ping { ts_ms: u64 },
-    Pong { ts_ms: u64 },
+    Ping {
+        ts_ms: u64,
+    },
+    Pong {
+        ts_ms: u64,
+    },
     /// 主动断开。
-    Bye { reason: String },
+    Bye {
+        reason: String,
+    },
     /// 发起文件或目录传输请求。
     FileOffer {
         transfer_id: u32,
@@ -360,7 +471,9 @@ pub enum ControlMessage {
         is_dir: bool,
     },
     /// 接收端同意接收该文件。
-    FileAccept { transfer_id: u32 },
+    FileAccept {
+        transfer_id: u32,
+    },
     /// 接收端确认已落盘字节进度（用于流控）。
     FileAck {
         transfer_id: u32,
@@ -372,18 +485,32 @@ pub enum ControlMessage {
         saved_path: String,
     },
     /// 文件传输发生错误。
-    FileError { transfer_id: u32, message: String },
+    FileError {
+        transfer_id: u32,
+        message: String,
+    },
     /// 主动取消文件传输。
-    FileCancel { transfer_id: u32 },
+    FileCancel {
+        transfer_id: u32,
+    },
 }
 
 /// 输入事件，坐标一律使用相对被控端屏幕的比例（0.0 ~ 1.0），避免 DPI 差异。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum InputEvent {
-    MouseMove { x_ratio: f64, y_ratio: f64 },
-    MouseButton { button: MouseBtn, down: bool },
-    MouseWheel { delta_x: i32, delta_y: i32 },
+    MouseMove {
+        x_ratio: f64,
+        y_ratio: f64,
+    },
+    MouseButton {
+        button: MouseBtn,
+        down: bool,
+    },
+    MouseWheel {
+        delta_x: i32,
+        delta_y: i32,
+    },
     /// `code` 是 KeyboardEvent.code（物理键位），`key` 是 KeyboardEvent.key（字符）。
     Key {
         code: String,
@@ -391,7 +518,9 @@ pub enum InputEvent {
         key: String,
         down: bool,
     },
-    Text { content: String },
+    Text {
+        content: String,
+    },
     /// 释放所有可能卡住的修饰键与鼠标按钮（主控窗口失焦或断连时触发）。
     ReleaseModifiers,
 }
@@ -772,11 +901,22 @@ mod tests {
     }
 
     #[test]
+    fn auth_proof_matches_hmac_sha256_vector() {
+        assert_eq!(
+            auth_proof("s3cret", "0123456789abcdef"),
+            "8e4bedf960b3322bf95aa5b463fe50a7a945080a9e5fd8fdf8eaf514cae2d77d"
+        );
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
     fn control_message_json_roundtrip() {
         let msg = ControlMessage::Hello {
             version: PROTOCOL_VERSION,
             client: "NearDesk Viewer".into(),
-            token: "1234".into(),
+            proof: "deadbeef".into(),
             codecs: vec![VideoFormat::H264, VideoFormat::Jpeg],
             audio: true,
         };
@@ -789,14 +929,14 @@ mod tests {
 
     #[test]
     fn hello_without_codecs_defaults_to_empty() {
-        let legacy = r#"{"t":"hello","version":1,"client":"old","token":""}"#;
+        let legacy = r#"{"t":"hello","version":1,"client":"old"}"#;
         let parsed: ControlMessage = serde_json::from_str(legacy).unwrap();
         assert_eq!(
             parsed,
             ControlMessage::Hello {
                 version: 1,
                 client: "old".into(),
-                token: String::new(),
+                proof: String::new(),
                 codecs: Vec::new(),
                 audio: false,
             }
@@ -848,7 +988,10 @@ mod tests {
             down: true,
         };
         let json = serde_json::to_string(&event).unwrap();
-        assert_eq!(json, r#"{"kind":"mouse_button","button":"right","down":true}"#);
+        assert_eq!(
+            json,
+            r#"{"kind":"mouse_button","button":"right","down":true}"#
+        );
     }
 
     #[test]

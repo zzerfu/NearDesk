@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use neardesk_protocol::{InputEvent, MouseBtn, ScreenInfo};
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 /// 指针坐标系换算。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -394,7 +395,10 @@ pub struct InputPump {
 
 impl InputPump {
     /// 启动注入线程。任何 `Enigo` 错误都只记录日志，不打断推流。
-    pub fn spawn(screen: ScreenInfo, swap_cmd_ctrl: bool, allow_input: bool) -> Self {
+    ///
+    /// `screen` 使用共享锁持有：会话中切换被控显示器时，主流程更新它，
+    /// 注入线程在下一次收到事件时自动按新屏幕尺寸/原点重建坐标换算。
+    pub fn spawn(screen: Arc<Mutex<ScreenInfo>>, swap_cmd_ctrl: bool, allow_input: bool) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<InputEvent>(256);
         std::thread::Builder::new()
             .name("neardesk-input".into())
@@ -418,13 +422,20 @@ impl InputPump {
     }
 }
 
+fn snapshot_screen(screen: &Arc<Mutex<ScreenInfo>>) -> ScreenInfo {
+    *screen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(not(windows))]
 fn run_local_pump(
     rx: &mut tokio::sync::mpsc::Receiver<InputEvent>,
-    screen: ScreenInfo,
+    shared_screen: Arc<Mutex<ScreenInfo>>,
     swap_cmd_ctrl: bool,
     allow_input: bool,
 ) {
+    let mut screen = snapshot_screen(&shared_screen);
     let mut injector = match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
         Ok(injector) => injector,
         Err(err) => {
@@ -435,6 +446,14 @@ fn run_local_pump(
     };
     let mut pending: Option<InputEvent> = None;
     while let Some(event) = next_coalesced_event(rx, &mut pending) {
+        let latest = snapshot_screen(&shared_screen);
+        if latest != screen {
+            screen = latest;
+            match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
+                Ok(updated) => injector = updated,
+                Err(err) => tracing::warn!(error = %err, "切换显示器后重建输入注入失败"),
+            }
+        }
         if let Err(err) = injector.apply(&event) {
             tracing::warn!(error = %err, "输入事件注入失败");
         }
@@ -451,9 +470,7 @@ fn try_connect_service_client(
     let mut client = service_client::ServiceInputClient::connect(250)?;
     let (version, _session_id, is_system) = client.ping()?;
     if version != ipc::IPC_PROTOCOL_VERSION || !is_system {
-        anyhow::bail!(
-            "输入服务代理版本或权限不匹配（version={version}, is_system={is_system}）"
-        );
+        anyhow::bail!("输入服务代理版本或权限不匹配（version={version}, is_system={is_system}）");
     }
     client.configure(*screen, swap_cmd_ctrl, allow_input)?;
     Ok(client)
@@ -462,7 +479,7 @@ fn try_connect_service_client(
 #[cfg(windows)]
 fn run_windows_pump(
     rx: &mut tokio::sync::mpsc::Receiver<InputEvent>,
-    screen: ScreenInfo,
+    shared_screen: Arc<Mutex<ScreenInfo>>,
     swap_cmd_ctrl: bool,
     allow_input: bool,
 ) {
@@ -471,6 +488,7 @@ fn run_windows_pump(
         Local(InputInjector),
     }
 
+    let mut screen = snapshot_screen(&shared_screen);
     let mut backend = match try_connect_service_client(&screen, swap_cmd_ctrl, allow_input) {
         Ok(client) => {
             tracing::info!("已连接到 Windows SYSTEM 输入服务代理");
@@ -496,6 +514,22 @@ fn run_windows_pump(
     let mut pending: Option<InputEvent> = None;
 
     while let Some(event) = next_coalesced_event(rx, &mut pending) {
+        let latest = snapshot_screen(&shared_screen);
+        if latest != screen {
+            screen = latest;
+            match &mut backend {
+                Backend::Service(client) => {
+                    if let Err(err) = client.configure(screen, swap_cmd_ctrl, allow_input) {
+                        tracing::warn!(error = %err, "更新输入服务屏幕配置失败");
+                    }
+                }
+                Backend::Local(injector) => {
+                    if let Ok(updated) = InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
+                        *injector = updated;
+                    }
+                }
+            }
+        }
         if let Backend::Local(injector) = &backend {
             if !injector.has_held_inputs()
                 && last_service_retry.elapsed() >= std::time::Duration::from_secs(1)
@@ -607,10 +641,22 @@ mod tests {
 
     #[test]
     fn swaps_command_and_control_when_requested() {
-        assert!(matches!(map_key("MetaLeft", "Meta", true), Some(Key::Control)));
-        assert!(matches!(map_key("MetaLeft", "Meta", false), Some(Key::Meta)));
-        assert!(matches!(map_key("ControlLeft", "Control", true), Some(Key::Meta)));
-        assert!(matches!(map_key("ControlLeft", "Control", false), Some(Key::Control)));
+        assert!(matches!(
+            map_key("MetaLeft", "Meta", true),
+            Some(Key::Control)
+        ));
+        assert!(matches!(
+            map_key("MetaLeft", "Meta", false),
+            Some(Key::Meta)
+        ));
+        assert!(matches!(
+            map_key("ControlLeft", "Control", true),
+            Some(Key::Meta)
+        ));
+        assert!(matches!(
+            map_key("ControlLeft", "Control", false),
+            Some(Key::Control)
+        ));
     }
 
     #[test]
@@ -626,16 +672,31 @@ mod tests {
             assert_eq!(map_key("KeyC", "ç", true), Some(Key::Unicode('c')));
             assert_eq!(map_key("Digit1", "!", true), Some(Key::Unicode('1')));
         }
-        assert!(matches!(map_key("ArrowUp", "ArrowUp", true), Some(Key::UpArrow)));
+        assert!(matches!(
+            map_key("ArrowUp", "ArrowUp", true),
+            Some(Key::UpArrow)
+        ));
         assert!(matches!(map_key("Enter", "Enter", true), Some(Key::Return)));
     }
 
     #[test]
     fn coalesces_consecutive_mouse_moves_before_button() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        tx.try_send(InputEvent::MouseMove { x_ratio: 0.1, y_ratio: 0.1 }).unwrap();
-        tx.try_send(InputEvent::MouseMove { x_ratio: 0.2, y_ratio: 0.2 }).unwrap();
-        tx.try_send(InputEvent::MouseMove { x_ratio: 0.3, y_ratio: 0.4 }).unwrap();
+        tx.try_send(InputEvent::MouseMove {
+            x_ratio: 0.1,
+            y_ratio: 0.1,
+        })
+        .unwrap();
+        tx.try_send(InputEvent::MouseMove {
+            x_ratio: 0.2,
+            y_ratio: 0.2,
+        })
+        .unwrap();
+        tx.try_send(InputEvent::MouseMove {
+            x_ratio: 0.3,
+            y_ratio: 0.4,
+        })
+        .unwrap();
         tx.try_send(InputEvent::MouseButton {
             button: MouseBtn::Left,
             down: true,
@@ -645,7 +706,13 @@ mod tests {
 
         let mut pending = None;
         let first = next_coalesced_event(&mut rx, &mut pending).unwrap();
-        assert_eq!(first, InputEvent::MouseMove { x_ratio: 0.3, y_ratio: 0.4 });
+        assert_eq!(
+            first,
+            InputEvent::MouseMove {
+                x_ratio: 0.3,
+                y_ratio: 0.4
+            }
+        );
         let second = next_coalesced_event(&mut rx, &mut pending).unwrap();
         assert_eq!(
             second,

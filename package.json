@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build-win-service.mjs --release && node scripts/fetch-ffmpeg.mjs && tsc && vite build",
     "tauri": "tauri",
-    "icon": "tauri icon assets/icon.png -o src-tauri/icons"
+    "icon": "tauri icon assets/icon.png -o src-tauri/icons",
+    "check:config": "node scripts/check-tauri-config.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0"

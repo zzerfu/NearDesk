@@ -148,7 +148,7 @@ export type SessionEvent =
   | { type: "file_signal"; message: Record<string, unknown> }
   | { type: "error"; message: string };
 
-export const protocolVersion = 1;
+export const protocolVersion = 2;
 
 export const defaultSettings: Settings = {
   port: 9527,

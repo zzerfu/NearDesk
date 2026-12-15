@@ -9,6 +9,7 @@
  * 已建立的会话遇到短暂网络波动时自动按指数退避重连（500ms / 1.5s / 3s），无需立刻踢回大厅。
  */
 
+import { authProof } from "./auth";
 import { H264WebCodecsDecoder, supportsWebCodecsH264 } from "./h264";
 
 const FRAME_MAGIC = 0x4e44;
@@ -18,7 +19,7 @@ const AUDIO_FRAME_HEADER_LEN = 24;
 const FILE_FRAME_MAGIC = 0x4e46;
 const FILE_FRAME_HEADER_LEN = 24;
 const FILE_FLAG_EOF = 1;
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 2;
 const FORMAT_JPEG = 1;
 const FORMAT_H264 = 2;
 const AUDIO_FORMAT_PCM_S16LE = 1;
@@ -47,6 +48,14 @@ export interface AudioFrameInfo {
   ptsMs: number;
 }
 
+export interface DisplayOptionInfo {
+  id: number;
+  name: string;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
 export interface WelcomeInfo {
   host: string;
   os: string;
@@ -57,6 +66,10 @@ export interface WelcomeInfo {
   format: string;
   encoder: string;
   audio?: AudioStreamInfo | null;
+  displays: DisplayOptionInfo[];
+  active_display_id: number | null;
+  swap_cmd_ctrl: boolean;
+  allow_input: boolean;
 }
 
 export interface WireStats {
@@ -108,6 +121,7 @@ const REJECT_TEXT: Record<string, string> = {
   version_mismatch: "两端协议版本不兼容，请使用同一版本",
   shutting_down: "对方正在关闭被控服务",
   unavailable: "对方无法采集画面，请检查录屏权限",
+  too_many_attempts: "密码错误次数过多，请稍后再试",
 };
 
 function rejectText(reason: string): string {
@@ -181,16 +195,6 @@ export class StreamClient {
     socket.onopen = () => {
       if (this.socket !== socket) return;
       this.lastActivityAt = Date.now();
-      socket.send(
-        JSON.stringify({
-          t: "hello",
-          version: PROTOCOL_VERSION,
-          client: params.clientName,
-          token: params.token,
-          codecs: params.codecs,
-          audio: true,
-        }),
-      );
     };
 
     socket.onmessage = (event) => {
@@ -253,6 +257,19 @@ export class StreamClient {
     this.sendJson({ t: "set_audio", enabled });
   }
 
+  setQuality(quality: {
+    fps: number;
+    bitrate_kbps: number;
+    max_width: number;
+    jpeg_quality: number;
+  }): void {
+    this.sendJson({ t: "set_quality", ...quality });
+  }
+
+  setDisplay(displayId: number | null): void {
+    this.sendJson({ t: "set_display", display_id: displayId });
+  }
+
   private sendFrameAck(sequence: number): void {
     if (sequence > 0) {
       this.sendJson({ t: "frame_ack", sequence });
@@ -305,6 +322,23 @@ export class StreamClient {
     }
 
     switch (message.t) {
+      case "challenge": {
+        const nonce = String(message.nonce ?? "");
+        const params = this.savedParams;
+        const socket = this.socket;
+        if (!params || !socket || socket.readyState !== WebSocket.OPEN) return;
+        socket.send(
+          JSON.stringify({
+            t: "hello",
+            version: PROTOCOL_VERSION,
+            client: params.clientName,
+            proof: authProof(params.token, nonce),
+            codecs: params.codecs,
+            audio: true,
+          }),
+        );
+        break;
+      }
       case "welcome": {
         if (this.handshakeTimer !== null) {
           window.clearTimeout(this.handshakeTimer);
@@ -335,6 +369,13 @@ export class StreamClient {
           format,
           encoder,
           audio: (message.audio as AudioStreamInfo | null | undefined) ?? null,
+          displays: Array.isArray(message.displays)
+            ? (message.displays as DisplayOptionInfo[])
+            : [],
+          active_display_id:
+            typeof message.active_display_id === "number" ? message.active_display_id : null,
+          swap_cmd_ctrl: Boolean(message.swap_cmd_ctrl),
+          allow_input: Boolean(message.allow_input),
         });
         if (wasReconnecting) {
           this.handlers.onReconnected?.();

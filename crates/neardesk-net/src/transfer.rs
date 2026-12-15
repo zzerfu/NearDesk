@@ -158,9 +158,7 @@ impl FileReceiver {
             });
         }
 
-        let parent = dest
-            .parent()
-            .context("无法解析目标文件的父目录")?;
+        let parent = dest.parent().context("无法解析目标文件的父目录")?;
         fs::create_dir_all(parent)
             .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
 
@@ -173,10 +171,7 @@ impl FileReceiver {
             });
         }
 
-        let file_name = dest
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file");
+        let file_name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let part_path = parent.join(format!(".{file_name}.neardesk.{transfer_id}.part"));
         let file = File::create(&part_path)
             .with_context(|| format!("创建临时接收文件失败：{}", part_path.display()))?;
@@ -236,7 +231,9 @@ impl FileReceiver {
         active.received_bytes = next_bytes;
 
         if active.received_bytes == active.expected_size {
-            let mut finished = self.active.remove(&transfer_id).expect("checked above");
+            let Some(mut finished) = self.active.remove(&transfer_id) else {
+                bail!("文件接收状态异常：传输 {transfer_id} 已失效");
+            };
             if let Err(err) = finished.file.flush() {
                 drop(finished.file);
                 let _ = fs::remove_file(&finished.part_path);
@@ -269,7 +266,8 @@ impl FileReceiver {
         }
 
         const ACK_INTERVAL: u64 = 1024 * 1024;
-        let should_ack = active.received_bytes.saturating_sub(active.last_ack_bytes) >= ACK_INTERVAL;
+        let should_ack =
+            active.received_bytes.saturating_sub(active.last_ack_bytes) >= ACK_INTERVAL;
         if should_ack {
             active.last_ack_bytes = active.received_bytes;
         }
@@ -421,6 +419,47 @@ mod tests {
             assert!(root.join(".b.bin.neardesk.11.part").exists());
         }
         assert!(!root.join(".b.bin.neardesk.11.part").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_out_of_order_oversized_early_eof_and_cleans_up() {
+        let root = temp_dir("errors");
+        let mut rx = FileReceiver::new(root.clone());
+
+        rx.offer(20, "c.bin", 10, false).unwrap();
+        assert!(
+            rx.offer(20, "dup.bin", 10, false).is_err(),
+            "重复传输编号应被拒绝"
+        );
+        assert!(
+            rx.write_chunk(20, 1, b"a", false).is_err(),
+            "非连续偏移应被拒绝"
+        );
+        assert!(
+            !root.join(".c.bin.neardesk.20.part").exists(),
+            "出错后应清理临时文件"
+        );
+        assert!(rx.active_info(20).is_none());
+
+        rx.offer(21, "d.bin", 4, false).unwrap();
+        assert!(
+            rx.write_chunk(21, 0, b"12345", false).is_err(),
+            "超出声明大小应被拒绝"
+        );
+        assert!(rx.active_info(21).is_none());
+
+        rx.offer(22, "e.bin", 10, false).unwrap();
+        assert!(
+            rx.write_chunk(22, 0, b"123", true).is_err(),
+            "提前 EOF 应被拒绝"
+        );
+        assert!(!root.join(".e.bin.neardesk.22.part").exists());
+
+        assert!(
+            rx.write_chunk(999, 0, b"x", false).is_err(),
+            "未知传输编号应被拒绝"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

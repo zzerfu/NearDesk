@@ -48,7 +48,11 @@ impl ServiceCaptureClient {
             .ok_or_else(|| anyhow::anyhow!("抓屏管道不可用"))
     }
 
-    pub fn capture_frame(&mut self, info: &DisplayInfo, max_width: u32) -> Result<(u32, u32, Vec<u8>)> {
+    pub fn capture_frame(
+        &mut self,
+        info: &DisplayInfo,
+        max_width: u32,
+    ) -> Result<(u32, u32, Vec<u8>)> {
         let mut req = [0u8; 24];
         req[0..4].copy_from_slice(&CAPTURE_MAGIC.to_le_bytes());
         req[4..8].copy_from_slice(&info.x.to_le_bytes());
@@ -64,10 +68,10 @@ impl ServiceCaptureClient {
 
             let mut hdr = [0u8; 16];
             file.read_exact(&mut hdr).context("读取抓屏响应头失败")?;
-            let status = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-            let out_w = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-            let out_h = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-            let data_len = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let status = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let out_w = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let out_h = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+            let data_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
 
             if status != 0 {
                 bail!("SYSTEM 安全桌面抓屏失败（status={status}）");
@@ -81,7 +85,8 @@ impl ServiceCaptureClient {
             }
 
             let mut pixels = vec![0u8; data_len];
-            file.read_exact(&mut pixels).context("读取抓屏像素数据失败")?;
+            file.read_exact(&mut pixels)
+                .context("读取抓屏像素数据失败")?;
             Ok((out_w, out_h, pixels))
         })();
 

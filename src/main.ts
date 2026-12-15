@@ -43,6 +43,15 @@ import {
   viewerFileReset,
 } from "./api";
 import { PcmAudioPlayer } from "./audio";
+import {
+  QUALITY_PRESETS,
+  clampNumber,
+  compactCodecLabel,
+  encoderLabel,
+  osLabel,
+  parseAddress,
+  resolveQualityPreset,
+} from "./format";
 import { StreamClient, type WelcomeInfo } from "./stream";
 import {
   type TransferBatchItem,
@@ -120,6 +129,8 @@ const dom = {
   hudKbps: el<HTMLSpanElement>("hudKbps"),
   hudLatency: el<HTMLSpanElement>("hudLatency"),
   hudResolution: el<HTMLSpanElement>("hudResolution"),
+  hudReadonly: el<HTMLSpanElement>("hudReadonly"),
+  hudSwap: el<HTMLSpanElement>("hudSwap"),
   playerDock: el<HTMLDivElement>("playerDock"),
   playerBar: el<HTMLDivElement>("playerBar"),
   playerDockHandle: el<HTMLButtonElement>("playerDockHandle"),
@@ -128,6 +139,8 @@ const dom = {
   iconAudioOff: el<SVGSVGElement>("iconAudioOff"),
   audioVolume: el<HTMLInputElement>("audioVolume"),
   btnKeyframe: el<HTMLButtonElement>("btnKeyframe"),
+  viewerQuality: el<HTMLSelectElement>("viewerQuality"),
+  viewerDisplay: el<HTMLSelectElement>("viewerDisplay"),
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
   btnFileToggle: el<HTMLButtonElement>("btnFileToggle"),
   fileActiveDot: el<HTMLSpanElement>("fileActiveDot"),
@@ -250,56 +263,6 @@ function toast(message: string, kind: "info" | "error" = "info"): void {
     node.classList.remove("show");
     window.setTimeout(() => node.remove(), 240);
   }, kind === "error" ? 5200 : 3000);
-}
-
-function osLabel(os: string): string {
-  switch (os) {
-    case "macos":
-      return "macOS";
-    case "windows":
-      return "Windows";
-    case "linux":
-      return "Linux";
-    default:
-      return os || "未知系统";
-  }
-}
-
-function encoderLabel(encoder: string | null | undefined, format?: string): string {
-  switch (encoder) {
-    case "h264_videotoolbox":
-      return "H.264 (VideoToolbox)";
-    case "h264_amf":
-      return "H.264 (AMD AMF)";
-    case "h264_nvenc":
-      return "H.264 (NVENC)";
-    case "h264_qsv":
-      return "H.264 (Intel QSV)";
-    case "h264_mf":
-      return "H.264 (MediaFoundation)";
-    case "libx264":
-      return "H.264 (x264)";
-    case "jpeg":
-      return "JPEG";
-    default:
-      return format === "h264" ? "H.264" : "JPEG";
-  }
-}
-
-function compactCodecLabel(encoder: string | null | undefined, format?: string): string {
-  if (encoder === "jpeg" || format === "jpeg") return "JPEG";
-  if (format === "h264" || (encoder && encoder.startsWith("h264"))) return "H.264";
-  return format ? format.toUpperCase() : "—";
-}
-
-function parseAddress(raw: string): { host: string; port: number } | null {
-  const trimmed = raw.trim().replace(/^wss?:\/\//i, "").replace(/\/+$/, "");
-  if (!trimmed) return null;
-  const [host, portText] = trimmed.split(":");
-  if (!host) return null;
-  const port = portText ? Number(portText) : settings.port;
-  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
-  return { host, port };
 }
 
 /* -------------------------------------------------------------- 渲染状态 */
@@ -834,6 +797,9 @@ function leaveViewer(): void {
   void viewerFileReset();
   dom.app.classList.remove("is-viewing");
   dom.viewer.classList.add("hidden");
+  dom.hudReadonly.classList.add("hidden");
+  dom.hudSwap.classList.add("hidden");
+  dom.viewerDisplay.classList.add("hidden");
   dom.textPopover.classList.add("hidden");
   dom.btnTextToggle.classList.remove("active");
   dom.filePopover.classList.add("hidden");
@@ -925,6 +891,47 @@ async function connectTo(addresses: string[], port: number, token: string, name:
         audioPlayer?.resume();
       }
       renderResolution();
+      dom.hudReadonly.classList.toggle("hidden", info.allow_input);
+      dom.hudSwap.classList.toggle("hidden", !info.swap_cmd_ctrl);
+      const availableDisplays = info.displays ?? [];
+      dom.viewerDisplay.classList.toggle("hidden", availableDisplays.length <= 1);
+      dom.viewerDisplay.innerHTML = "";
+      for (const display of availableDisplays) {
+        const option = document.createElement("option");
+        option.value = String(display.id);
+        option.textContent = `${display.name} · ${display.width}×${display.height}${display.is_primary ? "（主屏）" : ""}`;
+        dom.viewerDisplay.appendChild(option);
+      }
+      const activeDisplayId =
+        info.active_display_id ??
+        availableDisplays.find((display) => display.is_primary)?.id ??
+        availableDisplays[0]?.id ??
+        null;
+      if (activeDisplayId != null) {
+        dom.viewerDisplay.value = String(activeDisplayId);
+      }
+      dom.viewerDisplay.onchange = () => {
+        if (stream !== client) return;
+        const value = Number(dom.viewerDisplay.value);
+        if (!Number.isFinite(value)) return;
+        client.setDisplay(value);
+        toast("正在切换被控端显示器…");
+      };
+      const initialPreset = resolveQualityPreset(info.fps, info.bitrate_kbps);
+      dom.viewerQuality.value = initialPreset.id;
+      dom.viewerQuality.onchange = () => {
+        if (stream !== client) return;
+        const preset = QUALITY_PRESETS.find((p) => p.id === dom.viewerQuality.value);
+        if (!preset) return;
+        client.setQuality({
+          fps: preset.fps,
+          bitrate_kbps: preset.bitrate_kbps,
+          max_width: preset.max_width,
+          jpeg_quality: preset.jpeg_quality,
+        });
+        remote.bitrateKbps = preset.bitrate_kbps;
+        toast(`已切换画质：${preset.fps} fps · ${preset.bitrate_kbps / 1000} Mbps`);
+      };
       viewerSender?.reset();
       viewerSender = new FileSendQueue(
         1,
@@ -1502,16 +1509,27 @@ async function toggleFullscreen(): Promise<void> {
 function showWindowControls(osName: string): void {
   if (!isTauri) return;
   const isMac = osName === "macos";
+  document.documentElement.classList.toggle("platform-macos", isMac);
   dom.winControlsMac.classList.toggle("hidden", !isMac);
   dom.winControlsWin.classList.toggle("hidden", isMac);
 }
 
 function bindWindowControls(): void {
   if (!isTauri) return;
+  document.documentElement.classList.add("is-tauri");
   const initialOs = /mac/i.test(navigator.userAgent) ? "macos" : "windows";
   showWindowControls(initialOs);
 
   const win = getCurrentWindow();
+  const syncMaximized = async (): Promise<void> => {
+    try {
+      document.documentElement.classList.toggle("is-maximized", await win.isMaximized());
+    } catch {
+      /* 忽略状态查询异常 */
+    }
+  };
+  void syncMaximized();
+  void win.onResized(() => void syncMaximized());
   const minimize = (): void => {
     void win.minimize();
   };
@@ -1694,12 +1712,6 @@ async function openSettings(): Promise<void> {
   dom.dialog.showModal();
 }
 
-function clampNumber(value: string, fallback: number, min: number, max: number): number {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(max, Math.max(min, Math.round(parsed)));
-}
-
 function parseCodecPreference(raw: string): VideoCodecPreference {
   if (raw === "h264" || raw === "jpeg") return raw;
   return "auto";
@@ -1773,7 +1785,7 @@ async function bootstrap(): Promise<void> {
 
   dom.btnScan.addEventListener("click", () => void refreshPeers());
   dom.btnConnect.addEventListener("click", () => {
-    const parsed = parseAddress(dom.inputAddress.value);
+    const parsed = parseAddress(dom.inputAddress.value, settings.port);
     if (!parsed) {
       toast("请填写形如 192.168.1.20:9527 的地址", "error");
       return;

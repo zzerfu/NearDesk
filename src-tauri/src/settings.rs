@@ -122,8 +122,80 @@ impl Settings {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| format!("创建配置目录失败：{err}"))?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|err| format!("序列化设置失败：{err}"))?;
-        std::fs::write(path, json).map_err(|err| format!("写入设置失败：{err}"))
+        let json =
+            serde_json::to_string_pretty(self).map_err(|err| format!("序列化设置失败：{err}"))?;
+        write_private_atomic(&path, json.as_bytes()).map_err(|err| format!("写入设置失败：{err}"))
+    }
+}
+
+/// 先写入同目录临时文件再原子替换，避免中途断电/崩溃留下半截 JSON。
+/// Unix 下临时文件以 0600 创建，设置里的连接密码不会对其他本机用户可读。
+fn write_private_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("settings.json");
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{}", std::process::id()));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+
+    let result = (|| {
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_atomically_with_private_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "neardesk_settings_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        write_private_atomic(&path, br#"{"token":"first"}"#).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"token":"first"}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "设置文件应仅对当前用户可读写");
+        }
+
+        write_private_atomic(&path, br#"{"token":"second"}"#).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"token":"second"}"#);
+
+        let temp_leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(temp_leftovers, 0, "原子写入不应遗留临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

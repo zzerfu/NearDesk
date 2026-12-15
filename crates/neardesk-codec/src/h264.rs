@@ -168,7 +168,9 @@ static PROBED_BACKEND: OnceLock<Option<ResolvedH264Backend>> = OnceLock::new();
 
 /// 按当前平台优先级探测可用的 H.264 编码后端（结果进程内缓存）。
 pub fn probe_best_backend() -> Option<ResolvedH264Backend> {
-    PROBED_BACKEND.get_or_init(probe_best_backend_uncached).clone()
+    PROBED_BACKEND
+        .get_or_init(probe_best_backend_uncached)
+        .clone()
 }
 
 /// 返回平台候选编码器优先级表。
@@ -208,7 +210,11 @@ pub fn find_ffmpeg_binary() -> Option<PathBuf> {
         }
     }
 
-    let binary_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let binary_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -273,15 +279,7 @@ fn probe_best_backend_uncached() -> Option<ResolvedH264Backend> {
 fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
     let width = 128u32;
     let height = 128u32;
-    let mut cmd = build_ffmpeg_command(
-        ffmpeg_path,
-        backend,
-        width,
-        height,
-        30,
-        2000,
-        Some(1),
-    );
+    let mut cmd = build_ffmpeg_command(ffmpeg_path, backend, width, height, 30, 2000, Some(1));
     let Ok(mut child) = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -680,14 +678,12 @@ impl VideoEncoder for FfmpegH264Encoder {
     fn drain_pending(&mut self) -> Result<Vec<EncodedFrame>> {
         let mut out = Vec::new();
         loop {
-            let recv = match self.process.as_mut() {
-                Some(proc) => proc.rx.try_recv(),
-                None => break,
+            let Some(proc) = self.process.as_mut() else {
+                break;
             };
-            match recv {
+            match proc.rx.try_recv() {
                 Ok(Ok(pkt)) => {
                     let next_seq = self.sequence.wrapping_add(1);
-                    let proc = self.process.as_mut().expect("process checked above");
                     let pts_ms = proc.last_pts_ms;
                     let encoded = proc.take_packet(pkt, pts_ms, next_seq);
                     self.sequence = next_seq;
@@ -717,15 +713,8 @@ impl VideoEncoder for FfmpegH264Encoder {
         Ok(out)
     }
 
-    fn encode(
-        &mut self,
-        frame: &RawFrame,
-        force_keyframe: bool,
-    ) -> Result<Option<EncodedFrame>> {
-        let already_emitted = self
-            .process
-            .as_ref()
-            .is_some_and(|p| p.emitted_frames > 0);
+    fn encode(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<EncodedFrame>> {
+        let already_emitted = self.process.as_ref().is_some_and(|p| p.emitted_frames > 0);
         let has_pending_flush = self.needs_flush();
 
         if frame.unchanged && !force_keyframe && already_emitted {
@@ -849,9 +838,7 @@ impl VideoEncoder for FfmpegH264Encoder {
             match proc.rx.try_recv() {
                 Ok(item) => Ok(item),
                 Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err(mpsc::RecvTimeoutError::Disconnected)
-                }
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
             }
         } else {
             proc.rx.recv_timeout(Duration::from_millis(16))
@@ -1001,7 +988,9 @@ mod tests {
         let trc_values: Vec<Option<&str>> = args
             .iter()
             .enumerate()
-            .filter_map(|(idx, a)| (a == "-color_trc").then(|| args.get(idx + 1).map(String::as_str)))
+            .filter_map(|(idx, a)| {
+                (a == "-color_trc").then(|| args.get(idx + 1).map(String::as_str))
+            })
             .collect();
         assert_eq!(
             trc_values,
@@ -1042,10 +1031,7 @@ mod tests {
             scaled_args.get(size_pos + 1).map(String::as_str),
             Some("2560x1440")
         );
-        let gop_pos = scaled_args
-            .iter()
-            .position(|a| a == "-g")
-            .expect("-g");
+        let gop_pos = scaled_args.iter().position(|a| a == "-g").expect("-g");
         assert_eq!(scaled_args.get(gop_pos + 1).map(String::as_str), Some("60"));
     }
 }

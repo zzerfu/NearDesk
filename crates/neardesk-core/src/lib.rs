@@ -14,7 +14,8 @@ use neardesk_net::{
     SessionOptions, StreamStats,
 };
 use neardesk_protocol::{
-    ControlMessage, PeerInfo, ScreenInfo, CONTROL_PORT, DISCOVERY_PORT, PROTOCOL_VERSION,
+    ControlMessage, DisplayOption, PeerInfo, ScreenInfo, CONTROL_PORT, DISCOVERY_PORT,
+    PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -216,6 +217,22 @@ impl Engine {
             .unwrap_or_else(default_download_dir);
 
         let token_required = !config.token.is_empty();
+        let displays = tokio::task::spawn_blocking(capture::list_displays)
+            .await
+            .ok()
+            .and_then(|result| result.ok())
+            .map(|list| {
+                list.into_iter()
+                    .map(|d| DisplayOption {
+                        id: d.id,
+                        name: d.name,
+                        width: d.width,
+                        height: d.height,
+                        is_primary: d.is_primary,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let options = SessionOptions {
             port: config.port,
             display_id: config.display_id,
@@ -232,6 +249,7 @@ impl Engine {
             allow_input: config.allow_input,
             enable_audio: config.enable_audio,
             receive_dir,
+            displays,
             source_factory: neardesk_net::default_source_factory(),
             audio_source_factory: neardesk_net::default_audio_source_factory(),
         };
@@ -265,9 +283,7 @@ impl Engine {
     /// 主动断开当前已连接的主控端会话，同时保持被控服务继续监听。
     pub async fn disconnect_client(&self) -> Result<HostSnapshot> {
         let slot = self.host.lock().await;
-        let server = slot
-            .as_ref()
-            .ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        let server = slot.as_ref().ok_or_else(|| anyhow!("被控端服务未开启"))?;
         server.disconnect_client();
         Ok(self.snapshot())
     }
@@ -340,9 +356,7 @@ impl Engine {
     /// 通过当前运行中的被控端向主控端发送一条控制消息（例如文件传输信令）。
     pub async fn send_control(&self, msg: ControlMessage) -> Result<()> {
         let slot = self.host.lock().await;
-        let server = slot
-            .as_ref()
-            .ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        let server = slot.as_ref().ok_or_else(|| anyhow!("被控端服务未开启"))?;
         server.send_control(msg).await
     }
 
@@ -355,9 +369,7 @@ impl Engine {
         data: Vec<u8>,
     ) -> Result<()> {
         let slot = self.host.lock().await;
-        let server = slot
-            .as_ref()
-            .ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        let server = slot.as_ref().ok_or_else(|| anyhow!("被控端服务未开启"))?;
         server.send_file_chunk(transfer_id, offset, eof, data).await
     }
 

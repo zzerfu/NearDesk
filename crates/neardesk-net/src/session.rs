@@ -24,14 +24,16 @@ use neardesk_capture::{
 use neardesk_codec::{select_encoder, EncodedFrame, EncoderConfig, VideoEncoder};
 use neardesk_input::InputPump;
 use neardesk_protocol::{
-    check_audio_frame_size, check_file_chunk_size, check_frame_size, AudioFormat, AudioFrameHeader,
-    AudioStreamInfo, ControlMessage, FileChunkHeader, FrameHeader, InputEvent, PeerInfo,
-    RejectReason, ScreenInfo, VideoFormat, AUDIO_FRAME_HEADER_LEN, CONTROL_PORT,
-    FILE_FRAME_HEADER_LEN, FILE_FRAME_MAGIC, FRAME_HEADER_LEN, PROTOCOL_VERSION,
+    auth_proof, check_audio_frame_size, check_file_chunk_size, check_frame_size, constant_time_eq,
+    hex_encode, AudioFormat, AudioFrameHeader, AudioStreamInfo, ControlMessage, DisplayOption,
+    FileChunkHeader, FrameHeader, InputEvent, PeerInfo, RejectReason, ScreenInfo, VideoFormat,
+    AUDIO_FRAME_HEADER_LEN, CONTROL_PORT, FILE_FRAME_HEADER_LEN, FILE_FRAME_MAGIC,
+    FRAME_HEADER_LEN, PROTOCOL_VERSION,
 };
 use serde::Serialize;
 use socket2::{SockRef, TcpKeepalive};
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -39,20 +41,34 @@ use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::handshake::server::{
+    ErrorResponse as HandshakeErrorResponse, Request as HandshakeRequest,
+    Response as HandshakeResponse,
+};
+use tokio_tungstenite::tungstenite::http::{Response as HttpResponse, StatusCode};
 use tokio_tungstenite::tungstenite::Message;
 
 /// 主控端心跳（3 秒一次）超过此时间无任何入站消息则判定断线。
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 /// 旧会话超过此时间无任何入站消息时，允许新连接抢占接管，避免半开连接把被控端锁死在 Busy。
-const STALE_PREEMPT_MS: u64 = 5_000;
+const STALE_PREEMPT_MS: u64 = 8_000;
+/// 两次抢占尝试的最小间隔，避免恶意连接频繁重置活跃会话槽位。
+const PREEMPT_COOLDOWN: Duration = Duration::from_secs(3);
+/// 同一来源在统计窗口内允许的密码失败次数。
+const AUTH_MAX_FAILURES: u32 = 5;
+/// 密码失败次数统计窗口。
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+/// 连续失败后的锁定时长。
+const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
+/// 鉴权失败时的人为延迟，降低暴力枚举速度。
+const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(250);
 /// WebSocket 单次发送超时，防止半开链路永久阻塞发送任务。
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 局域网高码率推流 TCP 收发缓冲区大小（2 MiB）。
 const TCP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 /// 采集源工厂。默认用真实屏幕，测试可替换成 [`neardesk_capture::MockFrameSource`]。
-pub type SourceFactory =
-    Arc<dyn Fn(CaptureOptions) -> Result<Box<dyn FrameSource>> + Send + Sync>;
+pub type SourceFactory = Arc<dyn Fn(CaptureOptions) -> Result<Box<dyn FrameSource>> + Send + Sync>;
 
 /// 默认采集源：真实显示器。
 pub fn default_source_factory() -> SourceFactory {
@@ -84,6 +100,8 @@ pub struct SessionOptions {
     pub enable_audio: bool,
     /// 文件接收根目录（默认为系统「下载/NearDesk」）。
     pub receive_dir: PathBuf,
+    /// 被控端可选显示器列表（供主控端会话中切换）。
+    pub displays: Vec<DisplayOption>,
     pub source_factory: SourceFactory,
     pub audio_source_factory: AudioSourceFactory,
 }
@@ -99,6 +117,7 @@ impl Default for SessionOptions {
             allow_input: true,
             enable_audio: true,
             receive_dir: default_download_dir(),
+            displays: Vec::new(),
             source_factory: default_source_factory(),
             audio_source_factory: default_audio_source_factory(),
         }
@@ -138,17 +157,28 @@ pub struct StreamStats {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
-    ClientConnected { peer: String, client: String },
-    ClientDisconnected { reason: String },
+    ClientConnected {
+        peer: String,
+        client: String,
+    },
+    ClientDisconnected {
+        reason: String,
+    },
     StreamStarted {
         width: u32,
         height: u32,
         format: VideoFormat,
         encoder: String,
     },
-    Stats { stats: StreamStats },
-    Clipboard { text: String },
-    TextReceived { text: String },
+    Stats {
+        stats: StreamStats,
+    },
+    Clipboard {
+        text: String,
+    },
+    TextReceived {
+        text: String,
+    },
     FileIncoming {
         transfer_id: u32,
         path: String,
@@ -174,7 +204,9 @@ pub enum SessionEvent {
     FileSignal {
         message: ControlMessage,
     },
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Clone)]
@@ -216,6 +248,7 @@ impl HostServer {
         let busy = Arc::new(AtomicBool::new(false));
         let active_session = Arc::new(Mutex::new(None));
         let server_started = Instant::now();
+        let auth_limiter = Arc::new(AuthLimiter::default());
 
         let task = tokio::spawn(accept_loop(
             listener,
@@ -227,6 +260,7 @@ impl HostServer {
             busy,
             active_session.clone(),
             server_started,
+            auth_limiter,
         ));
 
         Ok(Self {
@@ -359,6 +393,108 @@ fn configure_tcp_stream(stream: &TcpStream) {
     let _ = sock.set_recv_buffer_size(TCP_SOCKET_BUFFER_BYTES);
 }
 
+const ALLOWED_WEB_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+];
+
+fn is_allowed_origin(origin: &str) -> bool {
+    ALLOWED_WEB_ORIGINS.contains(&origin)
+}
+
+fn check_origin(
+    request: &HandshakeRequest,
+    response: HandshakeResponse,
+) -> std::result::Result<HandshakeResponse, HandshakeErrorResponse> {
+    let origin = request
+        .headers()
+        .get("origin")
+        .and_then(|value| value.to_str().ok());
+    if origin.is_some_and(|value| !is_allowed_origin(value)) {
+        let mut denied = HttpResponse::new(Some("Origin not allowed".to_string()));
+        *denied.status_mut() = StatusCode::FORBIDDEN;
+        return Err(denied);
+    }
+    Ok(response)
+}
+
+async fn accept_client_ws(
+    stream: TcpStream,
+) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>> {
+    tokio_tungstenite::accept_hdr_async(stream, check_origin)
+        .await
+        .context("WebSocket 握手失败")
+}
+
+fn generate_nonce() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| anyhow::anyhow!("生成握手随机数失败：{err}"))?;
+    Ok(hex_encode(&bytes))
+}
+
+struct AuthFailure {
+    failures: u32,
+    window_start: Instant,
+    blocked_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct AuthLimiter {
+    entries: Mutex<HashMap<IpAddr, AuthFailure>>,
+}
+
+impl AuthLimiter {
+    fn is_blocked(&self, ip: IpAddr) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if let Some(entry) = guard.get_mut(&ip) {
+            if let Some(until) = entry.blocked_until {
+                if now < until {
+                    return true;
+                }
+                guard.remove(&ip);
+            }
+        }
+        false
+    }
+
+    fn record_failure(&self, ip: IpAddr) {
+        let mut guard = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        if guard.len() >= 256 {
+            guard.retain(|_, entry| {
+                entry.blocked_until.is_some_and(|until| until > now)
+                    || now.duration_since(entry.window_start) < AUTH_FAILURE_WINDOW
+            });
+        }
+        let entry = guard.entry(ip).or_insert_with(|| AuthFailure {
+            failures: 0,
+            window_start: now,
+            blocked_until: None,
+        });
+        if now.duration_since(entry.window_start) > AUTH_FAILURE_WINDOW {
+            entry.failures = 0;
+            entry.window_start = now;
+            entry.blocked_until = None;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        if entry.failures >= AUTH_MAX_FAILURES {
+            entry.failures = 0;
+            entry.blocked_until = Some(now + AUTH_LOCKOUT);
+        }
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&ip);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
     listener: TcpListener,
@@ -370,7 +506,9 @@ async fn accept_loop(
     busy: Arc<AtomicBool>,
     active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
     server_started: Instant,
+    auth_limiter: Arc<AuthLimiter>,
 ) {
+    let mut last_preempt: Option<Instant> = None;
     while !shutdown.load(Ordering::SeqCst) {
         let accepted = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await;
         let (stream, peer) = match accepted {
@@ -385,22 +523,32 @@ async fn accept_loop(
 
         configure_tcp_stream(&stream);
 
+        if auth_limiter.is_blocked(peer.ip()) {
+            tokio::spawn(reject_connection(stream, RejectReason::TooManyAttempts));
+            continue;
+        }
+
         if busy.swap(true, Ordering::SeqCst) {
-            // 若旧连接超过 STALE_PREEMPT_MS 无任何入站包（如 Wi-Fi 掉线半开），主动断开并让位。
-            let stale_cancel = {
-                let guard = active_session
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
+            // 若旧连接超过 STALE_PREEMPT_MS 无任何入站包（如 Wi-Fi 掉线半开），主动断开并让位；
+            // 同时限制抢占频率，避免被恶意连接反复重置会话。
+            let preempt_allowed = last_preempt
+                .map(|at| at.elapsed() >= PREEMPT_COOLDOWN)
+                .unwrap_or(true);
+            let stale_cancel = if preempt_allowed {
+                let guard = active_session.lock().unwrap_or_else(|p| p.into_inner());
                 guard.as_ref().and_then(|handle| {
                     let now_ms = elapsed_ms(server_started);
                     let last_ms = handle.last_activity_ms.load(Ordering::Relaxed);
                     (now_ms.saturating_sub(last_ms) >= STALE_PREEMPT_MS)
                         .then(|| handle.cancel.clone())
                 })
+            } else {
+                None
             };
 
             let mut claimed = false;
             if let Some(cancel) = stale_cancel {
+                last_preempt = Some(Instant::now());
                 tracing::info!(%peer, "检测到旧连接疑似僵死，尝试抢占释放会话槽位");
                 cancel.notify_waiters();
                 let wait_until = Instant::now() + Duration::from_millis(600);
@@ -438,6 +586,7 @@ async fn accept_loop(
         let busy = busy.clone();
         let active_session = active_session.clone();
         let server_shutdown = shutdown.clone();
+        let auth_limiter = auth_limiter.clone();
         tokio::spawn(async move {
             handle_client(
                 stream,
@@ -451,6 +600,7 @@ async fn accept_loop(
                 last_activity_ms,
                 session_cancel,
                 cancel_reason,
+                auth_limiter,
             )
             .await;
             *active_session.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -460,7 +610,7 @@ async fn accept_loop(
 }
 
 async fn reject_connection(stream: TcpStream, reason: RejectReason) {
-    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+    let Ok(ws) = accept_client_ws(stream).await else {
         return;
     };
     let (mut sink, _stream) = ws.split();
@@ -583,6 +733,7 @@ async fn handle_client(
     last_activity_ms: Arc<AtomicU64>,
     session_cancel: Arc<Notify>,
     cancel_reason: Arc<Mutex<Option<String>>>,
+    auth_limiter: Arc<AuthLimiter>,
 ) {
     match run_session(
         stream,
@@ -596,6 +747,7 @@ async fn handle_client(
         last_activity_ms,
         session_cancel,
         cancel_reason,
+        auth_limiter,
     )
     .await
     {
@@ -624,28 +776,36 @@ async fn run_session(
     last_activity_ms: Arc<AtomicU64>,
     session_cancel: Arc<Notify>,
     cancel_reason: Arc<Mutex<Option<String>>>,
+    auth_limiter: Arc<AuthLimiter>,
 ) -> Result<String> {
-    let ws = tokio::time::timeout(Duration::from_secs(5), tokio_tungstenite::accept_async(stream))
+    let ws = tokio::time::timeout(Duration::from_secs(5), accept_client_ws(stream))
         .await
-        .context("WebSocket 握手超时")?
-        .context("WebSocket 握手失败")?;
+        .context("WebSocket 握手超时")??;
     let (mut sink, mut incoming) = ws.split();
 
-    // ---- 握手 ----
+    // ---- 握手：先下发随机挑战，主控端用 HMAC-SHA256(token, nonce) 应答，密码本身不上线 ----
+    let nonce = generate_nonce()?;
+    let challenge = ControlMessage::Challenge {
+        nonce: nonce.clone(),
+    };
+    sink.send(Message::Text(serde_json::to_string(&challenge)?.into()))
+        .await
+        .context("发送握手挑战失败")?;
+
     let hello = match read_hello(&mut incoming).await? {
         Some(hello) => hello,
         None => return Ok("对端在握手阶段断开".to_string()),
     };
     last_activity_ms.store(elapsed_ms(server_started), Ordering::Relaxed);
 
-    let (version, client, token, client_codecs, client_audio) = match hello {
+    let (version, client, proof, client_codecs, client_audio) = match hello {
         ControlMessage::Hello {
             version,
             client,
-            token,
+            proof,
             codecs,
             audio,
-        } => (version, client, token, codecs, audio),
+        } => (version, client, proof, codecs, audio),
         other => {
             send_reject(&mut sink, RejectReason::VersionMismatch).await;
             return Err(anyhow::anyhow!("握手消息非法：{other:?}"));
@@ -659,10 +819,16 @@ async fn run_session(
         ));
     }
 
-    if !opts.token.is_empty() && token != opts.token {
-        send_reject(&mut sink, RejectReason::BadToken).await;
-        return Ok("连接密码错误".to_string());
+    if !opts.token.is_empty() {
+        let expected = auth_proof(&opts.token, &nonce);
+        if !constant_time_eq(expected.as_bytes(), proof.as_bytes()) {
+            auth_limiter.record_failure(peer.ip());
+            tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+            send_reject(&mut sink, RejectReason::BadToken).await;
+            return Ok("连接密码错误".to_string());
+        }
     }
+    auth_limiter.record_success(peer.ip());
 
     // ---- 准备采集源（可能触发 macOS 录屏权限提示） ----
     let config = opts.encoder.clone().sanitized();
@@ -692,11 +858,13 @@ async fn run_session(
         origin_x: display.x,
         origin_y: display.y,
     };
+    let shared_screen = Arc::new(Mutex::new(screen));
 
     // 在阻塞线程中完成硬件编码器选择/首次探测，避免阻塞 tokio 运行时。
     let config_for_encoder = config.clone();
+    let codecs_for_encoder = client_codecs.clone();
     let encoder = tokio::task::spawn_blocking(move || {
-        select_encoder(config_for_encoder, &client_codecs)
+        select_encoder(config_for_encoder, &codecs_for_encoder)
     })
     .await
     .context("初始化视频编码器任务失败")?;
@@ -743,6 +911,10 @@ async fn run_session(
         format: video_format,
         encoder: encoder_name.clone(),
         audio: welcome_audio,
+        displays: opts.displays.clone(),
+        active_display_id: opts.display_id,
+        swap_cmd_ctrl: opts.swap_cmd_ctrl,
+        allow_input: opts.allow_input,
     };
     sink.send(Message::Text(serde_json::to_string(&welcome)?.into()))
         .await
@@ -760,7 +932,11 @@ async fn run_session(
     });
 
     // ---- 四通道分离：高优先级控制信令 + 低延迟音频流 + 浅缓冲视频流 + 低优先级文件传输 ----
-    let video_cap = if video_format == VideoFormat::H264 { 8 } else { 2 };
+    let video_cap = if video_format == VideoFormat::H264 {
+        8
+    } else {
+        2
+    };
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
     let (audio_tx, audio_rx) = mpsc::channel::<Message>(16);
     let (video_tx, video_rx) = mpsc::channel::<Message>(video_cap);
@@ -772,7 +948,7 @@ async fn run_session(
         file_tx,
     });
 
-    let input = InputPump::spawn(screen, opts.swap_cmd_ctrl, opts.allow_input);
+    let input = InputPump::spawn(shared_screen.clone(), opts.swap_cmd_ctrl, opts.allow_input);
     let input_tx = input.tx.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let keyframe_request = Arc::new(AtomicBool::new(true));
@@ -780,6 +956,7 @@ async fn run_session(
     let counters = Arc::new(Counters::default());
     let flow = Arc::new(FlowControl::new());
 
+    let (reconfig_tx, reconfig_rx) = mpsc::channel::<CaptureCommand>(8);
     let mut writer = tokio::spawn(writer_loop(ctrl_rx, audio_rx, video_rx, file_rx, sink));
     let mut reader = tokio::spawn(reader_loop(
         incoming,
@@ -792,6 +969,7 @@ async fn run_session(
         opts.receive_dir,
         server_started,
         last_activity_ms,
+        reconfig_tx,
     ));
 
     let audio_handle = if let Some(src) = audio_source {
@@ -810,7 +988,10 @@ async fn run_session(
     let capture = spawn_capture(
         source,
         encoder,
-        config.fps,
+        config,
+        opts.source_factory.clone(),
+        client_codecs,
+        shared_screen.clone(),
         video_tx,
         shutdown.clone(),
         keyframe_request.clone(),
@@ -818,6 +999,7 @@ async fn run_session(
         flow.clone(),
         events.clone(),
         capture_done_tx,
+        reconfig_rx,
     );
 
     let stats_task = tokio::spawn(stats_loop(
@@ -825,7 +1007,7 @@ async fn run_session(
         counters.clone(),
         stats.clone(),
         events.clone(),
-        screen,
+        shared_screen.clone(),
         shutdown.clone(),
     ));
 
@@ -873,11 +1055,12 @@ async fn run_session(
     }
     drop(capture);
     drop(input);
+    let end_screen = screen_snapshot(&shared_screen);
     *stats
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = StreamStats {
-        screen_width: screen.width,
-        screen_height: screen.height,
+        screen_width: end_screen.width,
+        screen_height: end_screen.height,
         ..Default::default()
     };
 
@@ -886,8 +1069,7 @@ async fn run_session(
 
 async fn read_hello<S>(incoming: &mut S) -> Result<Option<ControlMessage>>
 where
-    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
-        + Unpin,
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -983,6 +1165,7 @@ async fn reader_loop(
     receive_dir: PathBuf,
     server_started: Instant,
     last_activity_ms: Arc<AtomicU64>,
+    reconfig_tx: mpsc::Sender<CaptureCommand>,
 ) -> String {
     // 主控端每 3 秒发一次 Ping；12 秒收不到任何消息即判定掉线，避免长时间占死会话槽位。
     let mut file_receiver = FileReceiver::new(receive_dir);
@@ -1020,6 +1203,22 @@ async fn reader_loop(
                     ControlMessage::SetAudio { enabled } => {
                         audio_enabled.store(enabled, Ordering::Release);
                     }
+                    ControlMessage::SetQuality {
+                        fps,
+                        bitrate_kbps,
+                        max_width,
+                        jpeg_quality,
+                    } => {
+                        let _ = reconfig_tx.try_send(CaptureCommand::Quality {
+                            fps: fps.clamp(1, 60),
+                            bitrate_kbps: bitrate_kbps.clamp(500, 100_000),
+                            max_width: max_width.clamp(320, 3840),
+                            jpeg_quality: jpeg_quality.clamp(20, 95),
+                        });
+                    }
+                    ControlMessage::SetDisplay { display_id } => {
+                        let _ = reconfig_tx.try_send(CaptureCommand::Display { display_id });
+                    }
                     ControlMessage::FrameAck { sequence } => {
                         flow.ack(sequence);
                     }
@@ -1043,7 +1242,10 @@ async fn reader_loop(
                         });
                         match file_receiver.offer(transfer_id, &path, size, is_dir) {
                             Ok(OfferOutcome::Accepted) => {
-                                send_ctrl_msg(&ctrl_tx, &ControlMessage::FileAccept { transfer_id });
+                                send_ctrl_msg(
+                                    &ctrl_tx,
+                                    &ControlMessage::FileAccept { transfer_id },
+                                );
                             }
                             Ok(OfferOutcome::Completed { saved_path }) => {
                                 send_ctrl_msg(
@@ -1106,7 +1308,8 @@ async fn reader_loop(
                 if bytes.len() >= FILE_FRAME_HEADER_LEN
                     && u16::from_be_bytes([bytes[0], bytes[1]]) == FILE_FRAME_MAGIC
                 {
-                    let header = match FileChunkHeader::from_bytes(&bytes[..FILE_FRAME_HEADER_LEN]) {
+                    let header = match FileChunkHeader::from_bytes(&bytes[..FILE_FRAME_HEADER_LEN])
+                    {
                         Ok(h) => h,
                         Err(err) => {
                             tracing::warn!(error = %err, "忽略非法文件分片帧头");
@@ -1269,12 +1472,15 @@ fn dispatch_encoded_frame(
     last_sent_seq: &mut u32,
     last_sent_at: &mut Instant,
 ) {
+    // 使用会话级连续序号，编码器重建（画质切换 / 切换显示器）后不会回到 0，
+    // 保证 FlowControl 与主控端帧序号始终单调递增。
+    let sequence = last_sent_seq.wrapping_add(1);
     let header = FrameHeader::new(
         packet.format,
         packet.keyframe,
         packet.width,
         packet.height,
-        packet.sequence,
+        sequence,
         packet.pts_ms,
     );
     let payload_len = packet.data.len();
@@ -1291,7 +1497,7 @@ fn dispatch_encoded_frame(
         Ok(()) => {
             counters.frames.fetch_add(1, Ordering::Relaxed);
             counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
-            *last_sent_seq = packet.sequence;
+            *last_sent_seq = sequence;
             *last_sent_at = Instant::now();
         }
         Err(_) => {
@@ -1363,11 +1569,33 @@ fn spawn_audio(
         .expect("创建音频采集线程失败")
 }
 
+/// 会话进行中的采集/编码重配指令。
+enum CaptureCommand {
+    Quality {
+        fps: u32,
+        bitrate_kbps: u32,
+        max_width: u32,
+        jpeg_quality: u8,
+    },
+    Display {
+        display_id: Option<u32>,
+    },
+}
+
+fn screen_snapshot(screen: &Arc<Mutex<ScreenInfo>>) -> ScreenInfo {
+    *screen
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_capture(
     mut source: Box<dyn FrameSource>,
     mut encoder: Box<dyn VideoEncoder>,
-    fps: u32,
+    mut config: EncoderConfig,
+    factory: SourceFactory,
+    client_codecs: Vec<VideoFormat>,
+    shared_screen: Arc<Mutex<ScreenInfo>>,
     video_tx: mpsc::Sender<Message>,
     shutdown: Arc<AtomicBool>,
     keyframe_request: Arc<AtomicBool>,
@@ -1375,9 +1603,14 @@ fn spawn_capture(
     flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
     capture_done_tx: oneshot::Sender<String>,
+    mut reconfig_rx: mpsc::Receiver<CaptureCommand>,
 ) -> std::thread::JoinHandle<()> {
-    let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
-    let max_in_flight = if encoder.format() == VideoFormat::H264 { 12 } else { 3 };
+    let mut frame_budget = Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
+    let mut max_in_flight = if encoder.format() == VideoFormat::H264 {
+        12
+    } else {
+        3
+    };
 
     std::thread::Builder::new()
         .name("neardesk-capture".into())
@@ -1392,6 +1625,91 @@ fn spawn_capture(
             let mut last_frame: Option<RawFrame> = None;
 
             while !shutdown.load(Ordering::SeqCst) {
+                while let Ok(command) = reconfig_rx.try_recv() {
+                    match command {
+                        CaptureCommand::Quality {
+                            fps,
+                            bitrate_kbps,
+                            max_width,
+                            jpeg_quality,
+                        } => {
+                            let next = EncoderConfig {
+                                fps,
+                                bitrate_kbps,
+                                max_width,
+                                jpeg_quality,
+                                codec: config.codec,
+                            }
+                            .sanitized();
+                            let next_encoder = select_encoder(next.clone(), &client_codecs);
+                            let format = next_encoder.format();
+                            let encoder_name = next_encoder.backend_name().to_string();
+                            encoder = next_encoder;
+                            config = next;
+                            frame_budget =
+                                Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
+                            max_in_flight = if format == VideoFormat::H264 { 12 } else { 3 };
+                            last_frame = None;
+                            keyframe_request.store(true, Ordering::SeqCst);
+                            let screen = screen_snapshot(&shared_screen);
+                            let _ = events.send(SessionEvent::StreamStarted {
+                                width: screen.width,
+                                height: screen.height,
+                                format,
+                                encoder: encoder_name,
+                            });
+                        }
+                        CaptureCommand::Display { display_id } => {
+                            let capture_opts = CaptureOptions {
+                                display_id,
+                                fps: config.fps,
+                                max_width: config.max_width,
+                            };
+                            match factory(capture_opts) {
+                                Ok(next_source) => {
+                                    let display = next_source.display().clone();
+                                    let next_screen = ScreenInfo {
+                                        width: display.width,
+                                        height: display.height,
+                                        scale_factor: display.scale_factor.max(0.1),
+                                        origin_x: display.x,
+                                        origin_y: display.y,
+                                    };
+                                    let next_encoder =
+                                        select_encoder(config.clone(), &client_codecs);
+                                    let format = next_encoder.format();
+                                    let encoder_name = next_encoder.backend_name().to_string();
+                                    source = next_source;
+                                    encoder = next_encoder;
+                                    max_in_flight =
+                                        if format == VideoFormat::H264 { 12 } else { 3 };
+                                    *shared_screen
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                        next_screen;
+                                    last_frame = None;
+                                    keyframe_request.store(true, Ordering::SeqCst);
+                                    let _ = events.send(SessionEvent::StreamStarted {
+                                        width: next_screen.width,
+                                        height: next_screen.height,
+                                        format,
+                                        encoder: encoder_name,
+                                    });
+                                    tracing::info!(
+                                        display_id = ?display_id,
+                                        "会话已切换采集显示器"
+                                    );
+                                }
+                                Err(err) => {
+                                    let message = format!("切换显示器失败：{err:#}");
+                                    tracing::warn!(error = %err, "切换显示器失败");
+                                    let _ = events.send(SessionEvent::Error { message });
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if flow.wait_for_credit(
                     last_sent_seq,
                     last_sent_at,
@@ -1496,7 +1814,7 @@ async fn stats_loop(
     counters: Arc<Counters>,
     stats: Arc<Mutex<StreamStats>>,
     events: mpsc::UnboundedSender<SessionEvent>,
-    screen: ScreenInfo,
+    shared_screen: Arc<Mutex<ScreenInfo>>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -1521,6 +1839,7 @@ async fn stats_loop(
         last_captured = captured;
         last_bytes = bytes;
 
+        let screen = screen_snapshot(&shared_screen);
         let snapshot = StreamStats {
             fps: delta_frames as f32,
             capture_fps: delta_captured as f32,
@@ -1614,7 +1933,11 @@ mod session_tests {
             if n >= self.limit {
                 self.shutdown.store(true, Ordering::SeqCst);
             }
-            Ok(RawFrame::unchanged(self.info.width, self.info.height, u64::from(n)))
+            Ok(RawFrame::unchanged(
+                self.info.width,
+                self.info.height,
+                u64::from(n),
+            ))
         }
     }
 
@@ -1654,7 +1977,23 @@ mod session_tests {
         let handle = spawn_capture(
             source,
             encoder,
-            10,
+            EncoderConfig {
+                fps: 10,
+                codec: neardesk_codec::VideoCodecPreference::Jpeg,
+                ..Default::default()
+            },
+            Arc::new(|_| {
+                Ok(Box::new(neardesk_capture::MockFrameSource::new(64, 48))
+                    as Box<dyn FrameSource>)
+            }),
+            vec![VideoFormat::Jpeg],
+            Arc::new(Mutex::new(ScreenInfo {
+                width: 64,
+                height: 48,
+                scale_factor: 1.0,
+                origin_x: 0,
+                origin_y: 0,
+            })),
             video_tx,
             shutdown,
             Arc::new(AtomicBool::new(false)),
@@ -1662,6 +2001,7 @@ mod session_tests {
             Arc::new(FlowControl::new()),
             events_tx,
             done_tx,
+            mpsc::channel(1).1,
         );
         handle.join().unwrap();
 

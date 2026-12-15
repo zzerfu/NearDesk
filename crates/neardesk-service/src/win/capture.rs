@@ -116,7 +116,15 @@ fn scaled_even_dimensions(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) 
     (even_w, even_h)
 }
 
-fn draw_cursor_on_dc(mem_dc: HDC, origin_x: i32, origin_y: i32, src_w: u32, src_h: u32, out_w: u32, out_h: u32) {
+fn draw_cursor_on_dc(
+    mem_dc: HDC,
+    origin_x: i32,
+    origin_y: i32,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+) {
     let mut ci: CURSORINFO = unsafe { std::mem::zeroed() };
     ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
     if unsafe { GetCursorInfo(&mut ci) } == 0
@@ -139,7 +147,8 @@ fn draw_cursor_on_dc(mem_dc: HDC, origin_x: i32, origin_y: i32, src_w: u32, src_
     let draw_x = (rel_x * scale_x).round() as i32;
     let draw_y = (rel_y * scale_y).round() as i32;
 
-    if draw_x < -128 || draw_y < -128 || draw_x > out_w as i32 + 128 || draw_y > out_h as i32 + 128 {
+    if draw_x < -128 || draw_y < -128 || draw_x > out_w as i32 + 128 || draw_y > out_h as i32 + 128
+    {
         return;
     }
 
@@ -318,26 +327,18 @@ fn handle_capture_client(pipe_handle: OwnedHandle, my_session_id: u32, shutdown:
             }
         }
 
-        let magic = u32::from_le_bytes(req_buf[0..4].try_into().unwrap());
+        let magic = u32::from_le_bytes([req_buf[0], req_buf[1], req_buf[2], req_buf[3]]);
         if magic != CAPTURE_MAGIC {
             tracing::warn!(magic, "收到无效的安全桌面抓屏魔数，断开管道");
             break;
         }
-        let x = i32::from_le_bytes(req_buf[4..8].try_into().unwrap());
-        let y = i32::from_le_bytes(req_buf[8..12].try_into().unwrap());
-        let width = u32::from_le_bytes(req_buf[12..16].try_into().unwrap());
-        let height = u32::from_le_bytes(req_buf[16..20].try_into().unwrap());
-        let max_width = u32::from_le_bytes(req_buf[20..24].try_into().unwrap());
+        let x = i32::from_le_bytes([req_buf[4], req_buf[5], req_buf[6], req_buf[7]]);
+        let y = i32::from_le_bytes([req_buf[8], req_buf[9], req_buf[10], req_buf[11]]);
+        let width = u32::from_le_bytes([req_buf[12], req_buf[13], req_buf[14], req_buf[15]]);
+        let height = u32::from_le_bytes([req_buf[16], req_buf[17], req_buf[18], req_buf[19]]);
+        let max_width = u32::from_le_bytes([req_buf[20], req_buf[21], req_buf[22], req_buf[23]]);
 
-        match capture_region_bgra(
-            &mut desktop,
-            x,
-            y,
-            width,
-            height,
-            max_width,
-            &mut pixel_buf,
-        ) {
+        match capture_region_bgra(&mut desktop, x, y, width, height, max_width, &mut pixel_buf) {
             Ok((out_w, out_h)) => {
                 let mut hdr = [0u8; 16];
                 hdr[0..4].copy_from_slice(&0u32.to_le_bytes());
@@ -368,7 +369,10 @@ fn handle_capture_client(pipe_handle: OwnedHandle, my_session_id: u32, shutdown:
     drop(file);
 }
 
-pub fn spawn_capture_server(my_session_id: u32, shutdown: Arc<AtomicBool>) -> Result<JoinHandle<()>> {
+pub fn spawn_capture_server(
+    my_session_id: u32,
+    shutdown: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name("neardesk-svc-cap".into())
         .spawn(move || {

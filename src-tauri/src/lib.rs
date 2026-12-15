@@ -88,14 +88,27 @@ fn build_macos_menu<R: tauri::Runtime>(
         .build()?;
 
     MenuBuilder::new(app)
-        .items(&[
-            &app_menu,
-            &file_menu,
-            &edit_menu,
-            &view_menu,
-            &window_menu,
-        ])
+        .items(&[&app_menu, &file_menu, &edit_menu, &view_menu, &window_menu])
         .build()
+}
+
+#[cfg(windows)]
+fn apply_windows_rounded_corners(window: &tauri::WebviewWindow) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let pref = DWMWCP_ROUND;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd.0,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &pref as *const _ as _,
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -128,6 +141,10 @@ pub fn run() {
             {
                 let menu = build_macos_menu(app.handle())?;
                 app.set_menu(menu)?;
+            }
+            #[cfg(windows)]
+            if let Some(window) = app.get_webview_window("main") {
+                apply_windows_rounded_corners(&window);
             }
             if let Ok(downloads) = app.path().download_dir() {
                 if let Ok(mut rx) = app.state::<AppState>().viewer_receiver.lock() {

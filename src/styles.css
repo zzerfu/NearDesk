@@ -36,7 +36,20 @@
   --shadow-popover: 0 14px 36px rgba(0, 0, 0, 0.52);
   --shadow-toast: 0 14px 34px rgba(0, 0, 0, 0.45);
   --backdrop: rgba(0, 0, 0, 0.6);
-  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.18);
+  --glow: rgba(88, 140, 255, 0.08);
+  --window-ring: rgba(255, 255, 255, 0.14);
+  --radius-xs: 6px;
+  --radius-sm: 9px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+  --radius-window: 12px;
+  --shadow-control: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.18), 0 10px 28px rgba(0, 0, 0, 0.14);
+  --shadow-hover: 0 2px 4px rgba(0, 0, 0, 0.2), 0 14px 34px rgba(0, 0, 0, 0.22);
+  --focus-ring: 0 0 0 3px rgba(59, 130, 246, 0.24);
   color-scheme: dark;
 }
 
@@ -78,7 +91,13 @@
   --shadow-popover: 0 12px 32px rgba(15, 23, 42, 0.16);
   --shadow-toast: 0 10px 28px rgba(15, 23, 42, 0.14);
   --backdrop: rgba(15, 23, 42, 0.32);
-  --scrollbar-thumb: rgba(15, 23, 42, 0.18);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.2);
+  --glow: rgba(37, 99, 235, 0.06);
+  --window-ring: rgba(15, 23, 42, 0.16);
+  --shadow-control: 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.05), 0 10px 26px rgba(15, 23, 42, 0.08);
+  --shadow-hover: 0 2px 4px rgba(15, 23, 42, 0.07), 0 14px 32px rgba(15, 23, 42, 0.12);
+  --focus-ring: 0 0 0 3px rgba(37, 99, 235, 0.18);
   color-scheme: light;
 }
 
@@ -90,6 +109,11 @@ html,
 body {
   height: 100%;
   margin: 0;
+}
+
+html.platform-macos.is-tauri,
+html.platform-macos.is-tauri body {
+  background: transparent;
 }
 
 body {
@@ -114,24 +138,47 @@ select {
   user-select: text;
 }
 
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
 .app {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100vh;
-  background: var(--bg);
+  background:
+    radial-gradient(900px 480px at 88% -12%, var(--glow), transparent 62%),
+    var(--bg);
+  overflow: hidden;
+}
+
+html.platform-macos.is-tauri .app {
+  border-radius: var(--radius-window);
+  box-shadow: inset 0 0 0 1px var(--window-ring);
+}
+
+html.platform-macos.is-tauri.is-maximized .app,
+html.platform-macos.is-tauri .app.is-fullscreen {
+  border-radius: 0;
+  box-shadow: none;
 }
 
 /* ----------------------------------------------------------- 集成标题栏 */
 
 .titlebar {
-  height: 44px;
+  height: 46px;
   flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   background: var(--surface);
   border-bottom: 1px solid var(--line);
-  padding-left: 14px;
+  padding-left: 16px;
 }
 
 .titlebar-left {
@@ -227,21 +274,23 @@ select {
 /* Windows 标题栏按钮 */
 .win-controls {
   display: flex;
-  align-items: stretch;
-  height: 100%;
+  align-items: center;
+  gap: 2px;
+  height: auto;
   margin-left: 4px;
 }
 
 .win-btn {
-  width: 46px;
-  height: 100%;
+  width: 36px;
+  height: 28px;
   border: none;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--muted);
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
 .win-btn svg {
@@ -255,7 +304,7 @@ select {
 }
 
 .win-btn.close:hover {
-  background: #c42b1c;
+  background: #e5484d;
   color: #fff;
 }
 
@@ -264,9 +313,9 @@ select {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-width: 68px;
-  padding: 3px 9px;
-  border-radius: 6px;
+  min-width: 72px;
+  padding: 4px 11px;
+  border-radius: var(--radius-pill);
   border: 1px solid var(--line);
   background: var(--surface-2);
   color: var(--muted);
@@ -301,17 +350,17 @@ select {
 }
 
 .icon-btn {
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: var(--radius-md);
   background: transparent;
   color: var(--muted);
   display: grid;
   place-items: center;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
 }
 
 .icon-btn svg {
@@ -320,8 +369,9 @@ select {
 }
 
 .icon-btn.small {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
 }
 
 .icon-btn.small svg {
@@ -333,6 +383,10 @@ select {
   background: var(--surface-2);
   border-color: var(--line);
   color: var(--text);
+}
+
+.icon-btn:active {
+  transform: scale(0.94);
 }
 
 /* ----------------------------------------------------------- 工作区布局 */
@@ -349,12 +403,17 @@ select {
   border-right: 1px solid var(--line);
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  padding: 12px;
   overflow-y: auto;
 }
 
 .rail-section {
-  padding: 16px;
-  border-bottom: 1px solid var(--line);
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+  box-shadow: var(--shadow-control);
 }
 
 .section-head {
@@ -362,7 +421,7 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 
 .rail-section h2 {
@@ -398,21 +457,26 @@ select {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 8px 10px;
+  padding: 9px 12px;
   margin-bottom: 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
-  background: var(--bg);
+  background: var(--input-bg);
   color: var(--text);
   font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   font-size: 12px;
   cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  box-shadow: var(--shadow-control);
+  transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
 }
 
 .address-box:hover:not(:disabled) {
   border-color: var(--line-strong);
-  background: var(--surface-2);
+  background: var(--surface-hover);
+}
+
+.address-box:active:not(:disabled) {
+  transform: scale(0.99);
 }
 
 .address-box:disabled {
@@ -468,12 +532,13 @@ select {
 
 .received-text-box {
   margin-top: 12px;
-  padding: 9px 10px;
-  border-radius: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
-  background: var(--bg);
+  background: var(--input-bg);
+  box-shadow: var(--shadow-control);
   display: grid;
-  gap: 7px;
+  gap: 8px;
 }
 
 .received-text-head {
@@ -514,8 +579,8 @@ select {
 .received-text-item {
   width: 100%;
   text-align: left;
-  padding: 6px 8px;
-  border-radius: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--text);
@@ -525,7 +590,7 @@ select {
   word-break: break-word;
   user-select: text;
   cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  transition: border-color 0.14s ease, background 0.14s ease;
 }
 
 .received-text-item:hover {
@@ -536,11 +601,11 @@ select {
 .rail-transfer-btn {
   margin-top: 12px;
   width: 100%;
-  height: 36px;
-  padding: 0 11px;
-  border-radius: 8px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
-  background: var(--bg);
+  background: var(--input-bg);
   color: var(--text);
   display: flex;
   align-items: center;
@@ -549,12 +614,13 @@ select {
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  box-shadow: var(--shadow-control);
+  transition: border-color 0.16s ease, background 0.16s ease;
 }
 
 .rail-transfer-btn:hover {
   border-color: var(--line-strong);
-  background: var(--surface-2);
+  background: var(--surface-hover);
 }
 
 .rail-transfer-btn.drag-over {
@@ -580,7 +646,7 @@ select {
   min-width: 20px;
   height: 18px;
   padding: 0 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--surface-2);
   border: 1px solid var(--line);
   color: var(--muted);
@@ -626,8 +692,8 @@ select {
 
 .transfer-empty {
   padding: 28px 14px;
-  border: 1px dashed var(--line);
-  border-radius: 8px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-md);
   text-align: center;
   font-size: 12.5px;
   color: var(--muted);
@@ -644,18 +710,18 @@ select {
 
 .transfer-list {
   display: grid;
-  gap: 6px;
+  gap: 7px;
   max-height: 168px;
   overflow-y: auto;
 }
 
 .transfer-item {
-  padding: 6px 8px;
-  border-radius: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--line);
   background: var(--surface);
   display: grid;
-  gap: 4px;
+  gap: 5px;
 }
 
 .transfer-top {
@@ -690,7 +756,7 @@ select {
 
 .transfer-bar {
   height: 3px;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--track-bg);
   overflow: hidden;
 }
@@ -711,8 +777,8 @@ select {
 
 .hint {
   margin: 12px 0 0;
-  padding: 8px 10px;
-  border-radius: 7px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
   background: var(--warn-bg);
   border: 1px solid var(--warn-border);
   font-size: 11.5px;
@@ -739,23 +805,25 @@ select {
 
 .connect-form {
   display: grid;
-  gap: 8px;
+  gap: 10px;
 }
 
 .rail-foot {
   margin-top: auto;
-  padding: 12px 16px;
+  padding: 4px 4px 6px;
   font-size: 11.5px;
   color: var(--muted);
 }
 
 kbd {
-  padding: 1px 5px;
+  display: inline-block;
+  padding: 2px 6px;
   border: 1px solid var(--line-strong);
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   font-size: 11px;
-  background: var(--surface-2);
+  background: var(--surface);
   color: var(--text);
+  box-shadow: var(--shadow-control);
 }
 
 /* -------------------------------------------------------------- 开关 */
@@ -763,8 +831,8 @@ kbd {
 .switch {
   position: relative;
   display: inline-block;
-  width: 38px;
-  height: 22px;
+  width: 40px;
+  height: 24px;
   flex: none;
 }
 
@@ -777,23 +845,23 @@ kbd {
 .slider {
   position: absolute;
   inset: 0;
-  border-radius: 999px;
+  border-radius: var(--radius-pill);
   background: var(--switch-track);
-  transition: background 0.16s ease;
+  transition: background 0.18s ease;
   cursor: pointer;
 }
 
 .slider::before {
   content: "";
   position: absolute;
-  width: 16px;
-  height: 16px;
+  width: 18px;
+  height: 18px;
   left: 3px;
   top: 3px;
   border-radius: 50%;
   background: var(--switch-thumb);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-  transition: transform 0.16s ease, background 0.16s ease;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), background 0.18s ease;
 }
 
 .switch input:checked + .slider {
@@ -817,18 +885,27 @@ input[type="password"],
 input[type="number"],
 select {
   width: 100%;
-  padding: 7px 10px;
-  border-radius: 7px;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
   background: var(--input-bg);
   outline: none;
   font-size: 13px;
-  transition: border-color 0.14s ease;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
+}
+
+input[type="text"]:hover,
+input[type="password"]:hover,
+input[type="number"]:hover,
+select:hover {
+  border-color: var(--line-strong);
 }
 
 input:focus,
 select:focus {
   border-color: var(--accent);
+  box-shadow: var(--focus-ring);
 }
 
 .btn {
@@ -839,12 +916,14 @@ select:focus {
   border: 1px solid var(--line-strong);
   background: var(--surface-2);
   color: var(--text);
-  border-radius: 7px;
-  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  padding: 8px 14px;
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+  box-shadow: var(--shadow-control);
+  transition: background 0.16s ease, border-color 0.16s ease, opacity 0.16s ease,
+    transform 0.12s ease, box-shadow 0.16s ease;
   white-space: nowrap;
 }
 
@@ -858,6 +937,10 @@ select:focus {
   border-color: var(--btn-hover-border);
 }
 
+.btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
 .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -867,6 +950,7 @@ select:focus {
   background: var(--accent);
   border-color: var(--accent);
   color: #fff;
+  box-shadow: 0 4px 14px rgba(59, 130, 246, 0.28);
 }
 
 .btn.primary:hover:not(:disabled) {
@@ -877,12 +961,13 @@ select:focus {
 .btn.ghost {
   background: transparent;
   border-color: var(--line);
+  box-shadow: none;
 }
 
 .btn.mini {
-  padding: 5px 10px;
+  padding: 6px 11px;
   font-size: 12px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 
 .btn.danger {
@@ -902,7 +987,7 @@ select:focus {
   position: relative;
   min-width: 0;
   min-height: 0;
-  background: var(--bg);
+  background: transparent;
   display: flex;
   flex-direction: column;
 }
@@ -912,7 +997,7 @@ select:focus {
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 24px 28px;
+  padding: 26px 30px;
   overflow-y: auto;
 }
 
@@ -932,13 +1017,13 @@ select:focus {
 
 .lobby-title h1 {
   margin: 0;
-  font-size: 16px;
+  font-size: 17px;
   font-weight: 600;
 }
 
 .count-pill {
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
   font-size: 11.5px;
   color: var(--muted);
   background: var(--surface-2);
@@ -949,7 +1034,7 @@ select:focus {
 .peer-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
+  gap: 14px;
   align-content: start;
 }
 
@@ -959,16 +1044,20 @@ select:focus {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px;
+  padding: 16px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--surface);
-  transition: border-color 0.14s ease, background 0.14s ease;
+  box-shadow: var(--shadow-card);
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease,
+    box-shadow 0.18s ease;
 }
 
 .peer:hover {
   border-color: var(--line-strong);
   background: var(--surface-2);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-hover);
 }
 
 .peer-info {
@@ -1000,18 +1089,19 @@ select:focus {
 .peer-token input {
   flex: 1;
   min-width: 0;
-  padding: 5px 8px;
+  padding: 6px 10px;
   font-size: 12.5px;
 }
 
 .empty {
   grid-column: 1 / -1;
-  padding: 36px 20px;
-  border: 1px dashed var(--line);
-  border-radius: 10px;
+  padding: 40px 24px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-lg);
   color: var(--muted);
   font-size: 13px;
   text-align: center;
+  background: var(--surface);
 }
 
 /* ----------------------------------------------------------- 远程画面 */
@@ -1044,13 +1134,16 @@ select:focus {
   transform: translateX(-50%);
   max-width: calc(100% - 20px);
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
+  gap: 4px 8px;
+  padding: 5px 12px;
+  border-radius: var(--radius-lg);
   background: rgba(16, 18, 22, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(12px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(14px);
   font-size: 11px;
   color: #cfd5df;
   font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -1076,8 +1169,8 @@ select:focus {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
   font-weight: 600;
   color: #f3f4f6;
-  width: 96px;
-  flex: none;
+  max-width: 110px;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -1098,24 +1191,39 @@ select:focus {
 }
 
 .hud-codec {
-  width: 5.5ch;
+  min-width: 4.5ch;
   text-align: center;
 }
 
 .hud-fps {
-  width: 11.5ch;
+  min-width: 5.5ch;
 }
 
 .hud-kbps {
-  width: 15.5ch;
+  min-width: 8ch;
 }
 
 .hud-latency {
-  width: 6.5ch;
+  min-width: 4.5ch;
 }
 
 .hud-res {
-  width: 19ch;
+  min-width: 9ch;
+}
+
+.hud-badge {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.12);
+  color: #e8ebf1;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.hud-badge.hidden {
+  display: none;
 }
 
 .player-dock {
@@ -1142,13 +1250,13 @@ select:focus {
   max-width: 100%;
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 5px 8px;
-  border-radius: 999px;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: var(--radius-pill);
   background: rgba(16, 18, 22, 0.86);
   border: 1px solid rgba(255, 255, 255, 0.13);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(16px);
   opacity: 0;
   transform: translateY(calc(100% + 18px)) scale(0.96);
   pointer-events: none;
@@ -1170,12 +1278,12 @@ select:focus {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  padding: 5px 14px 4px;
+  padding: 6px 16px 5px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-bottom: none;
-  border-radius: 10px 10px 0 0;
+  border-radius: 14px 14px 0 0;
   background: rgba(16, 18, 22, 0.72);
-  backdrop-filter: blur(10px);
+  backdrop-filter: blur(12px);
   cursor: pointer;
   opacity: 0.68;
   pointer-events: auto;
@@ -1223,20 +1331,60 @@ select:focus {
   flex: none;
 }
 
+.player-select {
+  height: 28px;
+  max-width: 132px;
+  padding: 0 22px 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-pill);
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #eceef2;
+  font-size: 11px;
+  cursor: pointer;
+  flex: none;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, #aab2c0 50%),
+    linear-gradient(135deg, #aab2c0 50%, transparent 50%);
+  background-position: calc(100% - 12px) 12px, calc(100% - 8px) 12px;
+  background-size: 4px 4px, 4px 4px;
+  background-repeat: no-repeat;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.player-select:hover {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.player-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.player-select option {
+  background: #1c1f24;
+  color: #eceef2;
+}
+
+.player-select.hidden {
+  display: none;
+}
+
 .player-btn {
   position: relative;
-  width: 30px;
-  height: 30px;
+  width: 32px;
+  height: 32px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 999px;
+  border-radius: 50%;
   background: transparent;
   color: #eceef2;
   display: grid;
   place-items: center;
   cursor: pointer;
   flex: none;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
 }
 
 .player-btn svg {
@@ -1246,6 +1394,10 @@ select:focus {
 
 .player-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.12);
+}
+
+.player-btn:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .player-btn.active {
@@ -1305,20 +1457,21 @@ select:focus {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px;
-  border-radius: 11px;
+  padding: 7px;
+  border-radius: var(--radius-lg);
   background: var(--popover-bg);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-popover);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
   z-index: 4;
 }
 
 .text-send {
   flex: 1;
   min-width: 0;
-  padding: 6px 10px;
+  padding: 7px 12px;
   font-size: 12.5px;
+  border-radius: var(--radius-md);
 }
 
 .btn-dot {
@@ -1337,14 +1490,14 @@ select:focus {
   left: 50%;
   transform: translateX(-50%);
   width: min(380px, 90vw);
-  padding: 10px 12px;
-  border-radius: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
   background: var(--popover-bg);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-popover);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
   display: grid;
-  gap: 8px;
+  gap: 9px;
   z-index: 4;
 }
 
@@ -1367,8 +1520,8 @@ select:focus {
 
 .drop-overlay {
   position: absolute;
-  inset: 12px;
-  border-radius: 12px;
+  inset: 14px;
+  border-radius: var(--radius-lg);
   border: 2px dashed var(--accent);
   background: rgba(17, 24, 39, 0.78);
   backdrop-filter: blur(4px);
@@ -1450,15 +1603,16 @@ select:focus {
   width: min(580px, 92vw);
   padding: 0;
   border: 1px solid var(--line-strong);
-  border-radius: 12px;
+  border-radius: var(--radius-xl);
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--shadow-dialog);
+  overflow: hidden;
 }
 
 .dialog::backdrop {
   background: var(--backdrop);
-  backdrop-filter: blur(4px);
+  backdrop-filter: blur(6px);
 }
 
 .dialog form {
@@ -1470,7 +1624,7 @@ select:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 18px;
+  padding: 16px 20px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -1481,9 +1635,9 @@ select:focus {
 }
 
 .settings-body {
-  padding: 16px 18px;
+  padding: 18px 20px;
   display: grid;
-  gap: 18px;
+  gap: 16px;
   max-height: 70vh;
   overflow-y: auto;
 }
@@ -1491,6 +1645,10 @@ select:focus {
 .settings-group {
   display: grid;
   gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
 }
 
 .group-label {
@@ -1502,7 +1660,7 @@ select:focus {
 
 .field {
   display: grid;
-  gap: 5px;
+  gap: 6px;
 }
 
 .field.is-disabled {
@@ -1530,7 +1688,7 @@ select:focus {
   display: grid;
   gap: 6px;
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--line);
   background: var(--bg);
 }
@@ -1606,31 +1764,72 @@ select:focus {
 
 .check-list {
   display: grid;
-  gap: 8px;
+  gap: 4px;
 }
 
 .check {
   display: flex;
-  align-items: center;
-  gap: 8px;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 10px;
+  margin: 0 -6px;
+  border-radius: var(--radius-sm);
   font-size: 12.5px;
+  line-height: 1.45;
   color: var(--text-secondary);
   cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.check:hover {
+  background: var(--surface-hover);
 }
 
 .check input[type="checkbox"] {
-  accent-color: var(--accent);
+  -webkit-appearance: none;
+  appearance: none;
+  flex: none;
+  width: 17px;
+  height: 17px;
+  margin: 1px 0 0;
+  border-radius: var(--radius-xs);
+  border: 1.5px solid var(--line-strong);
+  background: var(--input-bg);
+  display: grid;
+  place-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.check input[type="checkbox"]::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  transform: scale(0);
+  transition: transform 0.12s ease;
+  background: #fff;
+  clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+}
+
+.check input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(59, 130, 246, 0.3);
+}
+
+.check input[type="checkbox"]:checked::before {
+  transform: scale(1);
 }
 
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 18px;
+  gap: 10px;
+  padding: 14px 20px;
   border-top: 1px solid var(--line);
   background: var(--surface);
-  border-bottom-left-radius: 12px;
-  border-bottom-right-radius: 12px;
+  border-bottom-left-radius: var(--radius-xl);
+  border-bottom-right-radius: var(--radius-xl);
 }
 
 /* ------------------------------------------------------------ toast */
@@ -1640,13 +1839,14 @@ select:focus {
   left: 50%;
   bottom: 22px;
   transform: translate(-50%, 14px);
-  padding: 8px 14px;
-  border-radius: 8px;
-  background: var(--surface-2);
+  padding: 10px 16px;
+  border-radius: var(--radius-lg);
+  background: var(--popover-bg);
   border: 1px solid var(--line-strong);
   color: var(--text);
   font-size: 12.5px;
   box-shadow: var(--shadow-toast);
+  backdrop-filter: blur(12px);
   opacity: 0;
   transition: opacity 0.18s ease, transform 0.18s ease;
   z-index: 50;
@@ -1668,13 +1868,13 @@ select:focus {
 }
 
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
 }
 
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar-thumb);
-  border-radius: 8px;
+  border-radius: var(--radius-pill);
 }
 
 ::-webkit-scrollbar-track {

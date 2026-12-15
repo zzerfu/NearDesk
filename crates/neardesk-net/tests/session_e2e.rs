@@ -10,14 +10,16 @@ use neardesk_capture::{
 use neardesk_codec::{EncoderConfig, VideoCodecPreference};
 use neardesk_net::{AudioSourceFactory, HostServer, SessionEvent, SessionOptions, SourceFactory};
 use neardesk_protocol::{
-    AudioFormat, AudioFrameHeader, AudioStreamInfo, ControlMessage, FileChunkHeader, FrameHeader,
-    InputEvent, MouseBtn, RejectReason, VideoFormat, AUDIO_FRAME_HEADER_LEN, AUDIO_FRAME_MAGIC,
-    FILE_FRAME_HEADER_LEN, FILE_FRAME_MAGIC, FRAME_HEADER_LEN, FRAME_MAGIC, PROTOCOL_VERSION,
+    auth_proof, AudioFormat, AudioFrameHeader, AudioStreamInfo, ControlMessage, FileChunkHeader,
+    FrameHeader, InputEvent, MouseBtn, RejectReason, VideoFormat, AUDIO_FRAME_HEADER_LEN,
+    AUDIO_FRAME_MAGIC, FILE_FRAME_HEADER_LEN, FILE_FRAME_MAGIC, FRAME_HEADER_LEN, FRAME_MAGIC,
+    PROTOCOL_VERSION,
 };
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -44,6 +46,7 @@ fn mock_options(token: &str) -> SessionOptions {
         allow_input: false,
         enable_audio: false,
         receive_dir: std::env::temp_dir().join("neardesk_e2e_default"),
+        displays: Vec::new(),
         source_factory: factory,
         audio_source_factory: audio_factory,
     }
@@ -58,6 +61,31 @@ async fn connect(port: u16) -> Client {
 async fn send_json(client: &mut Client, message: &ControlMessage) {
     let json = serde_json::to_string(message).unwrap();
     client.send(Message::Text(json.into())).await.unwrap();
+}
+
+async fn send_hello(
+    client: &mut Client,
+    version: u16,
+    client_name: &str,
+    token: &str,
+    codecs: Vec<VideoFormat>,
+    audio: bool,
+) {
+    let nonce = match next_control(client, Duration::from_secs(3)).await {
+        ControlMessage::Challenge { nonce } => nonce,
+        other => panic!("期望 Challenge，实际 {other:?}"),
+    };
+    send_json(
+        client,
+        &ControlMessage::Hello {
+            version,
+            client: client_name.into(),
+            proof: auth_proof(token, &nonce),
+            codecs,
+            audio,
+        },
+    )
+    .await;
 }
 
 async fn next_control(client: &mut Client, timeout: Duration) -> ControlMessage {
@@ -108,15 +136,13 @@ async fn streams_frames_and_accepts_input() {
     let (server, port, mut events) = start_host("").await;
     let mut client = connect(port).await;
 
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "integration-test".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "integration-test",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
 
@@ -143,7 +169,10 @@ async fn streams_frames_and_accepts_input() {
     let header = FrameHeader::from_bytes(&frame[..FRAME_HEADER_LEN]).expect("帧头解析失败");
     assert_eq!((header.width, header.height), (320, 200));
     assert!(header.keyframe);
-    assert_eq!(&frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + 2], &[0xFF, 0xD8]);
+    assert_eq!(
+        &frame[FRAME_HEADER_LEN..FRAME_HEADER_LEN + 2],
+        &[0xFF, 0xD8]
+    );
 
     // 输入事件不应打断会话
     send_json(
@@ -221,15 +250,13 @@ async fn rejects_wrong_token_and_frees_slot_for_next_client() {
 
     // 1) 密码错误必须被拒绝
     let mut bad = connect(port).await;
-    send_json(
+    send_hello(
         &mut bad,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "intruder".into(),
-            token: "wrong".into(),
-            codecs: vec![],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "intruder",
+        "wrong",
+        vec![],
+        false,
     )
     .await;
     match next_control(&mut bad, Duration::from_secs(3)).await {
@@ -240,15 +267,13 @@ async fn rejects_wrong_token_and_frees_slot_for_next_client() {
 
     // 2) 正确密码可以连上，说明上面的拒绝没有把占位标记漏掉
     let mut good = connect(port).await;
-    send_json(
+    send_hello(
         &mut good,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "owner".into(),
-            token: "s3cret".into(),
-            codecs: vec![],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "owner",
+        "s3cret",
+        vec![],
+        false,
     )
     .await;
     assert!(matches!(
@@ -261,18 +286,35 @@ async fn rejects_wrong_token_and_frees_slot_for_next_client() {
 }
 
 #[tokio::test]
+async fn rejects_disallowed_web_origin() {
+    let (server, port, _events) = start_host("").await;
+    let url = format!("ws://127.0.0.1:{port}");
+    let mut request = url.into_client_request().expect("构造握手请求失败");
+    request
+        .headers_mut()
+        .insert("Origin", "http://evil.example".parse().unwrap());
+    let result = connect_async(request).await;
+    match result {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 403, "非白名单 Origin 应返回 403");
+        }
+        Err(other) => panic!("期望 HTTP 403，实际错误 {other:?}"),
+        Ok(_) => panic!("非白名单 Origin 不应建立连接"),
+    }
+    server.stop();
+}
+
+#[tokio::test]
 async fn rejects_mismatched_protocol_version() {
     let (server, port, _events) = start_host("").await;
     let mut client = connect(port).await;
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION + 1,
-            client: "future".into(),
-            token: String::new(),
-            codecs: vec![],
-            audio: false,
-        },
+        PROTOCOL_VERSION + 1,
+        "future",
+        "",
+        vec![],
+        false,
     )
     .await;
     match next_control(&mut client, Duration::from_secs(3)).await {
@@ -287,15 +329,13 @@ async fn stats_report_capture_and_encoded_fps() {
     let (server, port, _events) = start_host("").await;
     let mut client = connect(port).await;
 
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "stats-test".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "stats-test",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
 
@@ -317,9 +357,7 @@ async fn stats_report_capture_and_encoded_fps() {
     for _ in 0..3 {
         match next_control(&mut client, Duration::from_secs(3)).await {
             ControlMessage::Stats {
-                fps,
-                capture_fps,
-                ..
+                fps, capture_fps, ..
             } => {
                 // tokio interval 的首个 tick 可能早于采集线程启动，先等待有统计数据的窗口。
                 if fps > 0.0 && capture_fps > 0.0 {
@@ -342,15 +380,13 @@ async fn frame_ack_flow_control_keeps_stream_flowing() {
     let (server, port, _events) = start_host("").await;
     let mut client = connect(port).await;
 
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "ack-test".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "ack-test",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
 
@@ -387,15 +423,13 @@ async fn streams_audio_and_honors_set_audio_toggle() {
     let port = server.addr().port();
 
     let mut client = connect(port).await;
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "audio-test".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: true,
-        },
+        PROTOCOL_VERSION,
+        "audio-test",
+        "",
+        vec![VideoFormat::Jpeg],
+        true,
     )
     .await;
 
@@ -447,7 +481,10 @@ async fn streams_audio_and_honors_set_audio_toggle() {
             tokio::time::timeout(Duration::from_millis(40), client.next()).await
         {
             let magic = u16::from_be_bytes([bin[0], bin[1]]);
-            assert_ne!(magic, AUDIO_FRAME_MAGIC, "SetAudio(false) 后不应再发送音频帧");
+            assert_ne!(
+                magic, AUDIO_FRAME_MAGIC,
+                "SetAudio(false) 后不应再发送音频帧"
+            );
         }
     }
 
@@ -495,15 +532,13 @@ async fn viewer_transfers_file_and_nested_folder_to_host() {
     let port = server.addr().port();
 
     let mut client = connect(port).await;
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "file-viewer".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "file-viewer",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
     assert!(matches!(
@@ -586,15 +621,13 @@ async fn host_transfers_file_to_viewer() {
     let (server, port, mut events) = start_host("").await;
     let mut client = connect(port).await;
 
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "file-rx-viewer".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "file-rx-viewer",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
     assert!(matches!(
@@ -680,9 +713,7 @@ impl FrameSource for UacSimSource {
     }
 
     fn next_frame(&mut self) -> anyhow::Result<RawFrame> {
-        let step = self
-            .tick
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let step = self.tick.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pts = self.started.elapsed().as_millis() as u64;
         // 前 4 帧模拟正在打开 UAC 时连接（采集被安全桌面拒绝），随后恢复实时画面。
         if step < 4 {
@@ -734,15 +765,13 @@ async fn secure_desktop_hold_keeps_session_alive_and_recovers() {
     let port = server.addr().port();
 
     let mut client = connect(port).await;
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "uac-viewer".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "uac-viewer",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
 
@@ -776,15 +805,13 @@ async fn host_disconnect_client_kicks_viewer_and_keeps_server_running() {
     let (server, port, mut events) = start_host("").await;
     let mut client = connect(port).await;
 
-    send_json(
+    send_hello(
         &mut client,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "kick-test".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "kick-test",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
 
@@ -817,15 +844,13 @@ async fn host_disconnect_client_kicks_viewer_and_keeps_server_running() {
     assert!(saw_disconnected, "预期收到 ClientDisconnected 事件");
 
     let mut client2 = connect(port).await;
-    send_json(
+    send_hello(
         &mut client2,
-        &ControlMessage::Hello {
-            version: PROTOCOL_VERSION,
-            client: "reconnect-after-kick".into(),
-            token: String::new(),
-            codecs: vec![VideoFormat::Jpeg],
-            audio: false,
-        },
+        PROTOCOL_VERSION,
+        "reconnect-after-kick",
+        "",
+        vec![VideoFormat::Jpeg],
+        false,
     )
     .await;
     assert!(matches!(
