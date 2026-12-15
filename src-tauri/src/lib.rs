@@ -135,15 +135,19 @@ pub fn run() {
                 }
                 return;
             }
-            if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-                )
-            {
-                let app = window.app_handle();
-                app.state::<AppState>().screensaver.on_host_stopped(app);
-                macos_helper::close_aux_windows(app);
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::Focused(false) => {
+                        macos_helper::release_relative_mouse_mode(window.app_handle());
+                    }
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                        let app = window.app_handle();
+                        macos_helper::release_relative_mouse_mode(app);
+                        app.state::<AppState>().screensaver.on_host_stopped(app);
+                        macos_helper::close_aux_windows(app);
+                    }
+                    _ => {}
+                }
             }
         })
         .setup(move |app| {
@@ -212,6 +216,7 @@ pub fn run() {
             commands::close_permission_drag_helper,
             commands::start_window_drag,
             commands::start_drag_app_bundle,
+            commands::set_relative_mouse_mode,
             commands::reveal_app_in_finder,
             commands::relaunch_app,
             commands::broadcast_theme,

@@ -503,6 +503,11 @@ pub enum InputEvent {
         x_ratio: f64,
         y_ratio: f64,
     },
+    /// 相对鼠标位移（3D 游戏视角/指针锁定模式，Windows 下发送原生 `MOUSEEVENTF_MOVE` 相对输入）。
+    MouseMoveRel {
+        dx: i32,
+        dy: i32,
+    },
     MouseButton {
         button: MouseBtn,
         down: bool,

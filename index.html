@@ -192,6 +192,7 @@
               <span id="hudResolution" class="hud-cell hud-res">—</span>
               <span id="hudReadonly" class="hud-badge hidden">只读观看</span>
               <span id="hudSwap" class="hud-badge hidden">⌘/Ctrl 已互换</span>
+              <span id="hudRelMouse" class="hud-badge hidden">游戏鼠标 · ⌘/Ctrl+Alt+G 退出</span>
             </div>
 
             <div id="textPopover" class="text-popover hidden">
@@ -256,6 +257,13 @@
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M16 10a6 6 0 1 1-1.6-4.1"/>
                     <path d="M16 3.5v3.2h-3.2"/>
+                  </svg>
+                </button>
+                <button id="btnRelMouse" class="player-btn" type="button" title="3D 游戏鼠标（相对移动，⌘/Ctrl+Alt+G 切换）" aria-label="3D 游戏鼠标">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="10" cy="10" r="5.5"/>
+                    <path d="M10 2.5v3M10 14.5v3M2.5 10h3M14.5 10h3"/>
+                    <circle cx="10" cy="10" r="1.2" fill="currentColor" stroke="none"/>
                   </svg>
                 </button>
                 <span class="player-sep"></span>

@@ -152,6 +152,9 @@ mod tests {
                 },
             },
             ServiceRequest::Input {
+                event: InputEvent::MouseMoveRel { dx: 18, dy: -7 },
+            },
+            ServiceRequest::Input {
                 event: InputEvent::MouseButton {
                     button: MouseBtn::Right,
                     down: true,

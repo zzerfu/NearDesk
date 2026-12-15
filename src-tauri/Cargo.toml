@@ -25,6 +25,7 @@ neardesk-protocol.workspace = true
 neardesk-capture.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [
     "NSArray",
@@ -35,6 +36,7 @@ objc2-foundation = { version = "0.3", features = [
     "NSURL",
 ] }
 objc2-app-kit = { version = "0.3", features = [
+    "block2",
     "NSApplication",
     "NSDragging",
     "NSDraggingItem",

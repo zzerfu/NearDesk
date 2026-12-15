@@ -27,6 +27,8 @@ import {
   loadSettings,
   localInfo,
   onMacosPermissionsChanged,
+  onRelativeMouseDelta,
+  onRelativeMouseState,
   onSessionEvent,
   onSettingsSaved,
   onThemeBroadcast,
@@ -36,6 +38,7 @@ import {
   openSettingsWindow,
   openTransfersWindow,
   scanPeers,
+  setRelativeMouseMode,
   startHost,
   stopHost,
   toHostConfig,
@@ -116,6 +119,7 @@ const dom = {
   hudResolution: el<HTMLSpanElement>("hudResolution"),
   hudReadonly: el<HTMLSpanElement>("hudReadonly"),
   hudSwap: el<HTMLSpanElement>("hudSwap"),
+  hudRelMouse: el<HTMLSpanElement>("hudRelMouse"),
   playerDock: el<HTMLDivElement>("playerDock"),
   playerBar: el<HTMLDivElement>("playerBar"),
   playerDockHandle: el<HTMLButtonElement>("playerDockHandle"),
@@ -124,6 +128,7 @@ const dom = {
   iconAudioOff: el<SVGSVGElement>("iconAudioOff"),
   audioVolume: el<HTMLInputElement>("audioVolume"),
   btnKeyframe: el<HTMLButtonElement>("btnKeyframe"),
+  btnRelMouse: el<HTMLButtonElement>("btnRelMouse"),
   viewerQuality: el<HTMLSelectElement>("viewerQuality"),
   viewerDisplay: el<HTMLSelectElement>("viewerDisplay"),
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
@@ -670,6 +675,7 @@ function renderAudioControls(): void {
 }
 
 function leaveViewer(): void {
+  exitRelativeMouse(true);
   setWindowFullscreenUi(false);
   void exitFullscreenIfNeeded();
   if (renderRafId !== null) {
@@ -1169,12 +1175,138 @@ function toRatio(event: MouseEvent): { x: number; y: number } | null {
 
 let pendingMove: { x: number; y: number } | null = null;
 let moveScheduled = false;
+let relativeMouseActive = false;
+let nativeRelativeMouse = false;
+let pendingRelX = 0;
+let pendingRelY = 0;
+let relMoveScheduled = false;
 let activeButtons = 0;
 let wheelAccX = 0;
 let wheelAccY = 0;
 const remoteKeysDown = new Set<string>();
 let inputTextComposing = false;
 let lastInputTextCompositionEndAt = 0;
+
+function isMacHostApp(): boolean {
+  return (appInfo?.os ?? "") === "macos" || /mac/i.test(navigator.userAgent);
+}
+
+function setRelativeMouseUi(active: boolean): void {
+  relativeMouseActive = active;
+  dom.btnRelMouse.classList.toggle("active", active);
+  dom.hudRelMouse.classList.toggle("hidden", !active);
+  dom.hudRelMouse.textContent = isMacHostApp()
+    ? "游戏鼠标 · ⌘/Ctrl+Option+G 退出"
+    : "游戏鼠标 · Esc / Ctrl+Alt+G 退出";
+  if (active) {
+    dom.textPopover.classList.add("hidden");
+    dom.btnTextToggle.classList.remove("active");
+    dom.filePopover.classList.add("hidden");
+    dom.btnFileToggle.classList.remove("active");
+    playerDockHovered = false;
+    collapsePlayerBarNow();
+    dom.canvas.focus();
+  } else {
+    pendingRelX = 0;
+    pendingRelY = 0;
+    relMoveScheduled = false;
+  }
+}
+
+function flushRelativeMove(): void {
+  relMoveScheduled = false;
+  if (!stream || !relativeMouseActive) {
+    pendingRelX = 0;
+    pendingRelY = 0;
+    return;
+  }
+  const dx = Math.trunc(pendingRelX);
+  const dy = Math.trunc(pendingRelY);
+  if (dx !== 0 || dy !== 0) {
+    pendingRelX -= dx;
+    pendingRelY -= dy;
+    stream.sendInput({ kind: "mouse_move_rel", dx, dy });
+  }
+}
+
+function enqueueRelativeMove(dx: number, dy: number): void {
+  if (!stream || !relativeMouseActive) return;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+  if (dx === 0 && dy === 0) return;
+  pendingRelX += dx;
+  pendingRelY += dy;
+  if (!relMoveScheduled) {
+    relMoveScheduled = true;
+    window.requestAnimationFrame(flushRelativeMove);
+  }
+}
+
+async function enterRelativeMouse(): Promise<void> {
+  if (!stream || dom.viewer.classList.contains("hidden")) return;
+  if (relativeMouseActive) return;
+  const rect = dom.canvas.getBoundingClientRect();
+  const anchorX = rect.left + rect.width * 0.5;
+  const anchorY = rect.top + rect.height * 0.5;
+  try {
+    const handledNatively = await setRelativeMouseMode(true, anchorX, anchorY);
+    if (handledNatively) {
+      nativeRelativeMouse = true;
+      setRelativeMouseUi(true);
+      toast("已开启 3D 游戏鼠标（按 ⌘/Ctrl+Option+G 退出）");
+      return;
+    }
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), "error");
+    return;
+  }
+
+  nativeRelativeMouse = false;
+  try {
+    const req = dom.canvas.requestPointerLock as (options?: {
+      unadjustedMovement?: boolean;
+    }) => Promise<void> | void;
+    try {
+      const maybePromise = req.call(dom.canvas, { unadjustedMovement: true });
+      if (maybePromise && typeof maybePromise.then === "function") {
+        await maybePromise;
+      }
+    } catch {
+      const maybePromise = req.call(dom.canvas);
+      if (maybePromise && typeof maybePromise.then === "function") {
+        await maybePromise;
+      }
+    }
+  } catch {
+    toast("当前环境无法锁定鼠标指针", "error");
+  }
+}
+
+function exitRelativeMouse(silent = false): void {
+  const wasActive = relativeMouseActive || document.pointerLockElement === dom.canvas;
+  if (nativeRelativeMouse || isMacHostApp()) {
+    nativeRelativeMouse = false;
+    void setRelativeMouseMode(false).catch(() => undefined);
+  }
+  if (document.pointerLockElement) {
+    try {
+      document.exitPointerLock();
+    } catch {
+      /* 忽略指针锁定退出异常 */
+    }
+  }
+  setRelativeMouseUi(false);
+  if (wasActive && !silent) {
+    toast("已退出 3D 游戏鼠标");
+  }
+}
+
+function toggleRelativeMouse(): void {
+  if (relativeMouseActive) {
+    exitRelativeMouse(false);
+  } else {
+    void enterRelativeMouse();
+  }
+}
 
 function isTextPopoverOpen(): boolean {
   return !dom.textPopover.classList.contains("hidden");
@@ -1236,14 +1368,45 @@ function bindInputHandlers(): void {
   };
 
   canvas.addEventListener("mousemove", (event) => {
+    if (relativeMouseActive) {
+      if (!nativeRelativeMouse && document.pointerLockElement === canvas) {
+        enqueueRelativeMove(event.movementX, event.movementY);
+      }
+      return;
+    }
     if (activeButtons !== 0) return;
     enqueueMouseMove(event);
   });
 
   // 按住鼠标拖拽时监听 window 级 mousemove，避免拖拽靠近画面边缘或标题栏时指针短暂出界导致拖动中断。
   window.addEventListener("mousemove", (event) => {
+    if (relativeMouseActive) {
+      if (!nativeRelativeMouse && document.pointerLockElement === canvas && event.target !== canvas) {
+        enqueueRelativeMove(event.movementX, event.movementY);
+      }
+      return;
+    }
     if (activeButtons === 0) return;
     enqueueMouseMove(event);
+  });
+
+  document.addEventListener("pointerlockchange", () => {
+    if (nativeRelativeMouse) return;
+    const locked = document.pointerLockElement === canvas;
+    if (locked && stream && !dom.viewer.classList.contains("hidden")) {
+      setRelativeMouseUi(true);
+      toast("已开启 3D 游戏鼠标（按 Esc 或 Ctrl+Alt+G 退出）");
+    } else if (!locked && relativeMouseActive) {
+      setRelativeMouseUi(false);
+      toast("已退出 3D 游戏鼠标");
+    }
+  });
+
+  document.addEventListener("pointerlockerror", () => {
+    if (!nativeRelativeMouse) {
+      setRelativeMouseUi(false);
+      toast("鼠标指针锁定失败，请先点击画面后再试", "error");
+    }
   });
 
   canvas.addEventListener("mousedown", (event) => {
@@ -1257,8 +1420,11 @@ function bindInputHandlers(): void {
     if (!isTextPopoverOpen()) {
       canvas.focus();
     }
-    // 点击前先立即同步鼠标坐标，防止 rAF 节流导致点在上一帧位置。
-    sendExactPosition(event);
+    // 3D 游戏相对鼠标模式下不补发绝对坐标，避免开火/右键瞄准时视角瞬间跳变。
+    if (!relativeMouseActive) {
+      // 点击前先立即同步鼠标坐标，防止 rAF 节流导致点在上一帧位置。
+      sendExactPosition(event);
+    }
     activeButtons |= 1 << event.button;
     const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
     stream.sendInput({ kind: "mouse_button", button, down: true });
@@ -1270,7 +1436,9 @@ function bindInputHandlers(): void {
     if (!stream) return;
     if ((activeButtons & (1 << event.button)) === 0) return;
     activeButtons &= ~(1 << event.button);
-    sendExactPosition(event);
+    if (!relativeMouseActive) {
+      sendExactPosition(event);
+    }
     const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
     stream.sendInput({ kind: "mouse_button", button, down: false });
   });
@@ -1315,9 +1483,22 @@ function bindInputHandlers(): void {
         return;
       }
 
-      if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === "f") {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.altKey &&
+        (event.code === "KeyF" || event.key.toLowerCase() === "f")
+      ) {
         event.preventDefault();
         void toggleFullscreen();
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        event.altKey &&
+        (event.code === "KeyG" || event.key.toLowerCase() === "g")
+      ) {
+        event.preventDefault();
+        toggleRelativeMouse();
         return;
       }
       if (event.key === "F5" || event.key === "F12") return;
@@ -1343,6 +1524,7 @@ function bindInputHandlers(): void {
 
   // 窗口失焦（如 Cmd+Tab / Alt+Tab 切走）时释放远端修饰键与鼠标按钮，防止卡键。
   window.addEventListener("blur", () => {
+    exitRelativeMouse(true);
     activeButtons = 0;
     wheelAccX = 0;
     wheelAccY = 0;
@@ -1355,6 +1537,7 @@ function bindInputHandlers(): void {
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      exitRelativeMouse(true);
       activeButtons = 0;
       remoteKeysDown.clear();
       stream?.releaseModifiers();
@@ -1712,6 +1895,16 @@ async function bootstrap(): Promise<void> {
     audioPlayer?.setVolume(vol);
   });
   dom.btnKeyframe.addEventListener("click", () => stream?.requestKeyframe());
+  dom.btnRelMouse.addEventListener("click", () => toggleRelativeMouse());
+  void onRelativeMouseDelta(({ dx, dy }) => {
+    enqueueRelativeMove(dx, dy);
+  });
+  void onRelativeMouseState((active) => {
+    if (nativeRelativeMouse || !active) {
+      if (!active) nativeRelativeMouse = false;
+      setRelativeMouseUi(active);
+    }
+  });
   dom.btnTextToggle.addEventListener("click", () => {
     const hidden = dom.textPopover.classList.toggle("hidden");
     dom.btnTextToggle.classList.toggle("active", !hidden);

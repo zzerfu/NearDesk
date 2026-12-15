@@ -46,6 +46,7 @@ const dom = {
 let currentStatus: MacosPermissionsStatus | null = null;
 let lastTargetKind: "screen" | "accessibility" = "screen";
 let requestedScreenGrant = false;
+let requestedAccessGrant = false;
 
 function toast(message: string, kind: "info" | "error" = "info"): void {
   const node = document.createElement("div");
@@ -89,7 +90,9 @@ function renderStatus(status: MacosPermissionsStatus): void {
   dom.statusAccess.className = `perm-pill ${status.accessibility ? "ok" : "warn"}`;
   dom.noteAccess.textContent = status.accessibility
     ? "远程鼠标与键盘注入控制已就绪"
-    : "在系统设置勾选后立即生效，无需重启";
+    : requestedAccessGrant
+      ? "若已在系统设置中勾选仍未生效，请点击下方「重启应用生效」"
+      : "未授权时仅可观看画面；在系统设置勾选后若未立即生效请重启应用";
   dom.btnGrantAccess.textContent = status.accessibility ? "打开设置" : "前往授权";
   dom.btnGrantAccess.className = `btn mini ${status.accessibility ? "" : "primary"}`;
 
@@ -97,7 +100,10 @@ function renderStatus(status: MacosPermissionsStatus): void {
   dom.appPath.textContent = displayPath;
   dom.appPath.title = displayPath;
 
-  dom.btnRelaunch.classList.toggle("hidden", status.screen_recording);
+  dom.btnRelaunch.classList.toggle(
+    "hidden",
+    status.screen_recording && status.accessibility,
+  );
 }
 
 async function refreshPermissions(
@@ -135,6 +141,8 @@ async function grantPermission(kind: "screen" | "accessibility"): Promise<void> 
   lastTargetKind = kind;
   if (kind === "screen") {
     requestedScreenGrant = true;
+  } else {
+    requestedAccessGrant = true;
   }
   try {
     await openSystemSettings(kind);
@@ -198,6 +206,7 @@ async function bootstrap(): Promise<void> {
     void resetMacosPermissions("all")
       .then((status) => {
         requestedScreenGrant = false;
+        requestedAccessGrant = false;
         renderStatus(status);
         toast("已清理旧授权记录，请点击「前往授权」重新添加 NearDesk");
       })

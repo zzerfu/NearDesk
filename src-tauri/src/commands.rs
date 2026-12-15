@@ -378,6 +378,16 @@ pub async fn start_drag_app_bundle(window: WebviewWindow) -> Result<(), String> 
 }
 
 #[tauri::command]
+pub async fn set_relative_mouse_mode(
+    window: WebviewWindow,
+    enabled: bool,
+    anchor_x: Option<f64>,
+    anchor_y: Option<f64>,
+) -> Result<bool, String> {
+    macos_helper::set_relative_mouse_mode(&window, enabled, anchor_x, anchor_y)
+}
+
+#[tauri::command]
 pub fn reveal_app_in_finder() -> Result<String, String> {
     macos_helper::reveal_app_in_finder()
 }

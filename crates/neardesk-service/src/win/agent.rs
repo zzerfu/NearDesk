@@ -96,9 +96,12 @@ fn spawn_injector_thread() -> Result<(mpsc::Sender<InjectorCommand>, std::thread
                         if active_client_id != Some(client_id) {
                             continue;
                         }
-                        // 仅高频 MouseMove 走 30ms 节流；按键/点击/滚轮每次强制校对输入桌面，
+                        // 仅高频鼠标移动走 30ms 节流；按键/点击/滚轮每次强制校对输入桌面，
                         // 避免 UAC 弹出的瞬间点击依然投递到被遮挡的 Default 桌面而被丢弃。
-                        let force_desktop = !matches!(event, InputEvent::MouseMove { .. });
+                        let force_desktop = !matches!(
+                            event,
+                            InputEvent::MouseMove { .. } | InputEvent::MouseMoveRel { .. }
+                        );
                         desktop.ensure_input_desktop(force_desktop);
                         if let Some(inj) = injector.as_mut() {
                             if let Err(err) = inj.apply(&event) {

@@ -32,23 +32,21 @@ use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11DepthStencilView,
     ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
-    ID3D11Resource, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11Resource, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
     ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
-    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_FLAG, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
@@ -214,7 +212,7 @@ fn query_sdr_white_scale(device_name: &[u16; 32]) -> f32 {
         {
             return (white_level.SDRWhiteLevel as f32 / 1000.0).clamp(1.0, 12.5);
         }
-        break;
+        continue;
     }
     1.0
 }
@@ -394,14 +392,17 @@ cbuffer Params : register(b0) {
     float3 _pad;
 };
 Texture2D<float4> srcTex : register(t0);
-SamplerState linSampler : register(s0);
 
 float linearChannelToSrgb(float c) {
     return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
 }
 
+// 必须按 1:1 源分辨率逐像素 Load 还原到 sRGB，再由 VideoProcessor 在 sRGB 空间执行多抽头下采样：
+// 若在线性光 FP16 空间直接双线性缩放，白底黑字边缘会按线性均值抬高（0.5 -> sRGB 188/255）出现白边覆盖，
+// 且 Windows ClearType 次像素彩边会被放大并混叠为彩色字边。
 float4 ps_main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-    float3 raw = clamp(srcTex.SampleLevel(linSampler, uv, 0).rgb, 0.0, 100.0);
+    float3 sampled = srcTex.Load(int3(int2(pos.xy), 0)).rgb;
+    float3 raw = clamp(isfinite(sampled) ? sampled : 0.0, 0.0, 100.0);
     float3 rgb = raw * invSdrWhite;
     float peak = max(rgb.r, max(rgb.g, rgb.b));
     if (peak > 1.0) {
@@ -454,7 +455,6 @@ fn compile_hlsl(source: &str, entry: &[u8], target: &[u8]) -> Result<ID3DBlob> {
 struct HdrGpuTonemapper {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
-    sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
     cb: ID3D11Buffer,
     last_inv_sdr_white: Cell<f32>,
@@ -482,22 +482,6 @@ impl HdrGpuTonemapper {
             device
                 .CreatePixelShader(ps_bytes, None, Some(&mut ps))
                 .context("CreatePixelShader 失败")?;
-        }
-
-        let sampler_desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            ComparisonFunc: D3D11_COMPARISON_NEVER,
-            MaxLOD: f32::MAX,
-            ..Default::default()
-        };
-        let mut sampler: Option<ID3D11SamplerState> = None;
-        unsafe {
-            device
-                .CreateSamplerState(&sampler_desc, Some(&mut sampler))
-                .context("CreateSamplerState 失败")?;
         }
 
         let rast_desc = D3D11_RASTERIZER_DESC {
@@ -530,7 +514,6 @@ impl HdrGpuTonemapper {
         Ok(Self {
             vs: vs.ok_or_else(|| anyhow!("未返回 VertexShader"))?,
             ps: ps.ok_or_else(|| anyhow!("未返回 PixelShader"))?,
-            sampler: sampler.ok_or_else(|| anyhow!("未返回 SamplerState"))?,
             rasterizer: rasterizer.ok_or_else(|| anyhow!("未返回 RasterizerState"))?,
             cb: cb.ok_or_else(|| anyhow!("未返回 ConstantBuffer"))?,
             last_inv_sdr_white: Cell::new(-1.0),
@@ -542,8 +525,8 @@ impl HdrGpuTonemapper {
         context: &ID3D11DeviceContext,
         src_srv: &ID3D11ShaderResourceView,
         dst_rtv: &ID3D11RenderTargetView,
-        out_w: u32,
-        out_h: u32,
+        width: u32,
+        height: u32,
         inv_sdr_white: f32,
     ) -> Result<()> {
         if (self.last_inv_sdr_white.get() - inv_sdr_white).abs() > 1e-5 {
@@ -567,8 +550,8 @@ impl HdrGpuTonemapper {
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
-            Width: out_w as f32,
-            Height: out_h as f32,
+            Width: width as f32,
+            Height: height as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
@@ -584,7 +567,6 @@ impl HdrGpuTonemapper {
             context.VSSetShader(&self.vs, None);
             context.PSSetShader(&self.ps, None);
             context.PSSetShaderResources(0, Some(&[Some(src_srv.clone())]));
-            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             context.Draw(3, 0);
             context.OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
@@ -787,6 +769,8 @@ fn try_create_video_processor_stage(
         bottom: out_h as i32,
     };
     unsafe {
+        // 关闭驱动默认视频增强/锐化（AutoProcessingMode），防止黑字边缘产生白色振铃光晕。
+        video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
         video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
         video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
         video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
@@ -896,11 +880,12 @@ fn ensure_pipeline(
     let is_hdr_fp16 = src_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     let mode = if is_hdr_fp16 {
+        // HDR 优先级 1：先 1:1 在源分辨率精确还原 sRGB，再交由 VideoProcessor 在 sRGB 空间多抽头缩放到 NV12。
         if let Ok(vp) = try_create_video_processor_stage(
             device,
             context,
-            out_w,
-            out_h,
+            src_w,
+            src_h,
             out_w,
             out_h,
             fps,
@@ -928,18 +913,52 @@ fn ensure_pipeline(
                     is_hdr_fp16: true,
                 }
             }
+        } else if let Ok(vp_bgra) = try_create_video_processor_stage(
+            device,
+            context,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            fps,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            PixelFormat::Bgra,
+        ) {
+            // HDR 优先级 2：若驱动不支持 NV12 输出，仍保持 1:1 sRGB 还原 + VideoProcessor sRGB 缩放输出 BGRA。
+            if let Ok((tonemapper, hdr_input_tex, hdr_srv, tonemap_rtv)) =
+                create_hdr_tonemap_resources(device, src_w, src_h, &vp_bgra.input_tex)
+            {
+                GpuReadbackMode::HdrVideoProcessor {
+                    tonemapper,
+                    hdr_input_tex,
+                    hdr_srv,
+                    tonemap_rtv,
+                    vp: vp_bgra,
+                }
+            } else {
+                GpuReadbackMode::DirectStaging {
+                    staging_tex: create_staging_texture(
+                        device,
+                        src_w,
+                        src_h,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    )?,
+                    is_hdr_fp16: true,
+                }
+            }
         } else {
+            // HDR 优先级 3：无 VideoProcessor 时以源分辨率 1:1 还原 sRGB BGRA，避免在线性空间直接缩放。
             let bgra_tex = create_gpu_texture(
                 device,
-                out_w,
-                out_h,
+                src_w,
+                src_h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 D3D11_BIND_RENDER_TARGET.0 as u32,
             );
             match bgra_tex.and_then(|tex| {
                 let res = create_hdr_tonemap_resources(device, src_w, src_h, &tex)?;
                 let staging_tex =
-                    create_staging_texture(device, out_w, out_h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                    create_staging_texture(device, src_w, src_h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
                 Ok((tex, res, staging_tex))
             }) {
                 Ok((bgra_tex, (tonemapper, hdr_input_tex, hdr_srv, bgra_rtv), staging_tex)) => {
@@ -1013,10 +1032,12 @@ fn ensure_pipeline(
     };
 
     let (actual_w, actual_h) = match &mode {
-        GpuReadbackMode::VideoProcessor(_)
-        | GpuReadbackMode::HdrVideoProcessor { .. }
-        | GpuReadbackMode::HdrBgraStaging { .. } => (out_w, out_h),
-        GpuReadbackMode::DirectStaging { .. } => (src_w, src_h),
+        GpuReadbackMode::VideoProcessor(_) | GpuReadbackMode::HdrVideoProcessor { .. } => {
+            (out_w, out_h)
+        }
+        GpuReadbackMode::HdrBgraStaging { .. } | GpuReadbackMode::DirectStaging { .. } => {
+            (src_w, src_h)
+        }
     };
 
     *cache = Some(GpuReadbackPipeline {
@@ -1268,8 +1289,8 @@ fn capture_loop(
                         &context,
                         hdr_srv,
                         tonemap_rtv,
-                        pipe.out_w,
-                        pipe.out_h,
+                        pipe.src_w,
+                        pipe.src_h,
                         inv_sdr_white,
                     )
                     .is_ok()
@@ -1289,8 +1310,8 @@ fn capture_loop(
                         &context,
                         hdr_srv,
                         bgra_rtv,
-                        pipe.out_w,
-                        pipe.out_h,
+                        pipe.src_w,
+                        pipe.src_h,
                         inv_sdr_white,
                     )
                     .is_ok();

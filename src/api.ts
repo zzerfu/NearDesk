@@ -415,6 +415,35 @@ export async function startDragAppBundle(): Promise<void> {
   await invoke("start_drag_app_bundle");
 }
 
+export async function setRelativeMouseMode(
+  enabled: boolean,
+  anchorX?: number,
+  anchorY?: number,
+): Promise<boolean> {
+  if (!isTauri) return false;
+  return invoke<boolean>("set_relative_mouse_mode", {
+    enabled,
+    anchorX: anchorX ?? null,
+    anchorY: anchorY ?? null,
+  });
+}
+
+export async function onRelativeMouseDelta(
+  handler: (delta: { dx: number; dy: number }) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<{ dx: number; dy: number }>("neardesk-relative-mouse", (event) =>
+    handler(event.payload),
+  );
+}
+
+export async function onRelativeMouseState(
+  handler: (active: boolean) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<boolean>("neardesk-relative-mouse-state", (event) => handler(event.payload));
+}
+
 export async function revealAppInFinder(): Promise<string> {
   if (!isTauri) return "/Applications/NearDesk.app";
   return invoke<string>("reveal_app_in_finder");

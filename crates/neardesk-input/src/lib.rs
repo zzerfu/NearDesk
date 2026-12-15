@@ -90,7 +90,18 @@ pub struct InputInjector {
 
 impl InputInjector {
     pub fn new(screen: &ScreenInfo, swap_cmd_ctrl: bool, allow_input: bool) -> Result<Self> {
-        let enigo = Enigo::new(&Settings::default())
+        #[cfg(target_os = "macos")]
+        if !macos_mouse::has_post_event_permission() {
+            anyhow::bail!("未获得 macOS 合成事件注入权限（PostEvent），请确认已在辅助功能中重新授权并重启应用");
+        }
+        let settings = Settings {
+            // 启用 Windows 原生相对位移（MOUSEEVENTF_MOVE，不转成绝对坐标），
+            // 确保 3D 游戏通过 Raw Input / DirectInput 读取鼠标视角移动生效；
+            // 常规桌面 Coordinate::Abs 路径不受此选项影响。
+            windows_subject_to_mouse_speed_and_acceleration_level: true,
+            ..Settings::default()
+        };
+        let enigo = Enigo::new(&settings)
             .map_err(|err| anyhow::anyhow!("初始化输入注入失败：{err}"))
             .context("请确认已授予辅助功能权限")?;
         Ok(Self {
@@ -157,6 +168,19 @@ impl InputInjector {
                 #[cfg(not(target_os = "macos"))]
                 {
                     self.enigo.move_mouse(x, y, Coordinate::Abs)?;
+                }
+            }
+            InputEvent::MouseMoveRel { dx, dy } => {
+                if *dx != 0 || *dy != 0 {
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.macos_mouse
+                            .move_rel(*dx, *dy, &self.held_buttons, &self.held_keys)?;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        self.enigo.move_mouse(*dx, *dy, Coordinate::Rel)?;
+                    }
                 }
             }
             InputEvent::MouseButton { button, down } => {
@@ -434,22 +458,40 @@ fn map_fallback_char(key: &str) -> Option<Key> {
     None
 }
 
-/// 从输入队列取出下一条待执行事件；若为连续 `MouseMove`，只保留最后一次移动，
-/// 把紧随其后的点击或按键留待下次迭代立即执行。
+/// 从输入队列取出下一条待执行事件；连续 `MouseMove` 只保留最后一次坐标，
+/// 连续 `MouseMoveRel` 累加相对位移避免丢失视角转动；紧随其后的点击或按键留待下次立即执行。
 fn next_coalesced_event(
     rx: &mut tokio::sync::mpsc::Receiver<InputEvent>,
     pending: &mut Option<InputEvent>,
 ) -> Option<InputEvent> {
     let mut current = pending.take().or_else(|| rx.blocking_recv())?;
-    if matches!(current, InputEvent::MouseMove { .. }) {
-        while let Ok(next) = rx.try_recv() {
-            if matches!(next, InputEvent::MouseMove { .. }) {
-                current = next;
-            } else {
-                *pending = Some(next);
-                break;
+    match &mut current {
+        InputEvent::MouseMove { .. } => {
+            while let Ok(next) = rx.try_recv() {
+                if matches!(next, InputEvent::MouseMove { .. }) {
+                    current = next;
+                } else {
+                    *pending = Some(next);
+                    break;
+                }
             }
         }
+        InputEvent::MouseMoveRel { dx, dy } => {
+            while let Ok(next) = rx.try_recv() {
+                if let InputEvent::MouseMoveRel {
+                    dx: next_dx,
+                    dy: next_dy,
+                } = next
+                {
+                    *dx = dx.saturating_add(next_dx);
+                    *dy = dy.saturating_add(next_dy);
+                } else {
+                    *pending = Some(next);
+                    break;
+                }
+            }
+        }
+        _ => {}
     }
     Some(current)
 }
@@ -503,28 +545,41 @@ fn run_local_pump(
 ) {
     let mut screen = snapshot_screen(&shared_screen);
     let mut injector = match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
-        Ok(injector) => injector,
+        Ok(injector) => Some(injector),
         Err(err) => {
-            tracing::error!(error = %err, "输入注入初始化失败，本次会话只读");
-            while rx.blocking_recv().is_some() {}
-            return;
+            tracing::error!(error = %err, "输入注入初始化失败，等待权限就绪后自动恢复");
+            None
         }
     };
+    let mut last_init_retry = std::time::Instant::now();
     let mut pending: Option<InputEvent> = None;
     while let Some(event) = next_coalesced_event(rx, &mut pending) {
         let latest = snapshot_screen(&shared_screen);
         if latest != screen {
             screen = latest;
-            match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
-                Ok(updated) => injector = updated,
-                Err(err) => tracing::warn!(error = %err, "切换显示器后重建输入注入失败"),
+            if injector.is_some() {
+                match InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
+                    Ok(updated) => injector = Some(updated),
+                    Err(err) => tracing::warn!(error = %err, "切换显示器后重建输入注入失败"),
+                }
             }
         }
-        if let Err(err) = injector.apply(&event) {
-            tracing::warn!(error = %err, "输入事件注入失败");
+        if injector.is_none() && last_init_retry.elapsed() >= std::time::Duration::from_secs(1) {
+            last_init_retry = std::time::Instant::now();
+            if let Ok(recovered) = InputInjector::new(&screen, swap_cmd_ctrl, allow_input) {
+                tracing::info!("辅助功能权限已就绪，输入注入已自动恢复");
+                injector = Some(recovered);
+            }
+        }
+        if let Some(ref mut active) = injector {
+            if let Err(err) = active.apply(&event) {
+                tracing::warn!(error = %err, "输入事件注入失败");
+            }
         }
     }
-    injector.release_all();
+    if let Some(ref mut active) = injector {
+        active.release_all();
+    }
 }
 
 #[cfg(windows)]
@@ -741,6 +796,11 @@ mod macos_mouse {
         fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGPreflightPostEventAccess() -> u8;
+    }
+
+    pub fn has_post_event_permission() -> bool {
+        unsafe { CGPreflightPostEventAccess() != 0 }
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -837,7 +897,32 @@ mod macos_mouse {
             let dx = i64::from(x - prev_x);
             let dy = i64::from(y - prev_y);
             self.cursor = Some((x, y));
+            self.post_motion(x, y, dx, dy, held_buttons, held_keys)
+        }
 
+        pub fn move_rel(
+            &mut self,
+            dx: i32,
+            dy: i32,
+            held_buttons: &[bool; 3],
+            held_keys: &HashSet<Key>,
+        ) -> Result<()> {
+            let (prev_x, prev_y) = self.current_cursor();
+            let x = prev_x.saturating_add(dx);
+            let y = prev_y.saturating_add(dy);
+            self.cursor = Some((x, y));
+            self.post_motion(x, y, i64::from(dx), i64::from(dy), held_buttons, held_keys)
+        }
+
+        fn post_motion(
+            &self,
+            x: i32,
+            y: i32,
+            dx: i64,
+            dy: i64,
+            held_buttons: &[bool; 3],
+            held_keys: &HashSet<Key>,
+        ) -> Result<()> {
             let (event_type, cg_btn, btn_num, event_num) = if held_buttons[0] {
                 (
                     K_CG_EVENT_LEFT_MOUSE_DRAGGED,
@@ -1096,6 +1181,34 @@ mod tests {
                 y_ratio: 0.4
             }
         );
+        let second = next_coalesced_event(&mut rx, &mut pending).unwrap();
+        assert_eq!(
+            second,
+            InputEvent::MouseButton {
+                button: MouseBtn::Left,
+                down: true,
+            }
+        );
+        assert!(next_coalesced_event(&mut rx, &mut pending).is_none());
+    }
+
+    #[test]
+    fn coalesces_consecutive_relative_mouse_moves_by_summing() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tx.try_send(InputEvent::MouseMoveRel { dx: 12, dy: -4 })
+            .unwrap();
+        tx.try_send(InputEvent::MouseMoveRel { dx: -5, dy: 9 })
+            .unwrap();
+        tx.try_send(InputEvent::MouseButton {
+            button: MouseBtn::Left,
+            down: true,
+        })
+        .unwrap();
+        drop(tx);
+
+        let mut pending = None;
+        let first = next_coalesced_event(&mut rx, &mut pending).unwrap();
+        assert_eq!(first, InputEvent::MouseMoveRel { dx: 7, dy: 5 });
         let second = next_coalesced_event(&mut rx, &mut pending).unwrap();
         assert_eq!(
             second,

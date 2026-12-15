@@ -65,15 +65,24 @@ pub fn resolve_app_bundle_path() -> Option<PathBuf> {
     None
 }
 
-/// 检测辅助功能权限（非 macOS 平台恒为 true）。
+/// 检测辅助功能与合成事件注入权限（非 macOS 平台恒为 true）。
+///
+/// macOS 上 `CGEventPost` 受 `kTCCServicePostEvent`（`CGPreflightPostEventAccess`）约束，
+/// 覆盖安装 ad-hoc 签名的新版本后，可能出现 `AXIsProcessTrusted()` 仍返回 true（旧缓存/条目）
+/// 而 `CGPreflightPostEventAccess()` 已为 false 导致「页面显示已授权但实际无法控制」的假阳性。
+/// 因此必须两项同时通过才视为真正具备远程控制权限。
 pub fn has_accessibility_permission() -> bool {
     #[cfg(target_os = "macos")]
     {
         #[link(name = "ApplicationServices", kind = "framework")]
         unsafe extern "C" {
-            fn AXIsProcessTrusted() -> bool;
+            fn AXIsProcessTrusted() -> u8;
         }
-        unsafe { AXIsProcessTrusted() }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGPreflightPostEventAccess() -> u8;
+        }
+        unsafe { AXIsProcessTrusted() != 0 && CGPreflightPostEventAccess() != 0 }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -81,7 +90,7 @@ pub fn has_accessibility_permission() -> bool {
     }
 }
 
-/// 触发 macOS 辅助功能权限注册与系统提示（非 macOS 平台恒为 true）。
+/// 触发 macOS 辅助功能与合成事件权限注册与系统提示（非 macOS 平台恒为 true）。
 pub fn request_accessibility_permission() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -90,7 +99,12 @@ pub fn request_accessibility_permission() -> bool {
         #[link(name = "ApplicationServices", kind = "framework")]
         unsafe extern "C" {
             static kAXTrustedCheckOptionPrompt: *const c_void;
-            fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+            fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+        }
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGRequestPostEventAccess() -> u8;
         }
 
         #[link(name = "CoreFoundation", kind = "framework")]
@@ -110,6 +124,7 @@ pub fn request_accessibility_permission() -> bool {
         }
 
         unsafe {
+            let post_ok = CGRequestPostEventAccess() != 0;
             let keys = [kAXTrustedCheckOptionPrompt];
             let values = [kCFBooleanTrue];
             let dict = CFDictionaryCreate(
@@ -123,9 +138,9 @@ pub fn request_accessibility_permission() -> bool {
             if dict.is_null() {
                 return has_accessibility_permission();
             }
-            let trusted = AXIsProcessTrustedWithOptions(dict);
+            let ax_ok = AXIsProcessTrustedWithOptions(dict) != 0;
             CFRelease(dict);
-            trusted
+            ax_ok && post_ok
         }
     }
     #[cfg(not(target_os = "macos"))]
@@ -389,6 +404,12 @@ pub fn reset_macos_permissions(
                 });
             }
         }
+        // 同步清理 PostEvent（CGEventPost 对应的独立 TCC 条目，部分系统版本可能不单独暴露，忽略失败）。
+        if kind != Some("screen") {
+            let _ = std::process::Command::new("tccutil")
+                .args(["reset", "PostEvent", bundle_id])
+                .output();
+        }
         let status = query_macos_permissions();
         let _ = app.emit("neardesk-permissions-changed", &status);
         Ok(status)
@@ -436,6 +457,40 @@ pub fn start_drag_app_bundle(window: &WebviewWindow) -> Result<(), String> {
     {
         let _ = window;
         Err("仅 macOS 支持拖拽应用到系统设置".to_string())
+    }
+}
+
+/// 切换原生相对鼠标锁定模式（macOS WKWebView 不支持 HTML5 Pointer Lock，
+/// 这里通过 `CGAssociateMouseAndMouseCursorPosition(false)` + AppKit 本地 `NSEvent` 监听实现 360° 3D 游戏视角控制）。
+///
+/// 返回 `true` 表示由原生层接管；非 macOS 返回 `false`，前端改用标准 Web Pointer Lock。
+pub fn set_relative_mouse_mode(
+    window: &WebviewWindow,
+    enabled: bool,
+    anchor_x: Option<f64>,
+    anchor_y: Option<f64>,
+) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::set_relative_mouse_mode_macos(window, enabled, anchor_x, anchor_y)?;
+        Ok(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, enabled, anchor_x, anchor_y);
+        Ok(false)
+    }
+}
+
+/// 窗口失焦或关闭时安全释放原生相对鼠标锁定，防止光标停留在隐藏/解耦状态。
+pub fn release_relative_mouse_mode(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::release_relative_mouse_mode_macos(app);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
     }
 }
 
@@ -511,13 +566,14 @@ fn compute_helper_position(app: &AppHandle) -> Option<(f64, f64)> {
 
 #[cfg(target_os = "macos")]
 mod macos_impl {
+    use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
         NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-        NSDraggingSource, NSEvent, NSEventType, NSPasteboardWriting, NSRunningApplication,
-        NSWindow, NSWindowCollectionBehavior, NSWorkspace,
+        NSDraggingSource, NSEvent, NSEventMask, NSEventType, NSPasteboardWriting,
+        NSRunningApplication, NSScreen, NSWindow, NSWindowCollectionBehavior, NSWorkspace,
     };
     use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType};
     use objc2_core_graphics::{
@@ -528,10 +584,12 @@ mod macos_impl {
         NSArray, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
         NSURL,
     };
-    use std::cell::RefCell;
+    use serde::Serialize;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashSet;
     use std::path::PathBuf;
-    use tauri::{AppHandle, WebviewWindow};
+    use std::ptr::NonNull;
+    use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
     define_class!(
         #[unsafe(super(NSObject))]
@@ -560,8 +618,147 @@ mod macos_impl {
         }
     }
 
+    #[derive(Clone, Copy, Serialize)]
+    struct RelativeMouseDelta {
+        dx: f64,
+        dy: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RawCGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayHideCursor(display: u32) -> i32;
+        fn CGDisplayShowCursor(display: u32) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
+        fn CGWarpMouseCursorPosition(new_cursor_position: RawCGPoint) -> i32;
+    }
+
     thread_local! {
         static DRAG_SOURCE_KEEPALIVE: RefCell<Option<Retained<AppDragSource>>> = const { RefCell::new(None) };
+        static RELATIVE_MOUSE_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+        static RELATIVE_MOUSE_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static RELATIVE_CURSOR_HIDDEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn cleanup_relative_mouse_on_main(app: Option<&AppHandle>) {
+        let was_active = RELATIVE_MOUSE_ACTIVE.replace(false);
+        RELATIVE_MOUSE_MONITOR.with(|slot| {
+            if let Some(monitor) = slot.borrow_mut().take() {
+                unsafe {
+                    NSEvent::removeMonitor(&monitor);
+                }
+            }
+        });
+        unsafe {
+            let _ = CGAssociateMouseAndMouseCursorPosition(1);
+            if RELATIVE_CURSOR_HIDDEN.replace(false) {
+                let _ = CGDisplayShowCursor(CGMainDisplayID());
+            }
+        }
+        if was_active {
+            if let Some(app) = app {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.emit("neardesk-relative-mouse-state", false);
+                }
+            }
+        }
+    }
+
+    pub fn release_relative_mouse_mode_macos(app: &AppHandle) {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            cleanup_relative_mouse_on_main(Some(&handle));
+        });
+    }
+
+    pub fn set_relative_mouse_mode_macos(
+        window: &WebviewWindow,
+        enabled: bool,
+        anchor_x: Option<f64>,
+        anchor_y: Option<f64>,
+    ) -> Result<(), String> {
+        let win_clone = window.clone();
+        window
+            .run_on_main_thread(move || {
+                if !enabled {
+                    cleanup_relative_mouse_on_main(Some(win_clone.app_handle()));
+                    return;
+                }
+                if RELATIVE_MOUSE_ACTIVE.get() {
+                    let _ = win_clone.emit("neardesk-relative-mouse-state", true);
+                    return;
+                }
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let Ok(raw) = win_clone.ns_window() else {
+                    return;
+                };
+                if raw.is_null() {
+                    return;
+                }
+                let ns_win = unsafe { &*(raw as *const NSWindow) };
+                ns_win.setAcceptsMouseMovedEvents(true);
+                let frame = ns_win.frame();
+                let primary_h = NSScreen::screens(mtm)
+                    .firstObject()
+                    .map(|screen| screen.frame().size.height)
+                    .unwrap_or(frame.origin.y + frame.size.height);
+                let win_top_quartz = primary_h - (frame.origin.y + frame.size.height);
+                let target_x = frame.origin.x + anchor_x.unwrap_or(frame.size.width * 0.5);
+                let target_y = win_top_quartz + anchor_y.unwrap_or(frame.size.height * 0.5);
+
+                unsafe {
+                    // 先解耦硬件鼠标与光标，再瞬移光标到画面中央，可避免产生虚假跳变 delta 及 250ms 事件抑制。
+                    let _ = CGAssociateMouseAndMouseCursorPosition(0);
+                    let _ = CGWarpMouseCursorPosition(RawCGPoint {
+                        x: target_x,
+                        y: target_y,
+                    });
+                    if !RELATIVE_CURSOR_HIDDEN.replace(true) {
+                        let _ = CGDisplayHideCursor(CGMainDisplayID());
+                    }
+                }
+
+                let emit_win = win_clone.clone();
+                let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+                    if !RELATIVE_MOUSE_ACTIVE.get() {
+                        return event_ptr.as_ptr();
+                    }
+                    let event = unsafe { event_ptr.as_ref() };
+                    let dx = event.deltaX();
+                    let dy = event.deltaY();
+                    if dx != 0.0 || dy != 0.0 {
+                        let _ = emit_win.emit("neardesk-relative-mouse", RelativeMouseDelta { dx, dy });
+                    }
+                    // 消费移动/拖拽事件避免 WKWebView 再触发绝对坐标 mousemove；点击/滚轮/键盘不受影响。
+                    std::ptr::null_mut()
+                });
+
+                let mask = NSEventMask::MouseMoved
+                    | NSEventMask::LeftMouseDragged
+                    | NSEventMask::RightMouseDragged
+                    | NSEventMask::OtherMouseDragged;
+                let monitor =
+                    unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
+                if let Some(monitor) = monitor {
+                    RELATIVE_MOUSE_MONITOR.with(|slot| {
+                        *slot.borrow_mut() = Some(monitor);
+                    });
+                    RELATIVE_MOUSE_ACTIVE.set(true);
+                    let _ = win_clone.emit("neardesk-relative-mouse-state", true);
+                } else {
+                    cleanup_relative_mouse_on_main(Some(win_clone.app_handle()));
+                }
+            })
+            .map_err(|err| format!("切换 macOS 相对鼠标模式失败：{err}"))
     }
 
     fn resolve_or_synthesize_mousedown(
