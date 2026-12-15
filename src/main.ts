@@ -675,6 +675,7 @@ function renderAudioControls(): void {
 }
 
 function leaveViewer(): void {
+  remoteCursorVisible = null;
   exitRelativeMouse(true);
   setWindowFullscreenUi(false);
   void exitFullscreenIfNeeded();
@@ -1024,6 +1025,10 @@ async function connectTo(addresses: string[], port: number, token: string, name:
     onLatency: (ms) => {
       dom.hudLatency.textContent = `${ms} ms`;
     },
+    onCursorState: (visible) => {
+      if (stream !== client) return;
+      handleRemoteCursorState(visible);
+    },
     onClosed: (reason) => {
       if (stream !== client) return;
       stream = null;
@@ -1175,8 +1180,11 @@ function toRatio(event: MouseEvent): { x: number; y: number } | null {
 
 let pendingMove: { x: number; y: number } | null = null;
 let moveScheduled = false;
+let gameMouseEnabled = false;
 let relativeMouseActive = false;
 let nativeRelativeMouse = false;
+let remoteCursorVisible: boolean | null = null;
+let pendingAutoLockOnClick = false;
 let pendingRelX = 0;
 let pendingRelY = 0;
 let relMoveScheduled = false;
@@ -1191,14 +1199,25 @@ function isMacHostApp(): boolean {
   return (appInfo?.os ?? "") === "macos" || /mac/i.test(navigator.userAgent);
 }
 
+function syncGameMouseHud(): void {
+  dom.btnRelMouse.classList.toggle("active", gameMouseEnabled);
+  dom.hudRelMouse.classList.toggle("hidden", !gameMouseEnabled);
+  if (!gameMouseEnabled) return;
+  if (relativeMouseActive) {
+    dom.hudRelMouse.textContent = isMacHostApp()
+      ? "游戏鼠标 · ⌘/Ctrl+Option+G 退出"
+      : "游戏鼠标 · Esc / Ctrl+Alt+G 退出";
+  } else if (pendingAutoLockOnClick) {
+    dom.hudRelMouse.textContent = "游戏鼠标 · 点击画面恢复视角";
+  } else {
+    dom.hudRelMouse.textContent = "游戏鼠标 · 菜单指针（自动）";
+  }
+}
+
 function setRelativeMouseUi(active: boolean): void {
   relativeMouseActive = active;
-  dom.btnRelMouse.classList.toggle("active", active);
-  dom.hudRelMouse.classList.toggle("hidden", !active);
-  dom.hudRelMouse.textContent = isMacHostApp()
-    ? "游戏鼠标 · ⌘/Ctrl+Option+G 退出"
-    : "游戏鼠标 · Esc / Ctrl+Alt+G 退出";
   if (active) {
+    pendingAutoLockOnClick = false;
     dom.textPopover.classList.add("hidden");
     dom.btnTextToggle.classList.remove("active");
     dom.filePopover.classList.add("hidden");
@@ -1211,6 +1230,7 @@ function setRelativeMouseUi(active: boolean): void {
     pendingRelY = 0;
     relMoveScheduled = false;
   }
+  syncGameMouseHud();
 }
 
 function flushRelativeMove(): void {
@@ -1241,7 +1261,7 @@ function enqueueRelativeMove(dx: number, dy: number): void {
   }
 }
 
-async function enterRelativeMouse(): Promise<void> {
+async function lockRelativePointer(silent: boolean): Promise<void> {
   if (!stream || dom.viewer.classList.contains("hidden")) return;
   if (relativeMouseActive) return;
   const rect = dom.canvas.getBoundingClientRect();
@@ -1252,11 +1272,17 @@ async function enterRelativeMouse(): Promise<void> {
     if (handledNatively) {
       nativeRelativeMouse = true;
       setRelativeMouseUi(true);
-      toast("已开启 3D 游戏鼠标（按 ⌘/Ctrl+Option+G 退出）");
+      if (!silent) {
+        toast("已开启 3D 游戏鼠标（打开设置/背包自动显示指针，⌘/Ctrl+Option+G 退出）");
+      }
       return;
     }
   } catch (err) {
-    toast(err instanceof Error ? err.message : String(err), "error");
+    if (!silent) {
+      gameMouseEnabled = false;
+      syncGameMouseHud();
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
     return;
   }
 
@@ -1277,12 +1303,19 @@ async function enterRelativeMouse(): Promise<void> {
       }
     }
   } catch {
-    toast("当前环境无法锁定鼠标指针", "error");
+    if (silent && gameMouseEnabled) {
+      // WebView2 / 浏览器自动重新锁定需要用户手势，下一次点击画面即立刻恢复。
+      pendingAutoLockOnClick = true;
+      syncGameMouseHud();
+    } else if (!silent) {
+      gameMouseEnabled = false;
+      syncGameMouseHud();
+      toast("当前环境无法锁定鼠标指针", "error");
+    }
   }
 }
 
-function exitRelativeMouse(silent = false): void {
-  const wasActive = relativeMouseActive || document.pointerLockElement === dom.canvas;
+function unlockRelativePointer(): void {
   if (nativeRelativeMouse || isMacHostApp()) {
     nativeRelativeMouse = false;
     void setRelativeMouseMode(false).catch(() => undefined);
@@ -1295,16 +1328,45 @@ function exitRelativeMouse(silent = false): void {
     }
   }
   setRelativeMouseUi(false);
-  if (wasActive && !silent) {
+}
+
+function handleRemoteCursorState(visible: boolean): void {
+  const prev = remoteCursorVisible;
+  remoteCursorVisible = visible;
+  if (!gameMouseEnabled || !stream || dom.viewer.classList.contains("hidden")) return;
+  if (visible) {
+    pendingAutoLockOnClick = false;
+    // 游戏从隐藏光标切回显示光标（如打开设置/背包/地图）：自动解除锁定让本地指针出现。
+    if (prev === false && relativeMouseActive) {
+      unlockRelativePointer();
+    } else {
+      syncGameMouseHud();
+    }
+  } else if (!relativeMouseActive) {
+    // 游戏重新隐藏光标（关闭设置/背包回到 3D 视角）：自动重新锁定鼠标。
+    void lockRelativePointer(true);
+  }
+}
+
+function exitRelativeMouse(silent = false): void {
+  const wasEnabled =
+    gameMouseEnabled || relativeMouseActive || document.pointerLockElement === dom.canvas;
+  gameMouseEnabled = false;
+  pendingAutoLockOnClick = false;
+  unlockRelativePointer();
+  if (wasEnabled && !silent) {
     toast("已退出 3D 游戏鼠标");
   }
 }
 
 function toggleRelativeMouse(): void {
-  if (relativeMouseActive) {
+  if (gameMouseEnabled || relativeMouseActive) {
     exitRelativeMouse(false);
   } else {
-    void enterRelativeMouse();
+    gameMouseEnabled = true;
+    pendingAutoLockOnClick = false;
+    syncGameMouseHud();
+    void lockRelativePointer(false);
   }
 }
 
@@ -1394,18 +1456,36 @@ function bindInputHandlers(): void {
     if (nativeRelativeMouse) return;
     const locked = document.pointerLockElement === canvas;
     if (locked && stream && !dom.viewer.classList.contains("hidden")) {
+      const firstEnable = !gameMouseEnabled;
+      gameMouseEnabled = true;
       setRelativeMouseUi(true);
-      toast("已开启 3D 游戏鼠标（按 Esc 或 Ctrl+Alt+G 退出）");
+      if (firstEnable) {
+        toast("已开启 3D 游戏鼠标（打开设置/背包自动显示指针，Esc / Ctrl+Alt+G 退出）");
+      }
     } else if (!locked && relativeMouseActive) {
-      setRelativeMouseUi(false);
-      toast("已退出 3D 游戏鼠标");
+      // 若是被控端光标显示触发的自动暂停（remoteCursorVisible === true），保留 gameMouseEnabled 等待回游戏自动恢复；
+      // 若是用户手动按 Esc 退出，则彻底退出游戏鼠标模式。
+      if (remoteCursorVisible !== true) {
+        gameMouseEnabled = false;
+        pendingAutoLockOnClick = false;
+        setRelativeMouseUi(false);
+        toast("已退出 3D 游戏鼠标");
+      } else {
+        setRelativeMouseUi(false);
+      }
     }
   });
 
   document.addEventListener("pointerlockerror", () => {
     if (!nativeRelativeMouse) {
-      setRelativeMouseUi(false);
-      toast("鼠标指针锁定失败，请先点击画面后再试", "error");
+      if (gameMouseEnabled && remoteCursorVisible === false) {
+        pendingAutoLockOnClick = true;
+        setRelativeMouseUi(false);
+      } else {
+        gameMouseEnabled = false;
+        setRelativeMouseUi(false);
+        toast("鼠标指针锁定失败，请先点击画面后再试", "error");
+      }
     }
   });
 
@@ -1419,6 +1499,10 @@ function bindInputHandlers(): void {
     // 发送文字浮窗打开时允许点击远端画面定位光标，但不抢走输入框焦点，避免后续打字漏发到被控端。
     if (!isTextPopoverOpen()) {
       canvas.focus();
+    }
+    if (gameMouseEnabled && !relativeMouseActive && pendingAutoLockOnClick && remoteCursorVisible === false) {
+      pendingAutoLockOnClick = false;
+      void lockRelativePointer(true);
     }
     // 3D 游戏相对鼠标模式下不补发绝对坐标，避免开火/右键瞄准时视角瞬间跳变。
     if (!relativeMouseActive) {

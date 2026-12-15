@@ -60,6 +60,56 @@ pub fn request_screen_capture_permission() -> bool {
     }
 }
 
+/// 查询当前系统鼠标光标是否可见（用于 3D 游戏视角锁定与设置/背包菜单界面自动切换指针）。
+///
+/// - Windows：检查 `GetCursorInfo` 的 `CURSOR_SHOWING` 与有效 `hCursor`，并排除被游戏锁定到极小区域（`<= 4×4`）的中心锁屏框。
+/// - macOS：查询 `CGCursorIsVisible()`。
+/// - 其他平台返回 `None`。
+pub fn is_system_cursor_visible() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClipCursor, GetCursorInfo, CURSORINFO, CURSOR_SHOWING,
+        };
+
+        let mut ci = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            return None;
+        }
+        let showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+        if !showing {
+            return Some(false);
+        }
+        let mut clip = RECT::default();
+        if unsafe { GetClipCursor(&mut clip) }.is_ok() {
+            let clip_w = clip.right - clip.left;
+            let clip_h = clip.bottom - clip.top;
+            if clip_w > 0 && clip_h > 0 && clip_w <= 4 && clip_h <= 4 {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGCursorIsVisible() -> i32;
+        }
+        Some(unsafe { CGCursorIsVisible() != 0 })
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// 采集会话配置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureOptions {

@@ -253,11 +253,8 @@ pub async fn open_system_settings(app: AppHandle, kind: String) -> Result<(), St
 
     #[cfg(target_os = "macos")]
     {
-        if kind == "screen" {
-            let _ = capture::request_screen_capture_permission();
-        } else if kind == "accessibility" {
-            let _ = macos_helper::request_accessibility_permission();
-        }
+        // 直接打开系统设置对应隐私面板并弹出下方拖拽浮窗，不再额外调用 CGRequest* / AXIsProcessTrustedWithOptions(prompt: true)，
+        // 避免已经打开系统设置的同时又弹出多余的「是否打开系统设置」系统提醒框。
         std::process::Command::new("open")
             .arg(target)
             .spawn()

@@ -110,6 +110,7 @@ export interface StreamHandlers {
   onFileChunk?: (chunk: IncomingFileChunk) => void;
   onStats?: (stats: WireStats) => void;
   onLatency?: (ms: number) => void;
+  onCursorState?: (visible: boolean) => void;
   onReconnecting?: (attempt: number, maxAttempts: number, reason: string) => void;
   onReconnected?: () => void;
   onClosed?: (reason: string) => void;
@@ -405,6 +406,10 @@ export class StreamClient {
         if (sentAt > 0) {
           this.handlers.onLatency?.(Math.max(0, Date.now() - sentAt));
         }
+        break;
+      }
+      case "cursor_state": {
+        this.handlers.onCursorState?.(Boolean(message.visible));
         break;
       }
       case "bye": {

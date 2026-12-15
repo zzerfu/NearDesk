@@ -1817,15 +1817,31 @@ async fn stats_loop(
     shared_screen: Arc<Mutex<ScreenInfo>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut ticks: u32 = 0;
     let mut last_frames = 0u64;
     let mut last_captured = 0u64;
     let mut last_bytes = 0u64;
+    // 默认桌面态光标可见；仅在光标隐藏或显隐发生变化时推送，避免建连瞬间产生多余控制消息。
+    let mut last_cursor_visible = true;
 
     loop {
         ticker.tick().await;
         if shutdown.load(Ordering::SeqCst) {
             return;
+        }
+
+        if let Some(visible) = neardesk_capture::is_system_cursor_visible() {
+            if last_cursor_visible != visible {
+                last_cursor_visible = visible;
+                send_ctrl_msg(&ctrl_tx, &ControlMessage::CursorState { visible });
+            }
+        }
+
+        let emit_stats = ticks % 20 == 0;
+        ticks = ticks.wrapping_add(1);
+        if !emit_stats {
+            continue;
         }
 
         let frames = counters.frames.load(Ordering::Relaxed);

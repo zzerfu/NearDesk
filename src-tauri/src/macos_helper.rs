@@ -91,6 +91,7 @@ pub fn has_accessibility_permission() -> bool {
 }
 
 /// 触发 macOS 辅助功能与合成事件权限注册与系统提示（非 macOS 平台恒为 true）。
+#[allow(dead_code)]
 pub fn request_accessibility_permission() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -636,7 +637,7 @@ mod macos_impl {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayHideCursor(display: u32) -> i32;
         fn CGDisplayShowCursor(display: u32) -> i32;
-        fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
+        fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
         fn CGWarpMouseCursorPosition(new_cursor_position: RawCGPoint) -> i32;
     }
 
@@ -705,6 +706,7 @@ mod macos_impl {
                     return;
                 }
                 let ns_win = unsafe { &*(raw as *const NSWindow) };
+                ns_win.makeKeyAndOrderFront(None);
                 ns_win.setAcceptsMouseMovedEvents(true);
                 let frame = ns_win.frame();
                 let primary_h = NSScreen::screens(mtm)

@@ -451,6 +451,10 @@ pub enum ControlMessage {
         frames: u64,
         dropped: u64,
     },
+    /// 被控端系统光标显隐状态变化（用于 3D 游戏打开设置/背包时自动恢复本地鼠标指针）。
+    CursorState {
+        visible: bool,
+    },
     /// 心跳，用于计算往返延迟。
     Ping {
         ts_ms: u64,
