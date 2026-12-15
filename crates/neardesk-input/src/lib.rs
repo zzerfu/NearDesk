@@ -10,7 +10,9 @@ pub use ipc::InputServiceStatus;
 pub use service_client::{query_service_status, run_elevated_service_action, ServiceAction};
 
 use anyhow::{Context, Result};
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(not(target_os = "macos"))]
+use enigo::Coordinate;
+use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use neardesk_protocol::{InputEvent, MouseBtn, ScreenInfo};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -82,6 +84,8 @@ pub struct InputInjector {
     allow_input: bool,
     held_keys: HashSet<Key>,
     held_buttons: [bool; 3],
+    #[cfg(target_os = "macos")]
+    macos_mouse: macos_mouse::MacosMouseInjector,
 }
 
 impl InputInjector {
@@ -96,6 +100,8 @@ impl InputInjector {
             allow_input,
             held_keys: HashSet::new(),
             held_buttons: [false; 3],
+            #[cfg(target_os = "macos")]
+            macos_mouse: macos_mouse::MacosMouseInjector::new(),
         })
     }
 
@@ -113,14 +119,25 @@ impl InputInjector {
             let _ = self.enigo.key(key, Direction::Release);
         }
         let buttons = [
-            (0usize, Button::Left),
-            (1usize, Button::Middle),
-            (2usize, Button::Right),
+            (0usize, MouseBtn::Left, Button::Left),
+            (1usize, MouseBtn::Middle, Button::Middle),
+            (2usize, MouseBtn::Right, Button::Right),
         ];
-        for (idx, btn) in buttons {
+        for (idx, proto_btn, btn) in buttons {
             if self.held_buttons[idx] {
                 self.held_buttons[idx] = false;
-                let _ = self.enigo.button(btn, Direction::Release);
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = btn;
+                    let _ = self
+                        .macos_mouse
+                        .button(proto_btn, false, &self.held_keys);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = proto_btn;
+                    let _ = self.enigo.button(btn, Direction::Release);
+                }
             }
         }
     }
@@ -132,7 +149,15 @@ impl InputInjector {
         match event {
             InputEvent::MouseMove { x_ratio, y_ratio } => {
                 let (x, y) = self.pointer.map(*x_ratio, *y_ratio);
-                self.enigo.move_mouse(x, y, Coordinate::Abs)?;
+                #[cfg(target_os = "macos")]
+                {
+                    self.macos_mouse
+                        .move_to(x, y, &self.held_buttons, &self.held_keys)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.enigo.move_mouse(x, y, Coordinate::Abs)?;
+                }
             }
             InputEvent::MouseButton { button, down } => {
                 let (idx, btn) = match button {
@@ -141,12 +166,20 @@ impl InputInjector {
                     MouseBtn::Right => (2, Button::Right),
                 };
                 self.held_buttons[idx] = *down;
-                let direction = if *down {
-                    Direction::Press
-                } else {
-                    Direction::Release
-                };
-                self.enigo.button(btn, direction)?;
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = btn;
+                    self.macos_mouse.button(*button, *down, &self.held_keys)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let direction = if *down {
+                        Direction::Press
+                    } else {
+                        Direction::Release
+                    };
+                    self.enigo.button(btn, direction)?;
+                }
             }
             InputEvent::MouseWheel { delta_x, delta_y } => {
                 if *delta_y != 0 {
@@ -597,6 +630,323 @@ fn run_windows_pump(
         }
         Backend::Local(injector) => {
             injector.release_all();
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_mouse {
+    //! macOS 原生 CoreGraphics 鼠标注入。
+    //!
+    //! 替代 `enigo` 在 macOS 上的鼠标实现：
+    //! 1. `enigo` 通过 `NSEvent::pressedMouseButtons()` 判断是否拖拽，但从后台线程经由 `CGEventPost`
+    //!    注入的按下事件不会同步反映到 `NSEvent::pressedMouseButtons()`，导致持续发送 `MouseMoved`
+    //!    而非 `LeftMouseDragged`，在 macOS 上完全无法拖动窗口或框选文本；
+    //! 2. `enigo` 的 `Coordinate::Abs` 增量符号反向（`current - target`）且每次点击都读延迟滞后的
+    //!    `NSEvent::mouseLocation()`。
+    //! 这里基于显式维护的 `held_buttons` 与精确坐标直接生成 `CGEventCreateMouseEvent` 并投递到
+    //! `kCGHIDEventTap`，确保拖动窗口、双击标题栏、修饰键拖拽全部原生生效且零额外延迟。
+
+    use anyhow::{anyhow, Result};
+    use enigo::Key;
+    use neardesk_protocol::MouseBtn;
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+    const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+
+    const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
+    const K_CG_EVENT_FLAG_NON_COALESCED: u64 = 0x0000_0100;
+    const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+    const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+    const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+    const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(500);
+    const DOUBLE_CLICK_MAX_DIST: i32 = 6;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventCreate(source: *mut c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+        fn CGEventCreateMouseEvent(
+            source: *mut c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    struct ClickTracker {
+        last_down_at: Option<Instant>,
+        last_pos: (i32, i32),
+        click_count: i64,
+        event_number: i64,
+    }
+
+    impl ClickTracker {
+        fn new() -> Self {
+            Self {
+                last_down_at: None,
+                last_pos: (0, 0),
+                click_count: 0,
+                event_number: 0,
+            }
+        }
+    }
+
+    pub struct MacosMouseInjector {
+        source: *mut c_void,
+        cursor: Option<(i32, i32)>,
+        next_event_number: i64,
+        clicks: [ClickTracker; 3],
+    }
+
+    // 仅在单一输入泵线程中使用，遵循 InputInjector 的 Send 约定。
+    unsafe impl Send for MacosMouseInjector {}
+
+    impl MacosMouseInjector {
+        pub fn new() -> Self {
+            let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION) };
+            Self {
+                source,
+                cursor: None,
+                next_event_number: 1,
+                clicks: [
+                    ClickTracker::new(),
+                    ClickTracker::new(),
+                    ClickTracker::new(),
+                ],
+            }
+        }
+
+        fn current_cursor(&mut self) -> (i32, i32) {
+            if let Some(pos) = self.cursor {
+                return pos;
+            }
+            let pos = unsafe {
+                let ev = CGEventCreate(std::ptr::null_mut());
+                if ev.is_null() {
+                    (0, 0)
+                } else {
+                    let pt = CGEventGetLocation(ev);
+                    CFRelease(ev.cast());
+                    (pt.x.round() as i32, pt.y.round() as i32)
+                }
+            };
+            self.cursor = Some(pos);
+            pos
+        }
+
+        fn modifier_flags(held_keys: &HashSet<Key>) -> u64 {
+            let mut flags = K_CG_EVENT_FLAG_NON_COALESCED;
+            if held_keys.contains(&Key::Shift) {
+                flags |= K_CG_EVENT_FLAG_MASK_SHIFT;
+            }
+            if held_keys.contains(&Key::Control) {
+                flags |= K_CG_EVENT_FLAG_MASK_CONTROL;
+            }
+            if held_keys.contains(&Key::Alt) {
+                flags |= K_CG_EVENT_FLAG_MASK_ALTERNATE;
+            }
+            if held_keys.contains(&Key::Meta) {
+                flags |= K_CG_EVENT_FLAG_MASK_COMMAND;
+            }
+            flags
+        }
+
+        pub fn move_to(
+            &mut self,
+            x: i32,
+            y: i32,
+            held_buttons: &[bool; 3],
+            held_keys: &HashSet<Key>,
+        ) -> Result<()> {
+            let (prev_x, prev_y) = self.current_cursor();
+            let dx = i64::from(x - prev_x);
+            let dy = i64::from(y - prev_y);
+            self.cursor = Some((x, y));
+
+            let (event_type, cg_btn, btn_num, event_num) = if held_buttons[0] {
+                (
+                    K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                    None,
+                    self.clicks[0].event_number,
+                )
+            } else if held_buttons[2] {
+                (
+                    K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                    K_CG_MOUSE_BUTTON_RIGHT,
+                    None,
+                    self.clicks[2].event_number,
+                )
+            } else if held_buttons[1] {
+                (
+                    K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                    K_CG_MOUSE_BUTTON_CENTER,
+                    Some(2i64),
+                    self.clicks[1].event_number,
+                )
+            } else {
+                (K_CG_EVENT_MOUSE_MOVED, K_CG_MOUSE_BUTTON_LEFT, None, 0)
+            };
+
+            let point = CGPoint {
+                x: f64::from(x),
+                y: f64::from(y),
+            };
+            unsafe {
+                let ev = CGEventCreateMouseEvent(self.source, event_type, point, cg_btn);
+                if ev.is_null() {
+                    return Err(anyhow!("创建 macOS 鼠标移动事件失败"));
+                }
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+                if event_num > 0 {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_num);
+                }
+                if let Some(num) = btn_num {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, num);
+                }
+                CGEventSetFlags(ev, Self::modifier_flags(held_keys));
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev.cast());
+            }
+            Ok(())
+        }
+
+        pub fn button(
+            &mut self,
+            button: MouseBtn,
+            down: bool,
+            held_keys: &HashSet<Key>,
+        ) -> Result<()> {
+            let (x, y) = self.current_cursor();
+            let (idx, event_type, cg_btn, btn_num) = match (button, down) {
+                (MouseBtn::Left, true) => {
+                    (0usize, K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_MOUSE_BUTTON_LEFT, None)
+                }
+                (MouseBtn::Left, false) => {
+                    (0usize, K_CG_EVENT_LEFT_MOUSE_UP, K_CG_MOUSE_BUTTON_LEFT, None)
+                }
+                (MouseBtn::Middle, true) => (
+                    1usize,
+                    K_CG_EVENT_OTHER_MOUSE_DOWN,
+                    K_CG_MOUSE_BUTTON_CENTER,
+                    Some(2i64),
+                ),
+                (MouseBtn::Middle, false) => (
+                    1usize,
+                    K_CG_EVENT_OTHER_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_CENTER,
+                    Some(2i64),
+                ),
+                (MouseBtn::Right, true) => (
+                    2usize,
+                    K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                    K_CG_MOUSE_BUTTON_RIGHT,
+                    None,
+                ),
+                (MouseBtn::Right, false) => (
+                    2usize,
+                    K_CG_EVENT_RIGHT_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_RIGHT,
+                    None,
+                ),
+            };
+
+            let now = Instant::now();
+            let (click_count, event_num) = if down {
+                let tracker = &mut self.clicks[idx];
+                let within_time = tracker
+                    .last_down_at
+                    .is_some_and(|t| now.duration_since(t) <= DOUBLE_CLICK_WINDOW);
+                let within_dist = (x - tracker.last_pos.0).abs() <= DOUBLE_CLICK_MAX_DIST
+                    && (y - tracker.last_pos.1).abs() <= DOUBLE_CLICK_MAX_DIST;
+                tracker.click_count = if within_time && within_dist {
+                    (tracker.click_count + 1).min(3)
+                } else {
+                    1
+                };
+                tracker.last_down_at = Some(now);
+                tracker.last_pos = (x, y);
+                let num = self.next_event_number;
+                self.next_event_number = self.next_event_number.wrapping_add(1).max(1);
+                tracker.event_number = num;
+                (tracker.click_count, num)
+            } else {
+                let tracker = &self.clicks[idx];
+                (tracker.click_count.max(1), tracker.event_number)
+            };
+
+            let point = CGPoint {
+                x: f64::from(x),
+                y: f64::from(y),
+            };
+            unsafe {
+                let ev = CGEventCreateMouseEvent(self.source, event_type, point, cg_btn);
+                if ev.is_null() {
+                    return Err(anyhow!("创建 macOS 鼠标按键事件失败"));
+                }
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_count);
+                if event_num > 0 {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_num);
+                }
+                if let Some(num) = btn_num {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, num);
+                }
+                CGEventSetFlags(ev, Self::modifier_flags(held_keys));
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev.cast());
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for MacosMouseInjector {
+        fn drop(&mut self) {
+            if !self.source.is_null() {
+                unsafe { CFRelease(self.source.cast()) };
+            }
         }
     }
 }

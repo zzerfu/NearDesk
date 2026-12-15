@@ -252,7 +252,7 @@ impl SckVideoRecorder {
             cfg.setSourceRect(source_rect);
             cfg.setScalesToFit(false);
             cfg.setShowsCursor(true);
-            cfg.setQueueDepth(5);
+            cfg.setQueueDepth(3);
             cfg.setMinimumFrameInterval(CMTime::new(1, fps.clamp(1, 60) as i32));
 
             let stream =

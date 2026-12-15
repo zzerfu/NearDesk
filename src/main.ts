@@ -9,37 +9,35 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./styles.css";
 import {
   type AppInfo,
-  type DisplayDto,
   type HostSnapshot,
-  type InputServiceStatus,
   type MacosPermissionsStatus,
   type PeerView,
   type Settings,
   type ThemePreference,
-  type VideoCodecPreference,
   broadcastTheme,
+  broadcastTransfersEvent,
   defaultSettings,
   disconnectHostClient,
   getAppInfo,
-  getInputServiceStatus,
   getMacosPermissions,
   hostStatus,
   hostSendFileChunk,
   hostSendFileControl,
-  installInputService,
   isTauri,
-  listDisplays,
   loadSettings,
   localInfo,
   onMacosPermissionsChanged,
   onSessionEvent,
+  onSettingsSaved,
+  onThemeBroadcast,
+  onTransfersEvent,
   openPermissionsWindow,
   openReceiveDir,
-  saveSettings,
+  openSettingsWindow,
+  openTransfersWindow,
   scanPeers,
   startHost,
   stopHost,
-  stopInputService,
   toHostConfig,
   viewerFileCancel,
   viewerFileChunk,
@@ -47,6 +45,7 @@ import {
   viewerFileReset,
 } from "./api";
 import { PcmAudioPlayer } from "./audio";
+import { parseThemePreference } from "./theme-sync";
 import { bindReliableWindowDrag } from "./window-drag";
 import {
   QUALITY_PRESETS,
@@ -94,29 +93,11 @@ const dom = {
   hostEncoder: el<HTMLElement>("hostEncoder"),
   hostToken: el<HTMLElement>("hostToken"),
   hostScreen: el<HTMLElement>("hostScreen"),
-  hostTextBox: el<HTMLDivElement>("hostTextBox"),
-  hostTextList: el<HTMLDivElement>("hostTextList"),
-  btnCopyReceivedText: el<HTMLButtonElement>("btnCopyReceivedText"),
-  btnClearReceivedText: el<HTMLButtonElement>("btnClearReceivedText"),
   btnHostTransfers: el<HTMLButtonElement>("btnHostTransfers"),
   hostTransferBadge: el<HTMLSpanElement>("hostTransferBadge"),
   hostTransferActiveDot: el<HTMLSpanElement>("hostTransferActiveDot"),
-  transferDialog: el<HTMLDialogElement>("transferDialog"),
-  btnTransferClose: el<HTMLButtonElement>("btnTransferClose"),
-  hostFileBox: el<HTMLDivElement>("hostFileBox"),
-  btnHostOpenDir: el<HTMLButtonElement>("btnHostOpenDir"),
-  btnHostPickFiles: el<HTMLButtonElement>("btnHostPickFiles"),
-  btnHostPickDir: el<HTMLButtonElement>("btnHostPickDir"),
-  hostFileHint: el<HTMLDivElement>("hostFileHint"),
-  hostTransferEmpty: el<HTMLDivElement>("hostTransferEmpty"),
-  hostTransferList: el<HTMLDivElement>("hostTransferList"),
-  inputHostFiles: el<HTMLInputElement>("inputHostFiles"),
-  inputHostDir: el<HTMLInputElement>("inputHostDir"),
   btnMacPermissions: el<HTMLButtonElement>("btnMacPermissions"),
   macPermBadge: el<HTMLSpanElement>("macPermBadge"),
-  winServiceSetting: el<HTMLLabelElement>("winServiceSetting"),
-  winServiceLabel: el<HTMLSpanElement>("winServiceLabel"),
-  setWinService: el<HTMLInputElement>("setWinService"),
   peerCount: el<HTMLSpanElement>("peerCount"),
   peerList: el<HTMLDivElement>("peerList"),
   btnScan: el<HTMLButtonElement>("btnScan"),
@@ -169,34 +150,7 @@ const dom = {
   btnDisconnect: el<HTMLButtonElement>("btnDisconnect"),
   overlay: el<HTMLDivElement>("overlay"),
   overlayText: el<HTMLParagraphElement>("overlayText"),
-  dialog: el<HTMLDialogElement>("settingsDialog"),
-  form: el<HTMLFormElement>("settingsForm"),
   btnSettings: el<HTMLButtonElement>("btnSettings"),
-  btnSettingsClose: el<HTMLButtonElement>("btnSettingsClose"),
-  btnSettingsCancel: el<HTMLButtonElement>("btnSettingsCancel"),
-  setCodec: el<HTMLSelectElement>("setCodec"),
-  setBitrate: el<HTMLInputElement>("setBitrate"),
-  valBitrate: el<HTMLSpanElement>("valBitrate"),
-  setFps: el<HTMLInputElement>("setFps"),
-  valFps: el<HTMLSpanElement>("valFps"),
-  setWidth: el<HTMLInputElement>("setWidth"),
-  valWidth: el<HTMLSpanElement>("valWidth"),
-  setQuality: el<HTMLInputElement>("setQuality"),
-  valQuality: el<HTMLSpanElement>("valQuality"),
-  setPort: el<HTMLInputElement>("setPort"),
-  setDisplay: el<HTMLSelectElement>("setDisplay"),
-  setToken: el<HTMLInputElement>("setToken"),
-  setDownloadDir: el<HTMLInputElement>("setDownloadDir"),
-  btnOpenSettingsDir: el<HTMLButtonElement>("btnOpenSettingsDir"),
-  setSwap: el<HTMLInputElement>("setSwap"),
-  setAllowInput: el<HTMLInputElement>("setAllowInput"),
-  setEnableAudio: el<HTMLInputElement>("setEnableAudio"),
-  setLaunchOnStartup: el<HTMLInputElement>("setLaunchOnStartup"),
-  setAutoStart: el<HTMLInputElement>("setAutoStart"),
-  setTheme: el<HTMLSelectElement>("setTheme"),
-  setScreensaverEnabled: el<HTMLInputElement>("setScreensaverEnabled"),
-  setScreensaverTimeout: el<HTMLInputElement>("setScreensaverTimeout"),
-  screensaverTimeoutField: el<HTMLLabelElement>("screensaverTimeoutField"),
 };
 
 let settings: Settings = { ...defaultSettings };
@@ -207,13 +161,12 @@ let stream: StreamClient | null = null;
 let audioPlayer: PcmAudioPlayer | null = null;
 let audioAvailable = false;
 let audioMuted = false;
-let displays: DisplayDto[] = [];
 let canvasCtx: CanvasRenderingContext2D | null = null;
 let isWindowFullscreen = false;
 let isFullscreenActive = false;
 let hostDisconnecting = false;
-let winServiceBusy = false;
 let nativeSystemTheme: "light" | "dark" | null = null;
+let previewThemePref: ThemePreference | null = null;
 let receivedTexts: string[] = [];
 let resizeKeyframeTimer: number | null = null;
 let viewerSender: FileSendQueue | null = null;
@@ -221,6 +174,7 @@ let viewerSendBatches: TransferBatchItem[] = [];
 const viewerReceiveItems = new Map<number, TransferBatchItem>();
 let hostSender: FileSendQueue | null = null;
 let hostSendBatches: TransferBatchItem[] = [];
+let transferWindowSendBatches: TransferBatchItem[] = [];
 const hostReceiveItems = new Map<number, TransferBatchItem>();
 let viewerDragDepth = 0;
 const PLAYER_BAR_INITIAL_HIDE_MS = 2400;
@@ -267,18 +221,6 @@ function toast(message: string, kind: "info" | "error" = "info"): void {
     node.classList.remove("show");
     window.setTimeout(() => node.remove(), 240);
   }, kind === "error" ? 5200 : 3000);
-}
-
-/** 打开模态弹窗时将焦点落在 dialog 容器本身，避免 macOS WKWebView 自动聚焦右上角关闭按钮并出现蓝色焦点环。 */
-function openModalDialog(dialog: HTMLDialogElement): void {
-  if (!dialog.open) {
-    dialog.showModal();
-  }
-  const active = document.activeElement;
-  if (active instanceof HTMLElement && dialog.contains(active)) {
-    active.blur();
-  }
-  dialog.focus({ preventScroll: true });
 }
 
 function renderMacPermissionsButton(): void {
@@ -356,86 +298,6 @@ function renderHost(): void {
   const showHostSend = Boolean(isTauri && running && snapshot?.connected);
   dom.btnHostDisconnect.classList.toggle("hidden", !showHostSend);
   dom.btnHostDisconnect.disabled = hostDisconnecting;
-  dom.btnHostPickFiles.classList.toggle("hidden", !showHostSend);
-  dom.btnHostPickDir.classList.toggle("hidden", !showHostSend);
-  const receiveDir =
-    settings.download_dir.trim() || appInfo?.default_download_dir || "下载/NearDesk";
-  dom.hostFileHint.textContent = showHostSend
-    ? `可点上方按钮或拖拽文件/文件夹到此窗口发送 · 接收目录：${receiveDir}`
-    : `接收目录：${receiveDir}`;
-  dom.hostFileHint.title = receiveDir;
-  if (dom.dialog.open) {
-    renderWinServiceSetting();
-  }
-}
-
-function renderWinServiceSetting(): void {
-  const show = isTauri && appInfo?.os === "windows";
-  dom.winServiceSetting.classList.toggle("hidden", !show);
-  if (!show || !appInfo) return;
-
-  const svc: InputServiceStatus = appInfo.input_service;
-  const enabled = svc.agent_ready;
-  dom.setWinService.checked = enabled;
-  dom.setWinService.disabled = winServiceBusy;
-
-  if (winServiceBusy) {
-    dom.winServiceLabel.textContent = "正在切换管理员窗口支持…";
-    dom.winServiceSetting.title = "正在切换系统输入服务状态…";
-    return;
-  }
-
-  dom.winServiceLabel.textContent = "支持管理员窗口（系统输入服务）";
-  if (svc.agent_ready) {
-    dom.winServiceSetting.title = "系统服务运行中，可远程控制管理员窗口与 UAC 界面";
-  } else if (svc.installed && svc.running) {
-    dom.winServiceSetting.title = "检测到旧版或未就绪的系统输入服务，重新勾选可更新并启动";
-  } else if (svc.installed && !svc.running) {
-    dom.winServiceSetting.title = "服务已安装但未启动，勾选后将通过 UAC 更新并启动";
-  } else if (svc.process_elevated) {
-    dom.winServiceSetting.title = "当前以管理员权限运行，勾选可安装常驻系统服务";
-  } else {
-    dom.winServiceSetting.title = "勾选后将通过 UAC 安装并启动系统服务，以控制管理员窗口";
-  }
-}
-
-async function refreshWinServiceStatus(): Promise<void> {
-  if (!isTauri || appInfo?.os !== "windows") return;
-  try {
-    const status = await getInputServiceStatus();
-    if (appInfo) {
-      appInfo.input_service = status;
-      renderWinServiceSetting();
-    }
-  } catch {
-    /* 忽略状态轮询错误 */
-  }
-}
-
-async function handleWinServiceToggle(desired: boolean): Promise<void> {
-  if (winServiceBusy || !appInfo) {
-    renderWinServiceSetting();
-    return;
-  }
-  winServiceBusy = true;
-  renderWinServiceSetting();
-  try {
-    let next: InputServiceStatus;
-    if (desired) {
-      next = await installInputService();
-      toast(next.agent_ready ? "已开启管理员窗口支持" : "系统输入服务已更新并启动");
-    } else {
-      next = await stopInputService();
-      toast("已关闭管理员窗口支持");
-    }
-    appInfo.input_service = next;
-  } catch (error) {
-    toast(error instanceof Error ? error.message : String(error), "error");
-    await refreshWinServiceStatus();
-  } finally {
-    winServiceBusy = false;
-    renderWinServiceSetting();
-  }
 }
 
 function renderPeers(): void {
@@ -531,32 +393,14 @@ function hideOverlay(): void {
   dom.overlay.classList.add("hidden");
 }
 
-function renderReceivedTexts(): void {
-  dom.hostTextBox.classList.toggle("hidden", receivedTexts.length === 0);
-  dom.hostTextList.replaceChildren();
-  for (const text of receivedTexts) {
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "received-text-item";
-    item.textContent = text;
-    item.title = "点击复制该文本";
-    item.addEventListener("click", () => {
-      void navigator.clipboard
-        ?.writeText(text)
-        .then(() => toast("已复制收到的文本"))
-        .catch(() => toast("无法访问剪贴板", "error"));
-    });
-    dom.hostTextList.appendChild(item);
-  }
-}
-
 function pushReceivedText(text: string): void {
   if (!text) return;
   receivedTexts.unshift(text);
   if (receivedTexts.length > 20) {
     receivedTexts.length = 20;
   }
-  renderReceivedTexts();
+  renderHostTransfers();
+  syncTransfersWindow();
 }
 
 function renderTransferList(
@@ -692,15 +536,24 @@ function expandPlayerBar(autoHideAfterMs?: number): void {
   }
 }
 
+function syncTransfersWindow(): void {
+  if (!isTauri) return;
+  void broadcastTransfersEvent("neardesk-transfers-sync", {
+    connected: Boolean(snapshot?.connected),
+    client: snapshot?.client ?? null,
+    sendBatches: hostSendBatches,
+    receiveItems: Array.from(hostReceiveItems.values()),
+    receivedTexts,
+  }).catch(() => undefined);
+}
+
 function renderHostTransfers(): void {
-  const hasActive = renderTransferList(
-    dom.hostTransferList,
-    hostSendBatches,
-    hostReceiveItems,
-    (batchId) => hostSender?.cancelBatch(batchId),
-  );
-  const totalCount = hostSendBatches.length + hostReceiveItems.size;
-  dom.hostTransferEmpty.classList.toggle("hidden", totalCount > 0);
+  const allSends = [...transferWindowSendBatches, ...hostSendBatches];
+  const receiveList = Array.from(hostReceiveItems.values());
+  const totalCount = allSends.length + receiveList.length + receivedTexts.length;
+  const hasActive =
+    allSends.some((item) => item.status === "active") ||
+    receiveList.some((item) => item.status === "active");
   dom.hostTransferBadge.textContent = String(totalCount);
   dom.hostTransferBadge.classList.toggle("hidden", totalCount === 0);
   dom.hostTransferActiveDot.classList.toggle("hidden", !hasActive);
@@ -708,7 +561,7 @@ function renderHostTransfers(): void {
 
 function createHostSender(): FileSendQueue {
   return new FileSendQueue(
-    2,
+    200000,
     {
       sendOffer: async (transferId, path, size, isDir) => {
         await hostSendFileControl({
@@ -730,6 +583,7 @@ function createHostSender(): FileSendQueue {
     (batches) => {
       hostSendBatches = batches;
       renderHostTransfers();
+      syncTransfersWindow();
     },
   );
 }
@@ -1333,7 +1187,7 @@ function sendExactPosition(event: MouseEvent): void {
 function bindInputHandlers(): void {
   const canvas = dom.canvas;
 
-  canvas.addEventListener("mousemove", (event) => {
+  const enqueueMouseMove = (event: MouseEvent): void => {
     if (!stream) return;
     const pos = toRatio(event);
     if (!pos) return;
@@ -1342,6 +1196,17 @@ function bindInputHandlers(): void {
       moveScheduled = true;
       window.requestAnimationFrame(flushMove);
     }
+  };
+
+  canvas.addEventListener("mousemove", (event) => {
+    if (activeButtons !== 0) return;
+    enqueueMouseMove(event);
+  });
+
+  // 按住鼠标拖拽时监听 window 级 mousemove，避免拖拽靠近画面边缘或标题栏时指针短暂出界导致拖动中断。
+  window.addEventListener("mousemove", (event) => {
+    if (activeButtons === 0) return;
+    enqueueMouseMove(event);
   });
 
   canvas.addEventListener("mousedown", (event) => {
@@ -1398,7 +1263,6 @@ function bindInputHandlers(): void {
       if (!stream) return;
       // 过滤输入法组合态按键，避免中文输入法敲拼音时漏发原始字母。
       if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
-      if (dom.dialog.open || dom.transferDialog.open) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
 
@@ -1420,7 +1284,6 @@ function bindInputHandlers(): void {
     (event) => {
       if (!stream) return;
       if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
-      if (dom.dialog.open || dom.transferDialog.open) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       stream.sendInput({ kind: "key", code: event.code, key: event.key, down: false });
@@ -1614,7 +1477,6 @@ async function toggleHost(enabled: boolean): Promise<void> {
   } finally {
     dom.toggleHost.disabled = !isTauri;
     renderHost();
-    void refreshWinServiceStatus();
   }
 }
 
@@ -1634,41 +1496,10 @@ async function disconnectCurrentHostClient(): Promise<void> {
   }
 }
 
-/* ---------------------------------------------------------------- 设置 */
-
-function syncScreensaverFields(): void {
-  const enabled = dom.setScreensaverEnabled.checked;
-  dom.setScreensaverTimeout.disabled = !enabled;
-  dom.screensaverTimeoutField.classList.toggle("is-disabled", !enabled);
-}
-
-function syncSlider(
-  input: HTMLInputElement,
-  label: HTMLElement,
-  format: (value: number) => string,
-): void {
-  const min = Number(input.min || "0");
-  const max = Number(input.max || "100");
-  const val = Number(input.value || min);
-  const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
-  input.style.setProperty("--pct", `${Math.min(100, Math.max(0, pct))}%`);
-  label.textContent = format(val);
-}
-
-function syncAllSliders(): void {
-  syncSlider(dom.setBitrate, dom.valBitrate, (v) => `${v} Mbps`);
-  syncSlider(dom.setFps, dom.valFps, (v) => `${v} fps`);
-  syncSlider(dom.setWidth, dom.valWidth, (v) => `${v} px`);
-  syncSlider(dom.setQuality, dom.valQuality, (v) => `${v}%`);
-}
+/* ---------------------------------------------------------------- 设置与主题 */
 
 const THEME_CACHE_KEY = "neardesk.theme";
 const systemColorScheme = window.matchMedia("(prefers-color-scheme: dark)");
-
-function parseThemePreference(raw: string): ThemePreference {
-  if (raw === "light" || raw === "dark") return raw;
-  return "system";
-}
 
 function resolveEffectiveTheme(pref: ThemePreference): "light" | "dark" {
   if (pref === "light" || pref === "dark") return pref;
@@ -1677,10 +1508,10 @@ function resolveEffectiveTheme(pref: ThemePreference): "light" | "dark" {
 }
 
 function activeThemePreference(): ThemePreference {
-  return dom.dialog.open ? parseThemePreference(dom.setTheme.value) : settings.theme;
+  return previewThemePref ?? settings.theme;
 }
 
-function applyTheme(pref: ThemePreference, persistCache = true): void {
+function applyTheme(pref: ThemePreference, persistCache = true, emitBroadcast = true): void {
   document.documentElement.dataset.theme = resolveEffectiveTheme(pref);
   if (persistCache) {
     try {
@@ -1693,113 +1524,17 @@ function applyTheme(pref: ThemePreference, persistCache = true): void {
     void getCurrentWindow()
       .setTheme(pref === "system" ? null : pref)
       .catch(() => undefined);
-    void broadcastTheme(pref).catch(() => undefined);
+    if (emitBroadcast) {
+      void broadcastTheme(pref).catch(() => undefined);
+    }
   }
 }
 
-function closeSettingsDialog(): void {
-  if (dom.dialog.open) {
-    dom.dialog.close();
-  }
-  applyTheme(settings.theme, false);
-}
-
-async function openSettings(): Promise<void> {
-  dom.setCodec.value = settings.codec;
-  dom.setBitrate.value = String(clampNumber(String(Math.round(settings.bitrate_kbps / 1000)), 20, 2, 100));
-  dom.setFps.value = String(clampNumber(String(settings.fps), 60, 15, 60));
-  dom.setWidth.value = String(clampNumber(String(settings.max_width), 2560, 640, 3840));
-  dom.setQuality.value = String(clampNumber(String(settings.jpeg_quality), 78, 30, 95));
-  syncAllSliders();
-  dom.setPort.value = String(settings.port);
-  dom.setToken.value = settings.token;
-  dom.setDownloadDir.value = settings.download_dir;
-  dom.setDownloadDir.placeholder = appInfo?.default_download_dir
-    ? `默认：${appInfo.default_download_dir}`
-    : "默认：下载/NearDesk";
-  dom.setTheme.value = settings.theme;
-  dom.setSwap.checked = settings.swap_cmd_ctrl;
-  dom.setAllowInput.checked = settings.allow_input;
-  dom.setEnableAudio.checked = settings.enable_audio;
-  dom.setLaunchOnStartup.checked = settings.launch_on_startup;
-  dom.setAutoStart.checked = settings.auto_start_host;
-  dom.setScreensaverEnabled.checked = settings.screensaver_enabled;
-  dom.setScreensaverTimeout.value = String(
-    clampNumber(String(settings.screensaver_timeout_secs), 180, 5, 3600),
-  );
-  syncScreensaverFields();
-  renderWinServiceSetting();
-  void refreshWinServiceStatus();
-
-  dom.setDisplay.replaceChildren();
-  const auto = document.createElement("option");
-  auto.value = "";
-  auto.textContent = "跟随主显示器";
-  dom.setDisplay.appendChild(auto);
-
-  try {
-    displays = await listDisplays();
-  } catch {
-    displays = [];
-  }
-  for (const display of displays) {
-    const option = document.createElement("option");
-    option.value = String(display.id);
-    option.textContent = `${display.name}（${display.width}×${display.height}）`;
-    dom.setDisplay.appendChild(option);
-  }
-  dom.setDisplay.value = settings.display_id === null ? "" : String(settings.display_id);
-
-  openModalDialog(dom.dialog);
-}
-
-function parseCodecPreference(raw: string): VideoCodecPreference {
-  if (raw === "h264" || raw === "jpeg") return raw;
-  return "auto";
-}
-
-async function saveSettingsFromForm(): Promise<void> {
+async function applySavedSettingsFromWindow(next: Settings): Promise<void> {
   const wasRunning = snapshot?.running ?? false;
-  const bitrateMbps = clampNumber(
-    dom.setBitrate.value,
-    Math.round(settings.bitrate_kbps / 1000),
-    2,
-    100,
-  );
-  settings = {
-    codec: parseCodecPreference(dom.setCodec.value),
-    bitrate_kbps: bitrateMbps * 1000,
-    port: clampNumber(dom.setPort.value, settings.port, 1024, 65535),
-    fps: clampNumber(dom.setFps.value, settings.fps, 15, 60),
-    max_width: clampNumber(dom.setWidth.value, settings.max_width, 640, 3840),
-    jpeg_quality: clampNumber(dom.setQuality.value, settings.jpeg_quality, 30, 95),
-    token: dom.setToken.value.trim(),
-    download_dir: dom.setDownloadDir.value.trim(),
-    swap_cmd_ctrl: dom.setSwap.checked,
-    allow_input: dom.setAllowInput.checked,
-    enable_audio: dom.setEnableAudio.checked,
-    display_id: dom.setDisplay.value ? Number(dom.setDisplay.value) : null,
-    auto_start_host: dom.setAutoStart.checked,
-    launch_on_startup: dom.setLaunchOnStartup.checked,
-    theme: parseThemePreference(dom.setTheme.value),
-    screensaver_enabled: dom.setScreensaverEnabled.checked,
-    screensaver_timeout_secs: clampNumber(
-      dom.setScreensaverTimeout.value,
-      settings.screensaver_timeout_secs,
-      5,
-      3600,
-    ),
-  };
-
-  applyTheme(settings.theme, true);
-
-  try {
-    await saveSettings(settings);
-  } catch (error) {
-    toast(error instanceof Error ? error.message : String(error), "error");
-    return;
-  }
-
+  settings = { ...defaultSettings, ...next };
+  previewThemePref = null;
+  applyTheme(settings.theme, true, false);
   renderHost();
   if (wasRunning) {
     try {
@@ -1809,13 +1544,14 @@ async function saveSettingsFromForm(): Promise<void> {
     } catch (error) {
       snapshot = await hostStatus().catch(() => snapshot);
       renderHost();
-      toast(`设置已保存，但重启被控服务失败：${error instanceof Error ? error.message : String(error)}`, "error");
-      dom.dialog.close();
+      toast(
+        `设置已保存，但重启被控服务失败：${error instanceof Error ? error.message : String(error)}`,
+        "error",
+      );
       return;
     }
   }
   toast("设置已保存");
-  dom.dialog.close();
 }
 
 /* -------------------------------------------------------------- 启动 */
@@ -1973,18 +1709,9 @@ async function bootstrap(): Promise<void> {
 
   dom.btnHostDisconnect.addEventListener("click", () => void disconnectCurrentHostClient());
   dom.btnHostTransfers.addEventListener("click", () => {
-    renderHostTransfers();
-    openModalDialog(dom.transferDialog);
-  });
-  dom.btnTransferClose.addEventListener("click", () => {
-    if (dom.transferDialog.open) {
-      dom.transferDialog.close();
-    }
-  });
-  dom.transferDialog.addEventListener("click", (event) => {
-    if (event.target === dom.transferDialog) {
-      dom.transferDialog.close();
-    }
+    void openTransfersWindow()
+      .then(() => syncTransfersWindow())
+      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
   });
   dom.btnHostTransfers.addEventListener("dragover", (event) => {
     if (!snapshot?.connected || !isFileDrag(event)) return;
@@ -2001,66 +1728,13 @@ async function bootstrap(): Promise<void> {
     void collectDroppedEntries(event.dataTransfer)
       .then((entries) => {
         sendEntriesFromHost(entries);
-        if (entries.length > 0 && !dom.transferDialog.open) {
-          openModalDialog(dom.transferDialog);
+        if (entries.length > 0) {
+          void openTransfersWindow().then(() => syncTransfersWindow());
         }
       })
       .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
   });
-
-  dom.btnHostOpenDir.addEventListener("click", () => {
-    void openReceiveDir(settings.download_dir).catch((err) =>
-      toast(err instanceof Error ? err.message : String(err), "error"),
-    );
-  });
-  dom.btnHostPickFiles.addEventListener("click", () => dom.inputHostFiles.click());
-  dom.btnHostPickDir.addEventListener("click", () => dom.inputHostDir.click());
-  dom.inputHostFiles.addEventListener("change", () => {
-    if (dom.inputHostFiles.files) {
-      sendEntriesFromHost(collectInputFiles(dom.inputHostFiles.files));
-      dom.inputHostFiles.value = "";
-    }
-  });
-  dom.inputHostDir.addEventListener("change", () => {
-    if (dom.inputHostDir.files) {
-      sendEntriesFromHost(collectInputFiles(dom.inputHostDir.files));
-      dom.inputHostDir.value = "";
-    }
-  });
-  dom.hostFileBox.addEventListener("dragover", (event) => {
-    if (!snapshot?.connected || !isFileDrag(event)) return;
-    event.preventDefault();
-    dom.hostFileBox.classList.add("drag-over");
-  });
-  dom.hostFileBox.addEventListener("dragleave", () => {
-    dom.hostFileBox.classList.remove("drag-over");
-  });
-  dom.hostFileBox.addEventListener("drop", (event) => {
-    dom.hostFileBox.classList.remove("drag-over");
-    if (!snapshot?.connected || !event.dataTransfer) return;
-    event.preventDefault();
-    void collectDroppedEntries(event.dataTransfer)
-      .then((entries) => sendEntriesFromHost(entries))
-      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
-  });
-  dom.btnOpenSettingsDir.addEventListener("click", () => {
-    void openReceiveDir(dom.setDownloadDir.value).catch((err) =>
-      toast(err instanceof Error ? err.message : String(err), "error"),
-    );
-  });
   dom.btnSendText.addEventListener("click", () => sendCurrentText());
-  dom.btnCopyReceivedText.addEventListener("click", () => {
-    const latest = receivedTexts[0];
-    if (!latest) return;
-    void navigator.clipboard
-      ?.writeText(latest)
-      .then(() => toast("已复制最新文本"))
-      .catch(() => toast("无法访问剪贴板", "error"));
-  });
-  dom.btnClearReceivedText.addEventListener("click", () => {
-    receivedTexts = [];
-    renderReceivedTexts();
-  });
 
   const markCanvasDirty = (entries?: ResizeObserverEntry[]): void => {
     if (entries && entries.length > 0) {
@@ -2104,37 +1778,16 @@ async function bootstrap(): Promise<void> {
       .catch(() => toast("无法访问剪贴板", "error"));
   });
   dom.toggleHost.addEventListener("change", () => void toggleHost(dom.toggleHost.checked));
-  dom.btnSettings.addEventListener("click", () => void openSettings());
-  dom.btnSettingsClose.addEventListener("click", closeSettingsDialog);
-  dom.btnSettingsCancel.addEventListener("click", closeSettingsDialog);
-  dom.dialog.addEventListener("cancel", (event) => {
-    event.preventDefault();
-    closeSettingsDialog();
-  });
-  dom.setTheme.addEventListener("change", () => {
-    applyTheme(parseThemePreference(dom.setTheme.value), false);
+  dom.btnSettings.addEventListener("click", () => {
+    void openSettingsWindow().catch((err) =>
+      toast(err instanceof Error ? err.message : String(err), "error"),
+    );
   });
   systemColorScheme.addEventListener("change", () => {
     nativeSystemTheme = null;
     if (activeThemePreference() === "system") {
-      applyTheme("system", false);
+      applyTheme("system", false, false);
     }
-  });
-  dom.setBitrate.addEventListener("input", () =>
-    syncSlider(dom.setBitrate, dom.valBitrate, (v) => `${v} Mbps`),
-  );
-  dom.setFps.addEventListener("input", () =>
-    syncSlider(dom.setFps, dom.valFps, (v) => `${v} fps`),
-  );
-  dom.setWidth.addEventListener("input", () =>
-    syncSlider(dom.setWidth, dom.valWidth, (v) => `${v} px`),
-  );
-  dom.setQuality.addEventListener("input", () =>
-    syncSlider(dom.setQuality, dom.valQuality, (v) => `${v}%`),
-  );
-  dom.form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void saveSettingsFromForm();
   });
   dom.btnMacPermissions.addEventListener("click", () => {
     void openPermissionsWindow().catch((err) =>
@@ -2147,10 +1800,29 @@ async function bootstrap(): Promise<void> {
   void onMacosPermissionsChanged((status) => {
     syncMacPermissionsState(status);
   });
-  dom.setWinService.addEventListener("change", () => {
-    void handleWinServiceToggle(dom.setWinService.checked);
+  void onThemeBroadcast((nextTheme) => {
+    previewThemePref = parseThemePreference(nextTheme);
+    applyTheme(previewThemePref, false, false);
   });
-  dom.setScreensaverEnabled.addEventListener("change", syncScreensaverFields);
+  void onSettingsSaved((next) => {
+    void applySavedSettingsFromWindow(next);
+  });
+  void onTransfersEvent<null>("neardesk-transfers-request-sync", () => {
+    syncTransfersWindow();
+  });
+  void onTransfersEvent<TransferBatchItem[]>("neardesk-transfers-window-batches", (batches) => {
+    transferWindowSendBatches = Array.isArray(batches) ? batches : [];
+    renderHostTransfers();
+  });
+  void onTransfersEvent<number>("neardesk-transfers-cancel-main", (batchId) => {
+    if (typeof batchId === "number") {
+      hostSender?.cancelBatch(batchId);
+    }
+  });
+  void onTransfersEvent<null>("neardesk-transfers-clear-texts", () => {
+    receivedTexts = [];
+    renderHostTransfers();
+  });
 
   try {
     const [info, loaded] = await Promise.all([getAppInfo(), loadSettings()]);
@@ -2177,9 +1849,9 @@ async function bootstrap(): Promise<void> {
     }
     void getCurrentWindow()
       .onThemeChanged(({ payload }) => {
-        if (settings.theme === "system" && (!dom.dialog.open || dom.setTheme.value === "system")) {
+        if (activeThemePreference() === "system") {
           nativeSystemTheme = payload;
-          applyTheme("system", false);
+          applyTheme("system", false, false);
         }
       })
       .catch(() => undefined);
@@ -2211,8 +1883,10 @@ async function bootstrap(): Promise<void> {
         hostSender?.reset();
         hostSender = createHostSender();
         hostSendBatches = [];
+        transferWindowSendBatches = [];
         hostReceiveItems.clear();
         renderHostTransfers();
+        syncTransfersWindow();
         renderHost();
         toast(`${event.peer} 已连接到本机`);
         break;

@@ -32,19 +32,19 @@
             </button>
           </div>
           <div class="brand">
-            <svg class="brand-icon" viewBox="0 0 1024 1024" aria-hidden="true">
+            <svg class="brand-icon" viewBox="96 96 832 832" aria-hidden="true">
               <defs>
                 <linearGradient id="brandPlate" gradientUnits="userSpaceOnUse" x1="102.5" y1="102.5" x2="921.5" y2="921.5">
-                  <stop offset="0%" stop-color="#1E2636" />
-                  <stop offset="100%" stop-color="#121722" />
+                  <stop offset="0%" stop-color="#FEFDFE" />
+                  <stop offset="100%" stop-color="#D4E4FF" />
                 </linearGradient>
                 <linearGradient id="brandGlyph" gradientUnits="userSpaceOnUse" x1="200" y1="260" x2="830" y2="780">
-                  <stop offset="0%" stop-color="#3B8BFF" />
-                  <stop offset="50%" stop-color="#22C1EE" />
-                  <stop offset="100%" stop-color="#36D89B" />
+                  <stop offset="0%" stop-color="#2D7BFF" />
+                  <stop offset="48%" stop-color="#22B9EC" />
+                  <stop offset="100%" stop-color="#35D69A" />
                 </linearGradient>
               </defs>
-              <rect x="64" y="64" width="896" height="896" rx="220" ry="220" fill="url(#brandPlate)" />
+              <rect x="102.5" y="102.5" width="819" height="819" rx="183" ry="183" fill="url(#brandPlate)" stroke="rgba(45, 123, 255, 0.16)" stroke-width="14" />
               <g fill="url(#brandGlyph)" stroke="url(#brandGlyph)" stroke-width="14" stroke-linejoin="round">
                 <path d="M 310,300 H 406 V 698 A 26,26 0 0 1 380,724 H 336 A 26,26 0 0 1 310,698 Z" />
                 <path d="M 618,326 A 26,26 0 0 1 644,300 H 688 A 26,26 0 0 1 714,326 V 724 H 618 Z" />
@@ -112,18 +112,7 @@
               <div><dt>密码</dt><dd id="hostToken">未设置</dd></div>
             </dl>
 
-            <div id="hostTextBox" class="received-text-box hidden">
-              <div class="received-text-head">
-                <span>收到文本</span>
-                <div class="received-text-actions">
-                  <button id="btnCopyReceivedText" class="mini-link" type="button">复制</button>
-                  <button id="btnClearReceivedText" class="mini-link" type="button">清空</button>
-                </div>
-              </div>
-              <div id="hostTextList" class="received-text-list"></div>
-            </div>
-
-            <button id="btnHostTransfers" class="rail-transfer-btn" type="button" title="打开文件传输列表">
+            <button id="btnHostTransfers" class="rail-transfer-btn" type="button" title="打开文件传输与收到文本窗口">
               <span class="rail-transfer-main">
                 <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.7l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5Z"/>
@@ -325,155 +314,6 @@
         </section>
       </main>
     </div>
-
-    <dialog id="settingsDialog" class="dialog" tabindex="-1">
-      <form id="settingsForm" method="dialog">
-        <div class="dialog-head">
-          <h2>被控端设置</h2>
-          <button id="btnSettingsClose" class="icon-btn small" type="button" aria-label="关闭设置">
-            <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-          </button>
-        </div>
-
-        <div class="settings-body">
-          <div class="settings-group">
-            <div class="group-label">画质与传输</div>
-            <label class="field">
-              <span class="field-label">视频编码</span>
-              <select id="setCodec">
-                <option value="auto">自动（优先硬件 H.264）</option>
-                <option value="h264">优先 H.264</option>
-                <option value="jpeg">仅软件 JPEG</option>
-              </select>
-            </label>
-
-            <div class="slider-grid">
-              <label class="slider-field">
-                <div class="slider-top">
-                  <span>H.264 目标码率</span>
-                  <span id="valBitrate" class="slider-val">20 Mbps</span>
-                </div>
-                <input id="setBitrate" class="range-input" type="range" min="2" max="100" step="2" />
-                <div class="slider-scale"><span>2 Mbps</span><span>100 Mbps</span></div>
-              </label>
-
-              <label class="slider-field">
-                <div class="slider-top">
-                  <span>采集帧率上限</span>
-                  <span id="valFps" class="slider-val">60 fps</span>
-                </div>
-                <input id="setFps" class="range-input" type="range" min="15" max="60" step="5" />
-                <div class="slider-scale"><span>15 fps</span><span>60 fps</span></div>
-              </label>
-
-              <label class="slider-field">
-                <div class="slider-top">
-                  <span>画面最大宽度</span>
-                  <span id="valWidth" class="slider-val">2560 px</span>
-                </div>
-                <input id="setWidth" class="range-input" type="range" min="640" max="3840" step="64" />
-                <div class="slider-scale"><span>640 px</span><span>3840 px</span></div>
-              </label>
-
-              <label class="slider-field">
-                <div class="slider-top">
-                  <span>JPEG 质量（回落时）</span>
-                  <span id="valQuality" class="slider-val">78%</span>
-                </div>
-                <input id="setQuality" class="range-input" type="range" min="30" max="95" step="1" />
-                <div class="slider-scale"><span>30%</span><span>95%</span></div>
-              </label>
-            </div>
-          </div>
-
-          <div class="settings-group">
-            <div class="group-label">网络与显示</div>
-            <div class="grid-3">
-              <label class="field">
-                <span class="field-label">共享显示器</span>
-                <select id="setDisplay"></select>
-              </label>
-              <label class="field">
-                <span class="field-label">控制端口</span>
-                <input id="setPort" type="number" min="1024" max="65535" step="1" />
-              </label>
-              <label class="field">
-                <span class="field-label">连接密码</span>
-                <input id="setToken" type="password" placeholder="留空表示免密码" autocomplete="off" />
-              </label>
-            </div>
-            <label class="field">
-              <span class="field-label">文件接收目录</span>
-              <div class="path-row">
-                <input id="setDownloadDir" type="text" placeholder="默认：下载/NearDesk" autocomplete="off" />
-                <button id="btnOpenSettingsDir" class="btn" type="button">打开目录</button>
-              </div>
-            </label>
-          </div>
-
-          <div class="settings-group">
-            <div class="group-label">控制选项</div>
-            <label class="field">
-              <span class="field-label">外观主题</span>
-              <select id="setTheme">
-                <option value="system">跟随系统</option>
-                <option value="light">日间模式</option>
-                <option value="dark">夜间模式</option>
-              </select>
-            </label>
-            <div class="check-list">
-              <label class="check"><input id="setSwap" type="checkbox" /> 互换 ⌘ / Ctrl（mac 控制 Windows 时建议开启）</label>
-              <label class="check"><input id="setAllowInput" type="checkbox" /> 允许主控端操作本机键鼠</label>
-              <label class="check"><input id="setEnableAudio" type="checkbox" /> 共享系统声音到主控端</label>
-              <label class="check"><input id="setLaunchOnStartup" type="checkbox" /> 开机自动启动 NearDesk</label>
-              <label class="check"><input id="setAutoStart" type="checkbox" /> 启动 NearDesk 时自动开启被控服务</label>
-              <label id="winServiceSetting" class="check hidden">
-                <input id="setWinService" type="checkbox" />
-                <span id="winServiceLabel">支持管理员窗口（系统输入服务）</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="settings-group">
-            <div class="group-label">被控端屏保</div>
-            <label class="check">
-              <input id="setScreensaverEnabled" type="checkbox" />
-              开启自动屏保（被控且无本机键鼠移动时显示防烧屏黑底屏保）
-            </label>
-            <label id="screensaverTimeoutField" class="field">
-              <span class="field-label">屏保开启时间（秒，5～3600）</span>
-              <input id="setScreensaverTimeout" type="number" min="5" max="3600" step="5" />
-            </label>
-          </div>
-        </div>
-
-        <div class="dialog-actions">
-          <button id="btnSettingsCancel" class="btn ghost" type="button">取消</button>
-          <button id="btnSettingsSave" class="btn primary" type="submit">保存设置</button>
-        </div>
-      </form>
-    </dialog>
-
-    <dialog id="transferDialog" class="dialog transfer-dialog" tabindex="-1">
-      <div class="dialog-head">
-        <h2>文件传输列表</h2>
-        <button id="btnTransferClose" class="icon-btn small" type="button" aria-label="关闭文件传输列表">
-          <svg viewBox="0 0 12 12"><path d="M2.5 2.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        </button>
-      </div>
-      <div id="hostFileBox" class="transfer-dialog-body">
-        <div class="transfer-dialog-toolbar">
-          <button id="btnHostOpenDir" class="btn mini" type="button">打开接收目录</button>
-          <button id="btnHostPickFiles" class="btn mini hidden" type="button">发送文件</button>
-          <button id="btnHostPickDir" class="btn mini hidden" type="button">发送文件夹</button>
-        </div>
-        <div id="hostFileHint" class="file-hint">默认接收至 下载/NearDesk</div>
-        <div id="hostTransferEmpty" class="transfer-empty">暂无传输记录</div>
-        <div id="hostTransferList" class="transfer-list transfer-dialog-list hidden"></div>
-        <input id="inputHostFiles" class="hidden" type="file" multiple />
-        <input id="inputHostDir" class="hidden" type="file" webkitdirectory multiple />
-      </div>
-    </dialog>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

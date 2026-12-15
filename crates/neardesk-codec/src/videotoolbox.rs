@@ -793,13 +793,10 @@ impl VtSession {
         };
 
         let sink = unsafe { &*self.sink_ptr };
-        let in_flight_now = if let Ok(mut queue) = sink.queue.lock() {
+        if let Ok(mut queue) = sink.queue.lock() {
             queue.in_flight += 1;
             queue.in_flight_pts.push_back(frame.pts_ms);
-            queue.in_flight
-        } else {
-            1
-        };
+        }
 
         let pts = unsafe { CMTimeMake(frame.pts_ms as i64, 1000) };
         let duration = unsafe { CMTimeMake(1, self.fps as i32) };
@@ -833,12 +830,12 @@ impl VtSession {
             }
         }
 
+        // VideoToolbox 硬编码单帧通常 1~3ms 完成；通过条件变量短暂等待当前帧回调即可立即发包，
+        // 避免 in_flight == 1 时空返回 None、多拖一整帧（16~33ms）才在下次采集周期发出。
         let wait = if need_sync {
             Duration::from_millis(200)
-        } else if in_flight_now >= 2 {
-            Duration::from_millis(16)
         } else {
-            Duration::ZERO
+            Duration::from_millis(20)
         };
 
         let pkt = self.pop_wait(wait);
@@ -1136,6 +1133,11 @@ mod tests {
                 matrix_coefficients: Some(1),
             })),
             "SPS VUI 应精确声明为 BT.709 primaries + sRGB transfer (13) + BT.709 matrix + Limited"
+        );
+        assert_eq!(
+            crate::annexb::parse_sps_reorder_frames(sps),
+            Some(Some(0)),
+            "SPS VUI 应显式声明 max_num_reorder_frames = 0，消除 Windows 硬件解码器 DPB 重排缓冲延迟"
         );
     }
 }

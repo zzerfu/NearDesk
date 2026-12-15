@@ -64,8 +64,8 @@ const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(250);
 /// WebSocket 单次发送超时，防止半开链路永久阻塞发送任务。
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 局域网高码率推流 TCP 收发缓冲区大小（2 MiB）。
-const TCP_SOCKET_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// 局域网低延迟推流 TCP 收发缓冲区大小（512 KiB，兼顾百兆吞吐与避免高延迟队列膨胀）。
+const TCP_SOCKET_BUFFER_BYTES: usize = 512 * 1024;
 
 /// 采集源工厂。默认用真实屏幕，测试可替换成 [`neardesk_capture::MockFrameSource`]。
 pub type SourceFactory = Arc<dyn Fn(CaptureOptions) -> Result<Box<dyn FrameSource>> + Send + Sync>;
@@ -933,7 +933,7 @@ async fn run_session(
 
     // ---- 四通道分离：高优先级控制信令 + 低延迟音频流 + 浅缓冲视频流 + 低优先级文件传输 ----
     let video_cap = if video_format == VideoFormat::H264 {
-        8
+        3
     } else {
         2
     };
@@ -1607,7 +1607,7 @@ fn spawn_capture(
 ) -> std::thread::JoinHandle<()> {
     let mut frame_budget = Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
     let mut max_in_flight = if encoder.format() == VideoFormat::H264 {
-        12
+        4
     } else {
         3
     };
@@ -1648,7 +1648,7 @@ fn spawn_capture(
                             config = next;
                             frame_budget =
                                 Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
-                            max_in_flight = if format == VideoFormat::H264 { 12 } else { 3 };
+                            max_in_flight = if format == VideoFormat::H264 { 4 } else { 3 };
                             last_frame = None;
                             keyframe_request.store(true, Ordering::SeqCst);
                             let screen = screen_snapshot(&shared_screen);
@@ -1682,7 +1682,7 @@ fn spawn_capture(
                                     source = next_source;
                                     encoder = next_encoder;
                                     max_in_flight =
-                                        if format == VideoFormat::H264 { 12 } else { 3 };
+                                        if format == VideoFormat::H264 { 4 } else { 3 };
                                     *shared_screen
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner()) =

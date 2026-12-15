@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>文件传输列表 · NearDesk</title>
+    <script>
+      (() => {
+        try {
+          const pref = localStorage.getItem("neardesk.theme") || "system";
+          const isLight =
+            pref === "light" ||
+            (pref !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);
+          document.documentElement.dataset.theme = isLight ? "light" : "dark";
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="aux-body">
+    <div id="transfersWindowApp" class="aux-window transfers-window">
+      <header id="transfersTitlebar" class="aux-titlebar">
+        <div class="aux-titlebar-left">
+          <div id="winControlsMac" class="mac-controls hidden" aria-label="窗口控制">
+            <button id="btnMacClose" class="mac-dot close" type="button" title="关闭" aria-label="关闭文件传输窗口">
+              <svg viewBox="0 0 12 12">
+                <path d="M3.5 3.5l5 5m0-5l-5 5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+          <div class="aux-title">
+            <svg class="aux-title-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.7l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5Z" />
+              <path d="M10 13V8.5M7.8 10.6L10 8.4l2.2 2.2" />
+            </svg>
+            <span>文件传输列表</span>
+          </div>
+        </div>
+        <div class="aux-titlebar-right">
+          <span id="transferSummaryBadge" class="badge">暂无记录</span>
+          <div id="winControlsWin" class="win-controls hidden" aria-label="窗口控制">
+            <button id="btnWinClose" class="win-btn close" type="button" title="关闭" aria-label="关闭文件传输窗口">
+              <svg viewBox="0 0 12 12">
+                <path d="M2.5 2.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main id="hostFileBox" class="transfers-window-body">
+        <div class="transfers-toolbar">
+          <div class="transfers-toolbar-actions">
+            <button id="btnHostPickFiles" class="btn mini primary hidden" type="button">发送文件</button>
+            <button id="btnHostPickDir" class="btn mini hidden" type="button">发送文件夹</button>
+            <button id="btnHostOpenDir" class="btn mini" type="button">打开接收目录</button>
+          </div>
+          <span id="transferConnHint" class="transfers-conn-hint">等待主控端连接</span>
+        </div>
+
+        <div class="perm-path-bar">
+          <span class="perm-path-label">接收目录</span>
+          <code id="hostReceiveDir" class="perm-path-value">下载/NearDesk</code>
+        </div>
+
+        <div id="hostTransferEmpty" class="transfer-empty transfers-empty-card">
+          暂无文件传输记录，主控端连接后可直接拖入文件或文件夹发送
+        </div>
+        <div id="hostTransferList" class="transfer-list transfers-window-list hidden"></div>
+
+        <section class="transfers-text-card" aria-label="收到文本">
+          <div class="received-text-head">
+            <div class="transfers-text-title">
+              <span>收到文本</span>
+              <span id="hostTextCount" class="transfer-badge hidden">0</span>
+            </div>
+            <div class="received-text-actions">
+              <button id="btnCopyReceivedText" class="mini-link hidden" type="button">复制最新</button>
+              <button id="btnClearReceivedText" class="mini-link hidden" type="button">清空</button>
+            </div>
+          </div>
+          <div id="hostTextEmpty" class="transfers-text-empty">
+            暂无收到文本，主控端发送的文本会显示在此处并支持点击复制
+          </div>
+          <div id="hostTextList" class="received-text-list transfers-text-list hidden"></div>
+        </section>
+
+        <input id="inputHostFiles" class="hidden" type="file" multiple />
+        <input id="inputHostDir" class="hidden" type="file" webkitdirectory multiple />
+      </main>
+
+      <footer class="perm-footer">
+        <span id="transferFooterHint" class="aux-footer-hint">支持将文件或文件夹直接拖入此窗口发送</span>
+        <div class="perm-footer-right">
+          <button id="btnTransfersDone" class="btn mini ghost" type="button">关闭</button>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/transfers-window.ts"></script>
+  </body>
+</html>

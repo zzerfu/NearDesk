@@ -301,6 +301,40 @@ pub fn open_permissions_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    macos_helper::open_settings_window(&app)
+}
+
+#[tauri::command]
+pub fn open_transfers_window(app: AppHandle) -> Result<(), String> {
+    macos_helper::open_transfers_window(&app)
+}
+
+#[tauri::command]
+pub fn broadcast_settings_saved(app: AppHandle, settings: Settings) {
+    let _ = app.emit("neardesk-settings-saved", settings);
+}
+
+#[tauri::command]
+pub fn broadcast_transfers_event(
+    app: AppHandle,
+    event_name: String,
+    payload: serde_json::Value,
+) -> Result<(), String> {
+    match event_name.as_str() {
+        "neardesk-transfers-request-sync"
+        | "neardesk-transfers-sync"
+        | "neardesk-transfers-window-batches"
+        | "neardesk-transfers-cancel-main"
+        | "neardesk-transfers-clear-texts" => {
+            let _ = app.emit(&event_name, payload);
+            Ok(())
+        }
+        _ => Err(format!("不支持的跨窗口事件：{event_name}")),
+    }
+}
+
+#[tauri::command]
 pub fn show_permission_drag_helper(app: AppHandle, kind: Option<String>) -> Result<(), String> {
     macos_helper::show_permission_drag_helper(&app, kind.as_deref().unwrap_or("screen"))
 }

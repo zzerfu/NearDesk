@@ -17,6 +17,8 @@ export default defineConfig({
         main: "index.html",
         permissions: "permissions.html",
         "permission-helper": "permission-helper.html",
+        settings: "settings.html",
+        transfers: "transfers.html",
         screensaver: "screensaver.html",
       },
     },

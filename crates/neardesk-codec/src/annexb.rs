@@ -176,6 +176,15 @@ impl BitWriter {
         }
     }
 
+    fn push_ue(&mut self, val: u32) {
+        let code = u64::from(val) + 1;
+        let bits = (64 - code.leading_zeros()) as usize;
+        for _ in 0..(bits - 1) {
+            self.push_bit(0);
+        }
+        self.push_bits(code as u32, bits);
+    }
+
     fn finish_rbsp(mut self) -> Vec<u8> {
         self.push_bit(1);
         self.bytes
@@ -199,13 +208,36 @@ fn skip_scaling_list(reader: &mut BitReader<'_>, size: usize) -> Option<()> {
     Some(())
 }
 
+fn skip_hrd_parameters(r: &mut BitReader<'_>) -> Option<()> {
+    let cpb_cnt_minus1 = r.read_ue()?;
+    if cpb_cnt_minus1 > 31 {
+        return None;
+    }
+    let _bit_rate_scale = r.read_bits(4)?;
+    let _cpb_size_scale = r.read_bits(4)?;
+    for _ in 0..=cpb_cnt_minus1 {
+        let _bit_rate_value_minus1 = r.read_ue()?;
+        let _cpb_size_value_minus1 = r.read_ue()?;
+        let _cbr_flag = r.read_bit()?;
+    }
+    let _initial_cpb_removal_delay_length_minus1 = r.read_bits(5)?;
+    let _cpb_removal_delay_length_minus1 = r.read_bits(5)?;
+    let _dpb_output_delay_length_minus1 = r.read_bits(5)?;
+    let _time_offset_length = r.read_bits(5)?;
+    Some(())
+}
+
 struct ParsedSpsVuiOffsets {
     rbsp: Vec<u8>,
     stop_bit_pos: usize,
+    max_num_ref_frames: u32,
     vui_flag_pos: usize,
     vui_present: bool,
     vst_pos: usize,
     after_vst_pos: usize,
+    /// `bitstream_restriction_flag` 在 VUI 中的 bit 偏移（若尾部 VUI 字段可完整解析）。
+    bitstream_restriction_pos: Option<usize>,
+    max_num_reorder_frames: Option<u32>,
     color: Option<SpsColorVui>,
 }
 
@@ -262,7 +294,7 @@ fn inspect_sps_rbsp(sps_nalu: &[u8]) -> Option<ParsedSpsVuiOffsets> {
         _ => return None,
     }
 
-    let _max_num_ref_frames = r.read_ue()?;
+    let max_num_ref_frames = r.read_ue()?;
     let _gaps_in_frame_num = r.read_bit()?;
     let _pic_width_in_mbs_minus1 = r.read_ue()?;
     let _pic_height_in_map_units_minus1 = r.read_ue()?;
@@ -284,10 +316,13 @@ fn inspect_sps_rbsp(sps_nalu: &[u8]) -> Option<ParsedSpsVuiOffsets> {
         return Some(ParsedSpsVuiOffsets {
             rbsp,
             stop_bit_pos,
+            max_num_ref_frames,
             vui_flag_pos,
             vui_present: false,
             vst_pos: vui_flag_pos,
             after_vst_pos: vui_flag_pos,
+            bitstream_restriction_pos: None,
+            max_num_reorder_frames: None,
             color: None,
         });
     }
@@ -333,15 +368,65 @@ fn inspect_sps_rbsp(sps_nalu: &[u8]) -> Option<ParsedSpsVuiOffsets> {
     };
     let after_vst_pos = r.pos();
 
+    // 继续解析 VUI 剩余字段至 bitstream_restriction_flag，便于注入 max_num_reorder_frames = 0，
+    // 消除 Windows WebView2 (D3D11/MFT) 对 macOS VideoToolbox High Profile 流的 4~16 帧 DPB 重排缓冲延迟。
+    let (bitstream_restriction_pos, max_num_reorder_frames) = (|| -> Option<(usize, Option<u32>)> {
+        if r.read_bit()? == 1 {
+            let _chroma_top = r.read_ue()?;
+            let _chroma_bot = r.read_ue()?;
+        }
+        if r.read_bit()? == 1 {
+            let _num_units_in_tick = r.read_bits(32)?;
+            let _time_scale = r.read_bits(32)?;
+            let _fixed_frame_rate = r.read_bit()?;
+        }
+        let nal_hrd = r.read_bit()? == 1;
+        if nal_hrd {
+            skip_hrd_parameters(&mut r)?;
+        }
+        let vcl_hrd = r.read_bit()? == 1;
+        if vcl_hrd {
+            skip_hrd_parameters(&mut r)?;
+        }
+        if nal_hrd || vcl_hrd {
+            let _low_delay_hrd = r.read_bit()?;
+        }
+        let _pic_struct_present = r.read_bit()?;
+        let br_pos = r.pos();
+        let br_flag = r.read_bit()? == 1;
+        let reorder = if br_flag {
+            let _mv_over_boundaries = r.read_bit()?;
+            let _max_bytes_per_pic_denom = r.read_ue()?;
+            let _max_bits_per_mb_denom = r.read_ue()?;
+            let _log2_max_mv_h = r.read_ue()?;
+            let _log2_max_mv_v = r.read_ue()?;
+            let max_reorder = r.read_ue()?;
+            let _max_dec_buffering = r.read_ue()?;
+            Some(max_reorder)
+        } else {
+            None
+        };
+        Some((br_pos, reorder))
+    })()
+    .map_or((None, None), |(pos, reorder)| (Some(pos), reorder));
+
     Some(ParsedSpsVuiOffsets {
         rbsp,
         stop_bit_pos,
+        max_num_ref_frames,
         vui_flag_pos,
         vui_present: true,
         vst_pos,
         after_vst_pos,
+        bitstream_restriction_pos,
+        max_num_reorder_frames,
         color,
     })
+}
+
+/// 解析 SPS VUI 中的 `max_num_reorder_frames`（`Some(Some(0))` 表示显式声明零重排低延迟）。
+pub fn parse_sps_reorder_frames(sps_nalu: &[u8]) -> Option<Option<u32>> {
+    inspect_sps_rbsp(sps_nalu).map(|parsed| parsed.max_num_reorder_frames)
 }
 
 /// 解析单个 H.264 SPS NALU 中的 VUI 色彩描述。
@@ -353,12 +438,14 @@ pub fn parse_sps_vui(sps_nalu: &[u8]) -> Option<Option<SpsColorVui>> {
     inspect_sps_rbsp(sps_nalu).map(|parsed| parsed.color)
 }
 
-/// 将 SPS 的 VUI 色彩信息补丁为 `BT.709 primaries (1) + sRGB transfer (13) + BT.709 matrix (1) + Limited range (0)`。
+/// 将 SPS 的 VUI 色彩信息补丁为 `BT.709 primaries (1) + sRGB transfer (13) + BT.709 matrix (1) + Limited range (0)`，
+/// 并同步写入 `bitstream_restriction_flag = 1` / `max_num_reorder_frames = 0`，避免 Windows 硬件解码器
+/// 对无 B 帧流按规范默认缓存 4~16 帧 DPB 造成数百毫秒至数秒交互延迟。
 ///
-/// 若 `sps_nalu` 不可解析（例如短测试向量）或 VUI 已是目标值，则返回 `None` 表示无需改写。
+/// 若 `sps_nalu` 不可解析（例如短测试向量）或 VUI 色彩与零重排标志均已满足目标值，则返回 `None`。
 pub fn patch_sps_vui_srgb_bt709_limited(sps_nalu: &[u8]) -> Option<Vec<u8>> {
     let parsed = inspect_sps_rbsp(sps_nalu)?;
-    if matches!(
+    let color_ok = matches!(
         parsed.color,
         Some(SpsColorVui {
             video_full_range_flag: false,
@@ -366,11 +453,15 @@ pub fn patch_sps_vui_srgb_bt709_limited(sps_nalu: &[u8]) -> Option<Vec<u8>> {
             transfer_characteristics: Some(TARGET_TRANSFER_SRGB),
             matrix_coefficients: Some(TARGET_MATRIX_BT709),
         })
-    ) {
+    );
+    let can_patch_reorder = !parsed.vui_present || parsed.bitstream_restriction_pos.is_some();
+    let reorder_ok = !can_patch_reorder || parsed.max_num_reorder_frames == Some(0);
+    if color_ok && reorder_ok {
         return None;
     }
 
-    let mut w = BitWriter::new(parsed.rbsp.len() + 8);
+    let max_dec_buffering = parsed.max_num_ref_frames.clamp(1, 16);
+    let mut w = BitWriter::new(parsed.rbsp.len() + 12);
     if !parsed.vui_present {
         w.copy_bits_from(&parsed.rbsp, 0, parsed.vui_flag_pos);
         w.push_bit(1); // vui_parameters_present_flag
@@ -382,7 +473,12 @@ pub fn patch_sps_vui_srgb_bt709_limited(sps_nalu: &[u8]) -> Option<Vec<u8>> {
         w.push_bit(0); // nal_hrd_parameters_present_flag
         w.push_bit(0); // vcl_hrd_parameters_present_flag
         w.push_bit(0); // pic_struct_present_flag
-        w.push_bit(0); // bitstream_restriction_flag
+        write_zero_reorder_bitstream_restriction(&mut w, max_dec_buffering);
+    } else if let Some(br_pos) = parsed.bitstream_restriction_pos {
+        w.copy_bits_from(&parsed.rbsp, 0, parsed.vst_pos);
+        write_target_video_signal_type(&mut w);
+        w.copy_bits_from(&parsed.rbsp, parsed.after_vst_pos, br_pos);
+        write_zero_reorder_bitstream_restriction(&mut w, max_dec_buffering);
     } else {
         w.copy_bits_from(&parsed.rbsp, 0, parsed.vst_pos);
         write_target_video_signal_type(&mut w);
@@ -395,6 +491,17 @@ pub fn patch_sps_vui_srgb_bt709_limited(sps_nalu: &[u8]) -> Option<Vec<u8>> {
     out.push(sps_nalu[0]);
     out.extend_from_slice(&escaped);
     Some(out)
+}
+
+fn write_zero_reorder_bitstream_restriction(w: &mut BitWriter, max_dec_frame_buffering: u32) {
+    w.push_bit(1); // bitstream_restriction_flag
+    w.push_bit(1); // motion_vectors_over_pic_boundaries_flag
+    w.push_ue(0); // max_bytes_per_pic_denom
+    w.push_ue(0); // max_bits_per_mb_denom
+    w.push_ue(16); // log2_max_mv_length_horizontal
+    w.push_ue(16); // log2_max_mv_length_vertical
+    w.push_ue(0); // max_num_reorder_frames = 0（零 B 帧重排延迟）
+    w.push_ue(max_dec_frame_buffering); // max_dec_frame_buffering
 }
 
 fn write_target_video_signal_type(w: &mut BitWriter) {

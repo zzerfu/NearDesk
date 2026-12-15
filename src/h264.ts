@@ -215,7 +215,7 @@ export class H264WebCodecsDecoder {
     }
 
     // 队列积压过多时避免延迟膨胀：收到新关键帧可立即重置恢复，否则丢弃并请求关键帧。
-    if (this.decoder.decodeQueueSize > 8) {
+    if (this.decoder.decodeQueueSize > 5) {
       if (isKey && this.sps && this.pps) {
         this.configure(this.sps, this.pps, this.configuredKey);
         this.waitingForKeyFrame = false;
@@ -228,9 +228,9 @@ export class H264WebCodecsDecoder {
     }
 
     const avccData = packAvccNalus(slices);
-    // 队列健康时立即回执 FrameAck，仅在解码队列积压时推迟到 output 回调施加背压，
-    // 避免硬件解码器内部 DPB 缓冲 2~4 帧导致服务端信用窗口停顿。
-    const ackOnOutput = this.decoder.decodeQueueSize > 4;
+    // 队列空/仅 1 帧时立即回执 FrameAck 保持 60fps 流水线顺畅，
+    // 一旦积压 >= 2 帧即推迟到 output 回调施加背压，严防延迟膨胀。
+    const ackOnOutput = this.decoder.decodeQueueSize > 1;
     this.pendingSeqs.push(ackOnOutput ? sequence : 0);
     try {
       const chunk = new EncodedVideoChunk({
@@ -353,7 +353,7 @@ export class H264WebCodecsDecoder {
 
   private requestKeyframeThrottled(): void {
     const now = Date.now();
-    if (now - this.lastKeyframeReqAt >= 1500) {
+    if (now - this.lastKeyframeReqAt >= 600) {
       this.lastKeyframeReqAt = now;
       this.callbacks.onNeedKeyframe();
     }

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "NearDesk 主窗口与辅助窗口所需的最小权限集合",
-  "windows": ["main", "permissions", "permission-helper"],
+  "windows": ["main", "permissions", "permission-helper", "settings", "transfers"],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
@@ -10,6 +10,8 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-destroy",
+    "core:window:allow-hide",
+    "core:window:allow-show",
     "core:window:allow-set-focus",
     "core:window:allow-is-maximized",
     "core:window:allow-is-fullscreen",

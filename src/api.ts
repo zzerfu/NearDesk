@@ -337,6 +337,55 @@ export async function openPermissionsWindow(): Promise<void> {
   await invoke("open_permissions_window");
 }
 
+export async function openSettingsWindow(): Promise<void> {
+  if (!isTauri) {
+    window.open("settings.html", "_blank");
+    return;
+  }
+  await invoke("open_settings_window");
+}
+
+export async function openTransfersWindow(): Promise<void> {
+  if (!isTauri) {
+    window.open("transfers.html", "_blank");
+    return;
+  }
+  await invoke("open_transfers_window");
+}
+
+export async function broadcastSettingsSaved(settings: Settings): Promise<void> {
+  if (!isTauri) return;
+  await invoke("broadcast_settings_saved", { settings });
+}
+
+export async function onSettingsSaved(handler: (settings: Settings) => void): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<Settings>("neardesk-settings-saved", (event) => handler(event.payload));
+}
+
+export type TransfersSyncEventName =
+  | "neardesk-transfers-request-sync"
+  | "neardesk-transfers-sync"
+  | "neardesk-transfers-window-batches"
+  | "neardesk-transfers-cancel-main"
+  | "neardesk-transfers-clear-texts";
+
+export async function broadcastTransfersEvent(
+  eventName: TransfersSyncEventName,
+  payload: unknown = null,
+): Promise<void> {
+  if (!isTauri) return;
+  await invoke("broadcast_transfers_event", { eventName, payload });
+}
+
+export async function onTransfersEvent<T>(
+  eventName: TransfersSyncEventName,
+  handler: (payload: T) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<T>(eventName, (event) => handler(event.payload));
+}
+
 export async function showPermissionDragHelper(kind: "screen" | "accessibility"): Promise<void> {
   if (!isTauri) return;
   await invoke("show_permission_drag_helper", { kind });
