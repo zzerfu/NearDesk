@@ -8,6 +8,7 @@ import {
   onMacosPermissionsChanged,
   openSystemSettings,
   relaunchApp,
+  resetMacosPermissions,
   revealAppInFinder,
   showPermissionDragHelper,
 } from "./api";
@@ -37,6 +38,7 @@ const dom = {
   appPath: el<HTMLElement>("permAppPath"),
   btnRevealApp: el<HTMLButtonElement>("btnRevealApp"),
   btnShowHelper: el<HTMLButtonElement>("btnShowHelper"),
+  btnResetPerms: el<HTMLButtonElement>("btnResetPerms"),
   btnCheckAll: el<HTMLButtonElement>("btnCheckAll"),
   btnRelaunch: el<HTMLButtonElement>("btnRelaunch"),
 };
@@ -189,6 +191,20 @@ async function bootstrap(): Promise<void> {
     void showPermissionDragHelper(kind).catch((err) =>
       toast(err instanceof Error ? err.message : String(err), "error"),
     );
+  });
+
+  dom.btnResetPerms.addEventListener("click", () => {
+    dom.btnResetPerms.disabled = true;
+    void resetMacosPermissions("all")
+      .then((status) => {
+        requestedScreenGrant = false;
+        renderStatus(status);
+        toast("已清理旧授权记录，请点击「前往授权」重新添加 NearDesk");
+      })
+      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"))
+      .finally(() => {
+        dom.btnResetPerms.disabled = false;
+      });
   });
 
   dom.btnRevealApp.addEventListener("click", () => {

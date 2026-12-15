@@ -811,6 +811,7 @@ async function connectTo(addresses: string[], port: number, token: string, name:
       dom.viewerDisplay.onchange = () => {
         if (stream !== client) return;
         const value = Number(dom.viewerDisplay.value);
+        dom.viewerDisplay.blur();
         if (!Number.isFinite(value)) return;
         client.setDisplay(value);
         toast("正在切换被控端显示器…");
@@ -820,6 +821,7 @@ async function connectTo(addresses: string[], port: number, token: string, name:
       dom.viewerQuality.onchange = () => {
         if (stream !== client) return;
         const preset = QUALITY_PRESETS.find((p) => p.id === dom.viewerQuality.value);
+        dom.viewerQuality.blur();
         if (!preset) return;
         client.setQuality({
           fps: preset.fps,

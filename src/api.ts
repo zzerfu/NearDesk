@@ -332,6 +332,15 @@ export async function getMacosPermissions(): Promise<MacosPermissionsStatus> {
   return invoke<MacosPermissionsStatus>("get_macos_permissions");
 }
 
+export async function resetMacosPermissions(
+  kind: "screen" | "accessibility" | "all" = "all",
+): Promise<MacosPermissionsStatus> {
+  if (!isTauri) {
+    return getMacosPermissions();
+  }
+  return invoke<MacosPermissionsStatus>("reset_macos_permissions", { kind });
+}
+
 export async function openPermissionsWindow(): Promise<void> {
   if (!isTauri) return;
   await invoke("open_permissions_window");

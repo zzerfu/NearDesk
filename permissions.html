@@ -103,10 +103,20 @@
       </main>
 
       <footer class="perm-footer">
-        <button id="btnShowHelper" class="btn mini" type="button">弹出拖拽浮窗</button>
+        <div class="perm-footer-left">
+          <button id="btnShowHelper" class="btn mini" type="button">弹出拖拽浮窗</button>
+          <button
+            id="btnResetPerms"
+            class="btn mini ghost"
+            type="button"
+            title="升级新版本后如旧勾选失效，可一键清理旧 TCC 授权记录后再重新添加"
+          >
+            清理旧授权记录
+          </button>
+        </div>
         <div class="perm-footer-right">
-          <button id="btnCheckAll" class="btn mini" type="button">全部重新检测</button>
-          <button id="btnRelaunch" class="btn mini primary hidden" type="button">重启应用生效</button>
+          <button id="btnCheckAll" class="btn mini" type="button">全部检测</button>
+          <button id="btnRelaunch" class="btn mini primary hidden" type="button">重启生效</button>
         </div>
       </footer>
     </div>

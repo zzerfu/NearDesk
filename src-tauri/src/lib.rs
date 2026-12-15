@@ -202,6 +202,7 @@ pub fn run() {
             commands::save_settings,
             commands::open_system_settings,
             commands::get_macos_permissions,
+            commands::reset_macos_permissions,
             commands::open_permissions_window,
             commands::open_settings_window,
             commands::open_transfers_window,

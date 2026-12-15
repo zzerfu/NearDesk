@@ -5,6 +5,7 @@
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 #[cfg(target_os = "macos")]
 use tauri::Emitter;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -29,6 +30,7 @@ const HELPER_WIDTH: f64 = 472.0;
 const HELPER_HEIGHT: f64 = 152.0;
 
 static HELPER_MANUALLY_MOVED: AtomicBool = AtomicBool::new(false);
+static WINDOW_OPEN_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MacosPermissionsStatus {
@@ -175,6 +177,10 @@ fn open_system_aux_window(
     min_height: f64,
     resizable: bool,
 ) -> Result<(), String> {
+    let _guard = WINDOW_OPEN_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
     if let Some(win) = app.get_webview_window(label) {
         let _ = win.unminimize();
         let _ = win.show();
@@ -203,7 +209,12 @@ fn open_system_aux_window(
         .build()
         .map_err(|err| format!("创建{title}窗口失败：{err}"))?;
     #[cfg(windows)]
-    crate::apply_windows_rounded_corners(&win);
+    {
+        let win_clone = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            crate::apply_windows_rounded_corners(&win_clone);
+        });
+    }
     let _ = win.set_focus();
     Ok(())
 }
@@ -348,6 +359,44 @@ pub fn reveal_app_in_finder() -> Result<String, String> {
     #[cfg(not(target_os = "macos"))]
     {
         Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// 清理 macOS TCC 中绑定旧版签名的失效授权记录（升级新版本后旧勾选失效时一键重置）。
+pub fn reset_macos_permissions(
+    app: &AppHandle,
+    kind: Option<&str>,
+) -> Result<MacosPermissionsStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle_id = app.config().identifier.as_str();
+        let services: &[&str] = match kind {
+            Some("screen") => &["ScreenCapture"],
+            Some("accessibility") => &["Accessibility"],
+            _ => &["ScreenCapture", "Accessibility"],
+        };
+        for service in services {
+            let output = std::process::Command::new("tccutil")
+                .args(["reset", service, bundle_id])
+                .output()
+                .map_err(|err| format!("执行 tccutil 失败：{err}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    format!("清理 {service} 旧授权记录失败（退出码 {:?}）", output.status.code())
+                } else {
+                    format!("清理 {service} 旧授权记录失败：{stderr}")
+                });
+            }
+        }
+        let status = query_macos_permissions();
+        let _ = app.emit("neardesk-permissions-changed", &status);
+        Ok(status)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, kind);
+        Ok(query_macos_permissions())
     }
 }
 

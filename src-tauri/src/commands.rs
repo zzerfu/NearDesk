@@ -239,7 +239,7 @@ pub async fn stop_input_service() -> Result<InputServiceStatus, String> {
 
 /// 打开系统的隐私设置页面，并在 macOS 上自动于设置窗口下方弹出可拖动浮窗，方便把软件直接拖入列表。
 #[tauri::command]
-pub fn open_system_settings(app: AppHandle, kind: String) -> Result<(), String> {
+pub async fn open_system_settings(app: AppHandle, kind: String) -> Result<(), String> {
     let target = match (std::env::consts::OS, kind.as_str()) {
         ("macos", "screen") => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -296,18 +296,34 @@ pub fn get_macos_permissions(app: AppHandle) -> MacosPermissionsStatus {
 }
 
 #[tauri::command]
-pub fn open_permissions_window(app: AppHandle) -> Result<(), String> {
-    macos_helper::open_permissions_window(&app)
+pub async fn reset_macos_permissions(
+    app: AppHandle,
+    kind: Option<String>,
+) -> Result<MacosPermissionsStatus, String> {
+    tokio::task::spawn_blocking(move || macos_helper::reset_macos_permissions(&app, kind.as_deref()))
+        .await
+        .map_err(|err| format!("清理旧授权记录任务失败：{err}"))?
 }
 
 #[tauri::command]
-pub fn open_settings_window(app: AppHandle) -> Result<(), String> {
-    macos_helper::open_settings_window(&app)
+pub async fn open_permissions_window(app: AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || macos_helper::open_permissions_window(&app))
+        .await
+        .map_err(|err| format!("打开系统权限管理窗口任务失败：{err}"))?
 }
 
 #[tauri::command]
-pub fn open_transfers_window(app: AppHandle) -> Result<(), String> {
-    macos_helper::open_transfers_window(&app)
+pub async fn open_settings_window(app: AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || macos_helper::open_settings_window(&app))
+        .await
+        .map_err(|err| format!("打开设置窗口任务失败：{err}"))?
+}
+
+#[tauri::command]
+pub async fn open_transfers_window(app: AppHandle) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || macos_helper::open_transfers_window(&app))
+        .await
+        .map_err(|err| format!("打开文件传输窗口任务失败：{err}"))?
 }
 
 #[tauri::command]
@@ -335,22 +351,29 @@ pub fn broadcast_transfers_event(
 }
 
 #[tauri::command]
-pub fn show_permission_drag_helper(app: AppHandle, kind: Option<String>) -> Result<(), String> {
-    macos_helper::show_permission_drag_helper(&app, kind.as_deref().unwrap_or("screen"))
+pub async fn show_permission_drag_helper(
+    app: AppHandle,
+    kind: Option<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        macos_helper::show_permission_drag_helper(&app, kind.as_deref().unwrap_or("screen"))
+    })
+    .await
+    .map_err(|err| format!("打开拖拽添加浮窗任务失败：{err}"))?
 }
 
 #[tauri::command]
-pub fn close_permission_drag_helper(app: AppHandle) {
+pub async fn close_permission_drag_helper(app: AppHandle) {
     macos_helper::close_permission_drag_helper(&app);
 }
 
 #[tauri::command]
-pub fn start_window_drag(window: WebviewWindow) -> Result<(), String> {
+pub async fn start_window_drag(window: WebviewWindow) -> Result<(), String> {
     macos_helper::start_window_drag(&window)
 }
 
 #[tauri::command]
-pub fn start_drag_app_bundle(window: WebviewWindow) -> Result<(), String> {
+pub async fn start_drag_app_bundle(window: WebviewWindow) -> Result<(), String> {
     macos_helper::start_drag_app_bundle(&window)
 }
 

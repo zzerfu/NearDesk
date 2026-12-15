@@ -990,7 +990,7 @@ kbd {
 input[type="text"],
 input[type="password"],
 input[type="number"],
-select {
+select:not(.player-select) {
   width: 100%;
   padding: 8.5px 12px;
   border-radius: var(--radius-md);
@@ -1019,12 +1019,12 @@ select:not(.player-select) {
 input[type="text"]:hover,
 input[type="password"]:hover,
 input[type="number"]:hover,
-select:hover {
+select:not(.player-select):hover {
   border-color: var(--line-strong);
 }
 
 input:focus,
-select:focus {
+select:not(.player-select):focus {
   background-color: var(--input-focus-bg);
   border-color: var(--accent);
   box-shadow: var(--focus-ring);
@@ -1478,6 +1478,14 @@ select:focus {
 .player-select:hover {
   background-color: rgba(255, 255, 255, 0.14);
   border-color: rgba(255, 255, 255, 0.24);
+}
+
+.player-select:focus {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #eceef2;
+  outline: none;
+  box-shadow: none;
 }
 
 .player-select:focus-visible {
@@ -2374,6 +2382,7 @@ html.platform-macos.is-tauri .aux-window {
   border-top: 1px solid var(--line);
 }
 
+.perm-footer-left,
 .perm-footer-right {
   display: flex;
   align-items: center;
