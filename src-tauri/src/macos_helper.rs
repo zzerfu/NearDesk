@@ -1,0 +1,713 @@
+//! macOS 权限检测、可靠窗口拖动、独立权限管理窗口与系统设置下方拖拽浮窗。
+//!
+//! 非 macOS 平台提供轻量的空实现/兼容回退，保证 Windows / Linux 跨平台编译通过。
+
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use tauri::Emitter;
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+
+pub const PERMISSIONS_WINDOW_LABEL: &str = "permissions";
+pub const HELPER_WINDOW_LABEL: &str = "permission-helper";
+
+const PERMISSIONS_WIDTH: f64 = 520.0;
+const PERMISSIONS_HEIGHT: f64 = 492.0;
+
+#[cfg(target_os = "macos")]
+const HELPER_WIDTH: f64 = 472.0;
+#[cfg(target_os = "macos")]
+const HELPER_HEIGHT: f64 = 152.0;
+
+static HELPER_MANUALLY_MOVED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MacosPermissionsStatus {
+    pub supported: bool,
+    pub screen_recording: bool,
+    pub accessibility: bool,
+    pub app_path: Option<String>,
+    pub app_name: String,
+}
+
+/// 解析当前应用的 `.app` 路径（开发环境回退到 `/Applications/NearDesk.app` 或当前可执行文件）。
+pub fn resolve_app_bundle_path() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if ancestor
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let installed = PathBuf::from("/Applications/NearDesk.app");
+            if installed.exists() {
+                return Some(installed);
+            }
+        }
+        return Some(exe);
+    }
+    None
+}
+
+/// 检测辅助功能权限（非 macOS 平台恒为 true）。
+pub fn has_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            fn AXIsProcessTrusted() -> bool;
+        }
+        unsafe { AXIsProcessTrusted() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// 触发 macOS 辅助功能权限注册与系统提示（非 macOS 平台恒为 true）。
+pub fn request_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::c_void;
+
+        #[link(name = "ApplicationServices", kind = "framework")]
+        unsafe extern "C" {
+            static kAXTrustedCheckOptionPrompt: *const c_void;
+            fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
+        }
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFBooleanTrue: *const c_void;
+            static kCFTypeDictionaryKeyCallBacks: c_void;
+            static kCFTypeDictionaryValueCallBacks: c_void;
+            fn CFDictionaryCreate(
+                allocator: *const c_void,
+                keys: *const *const c_void,
+                values: *const *const c_void,
+                num_values: isize,
+                key_callbacks: *const c_void,
+                value_callbacks: *const c_void,
+            ) -> *const c_void;
+            fn CFRelease(cf: *const c_void);
+        }
+
+        unsafe {
+            let keys = [kAXTrustedCheckOptionPrompt];
+            let values = [kCFBooleanTrue];
+            let dict = CFDictionaryCreate(
+                std::ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                1,
+                &kCFTypeDictionaryKeyCallBacks,
+                &kCFTypeDictionaryValueCallBacks,
+            );
+            if dict.is_null() {
+                return has_accessibility_permission();
+            }
+            let trusted = AXIsProcessTrustedWithOptions(dict);
+            CFRelease(dict);
+            trusted
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn query_macos_permissions() -> MacosPermissionsStatus {
+    let app_path = resolve_app_bundle_path();
+    let app_name = app_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("NearDesk.app")
+        .to_string();
+
+    MacosPermissionsStatus {
+        supported: cfg!(target_os = "macos"),
+        screen_recording: neardesk_capture::has_screen_capture_permission(),
+        accessibility: has_accessibility_permission(),
+        app_path: app_path.map(|p| p.to_string_lossy().into_owned()),
+        app_name,
+    }
+}
+
+/// 关闭所有辅助窗口（主窗口关闭时调用）。
+pub fn close_aux_windows(app: &AppHandle) {
+    for label in [PERMISSIONS_WINDOW_LABEL, HELPER_WINDOW_LABEL] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.destroy();
+        }
+    }
+}
+
+/// 打开或聚焦独立的 macOS 权限管理窗口。
+pub fn open_permissions_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(PERMISSIONS_WINDOW_LABEL) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        PERMISSIONS_WINDOW_LABEL,
+        WebviewUrl::App("permissions.html".into()),
+    )
+    .title("系统权限管理")
+    .inner_size(PERMISSIONS_WIDTH, PERMISSIONS_HEIGHT)
+    .min_inner_size(PERMISSIONS_WIDTH, 420.0)
+    .resizable(false)
+    .decorations(false)
+    .disable_drag_drop_handler()
+    .accept_first_mouse(true)
+    .center()
+    .visible(true);
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.transparent(true);
+    }
+
+    let win = builder
+        .build()
+        .map_err(|err| format!("创建系统权限管理窗口失败：{err}"))?;
+    let _ = win.set_focus();
+    Ok(())
+}
+
+/// 在系统设置窗口下方弹出可拖动浮窗，方便将 NearDesk.app 直接拖入系统设置列表。
+pub fn show_permission_drag_helper(app: &AppHandle, kind: &str) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, kind);
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let normalized_kind = if kind == "accessibility" {
+            "accessibility"
+        } else {
+            "screen"
+        };
+        HELPER_MANUALLY_MOVED.store(false, Ordering::Release);
+
+        let initial_pos = compute_helper_position(app);
+
+        if let Some(win) = app.get_webview_window(HELPER_WINDOW_LABEL) {
+            if let Some((x, y)) = initial_pos {
+                let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+            }
+            let _ = win.show();
+            let _ = win.emit("permission-helper-kind", normalized_kind);
+        } else {
+            let url = format!("permission-helper.html?kind={normalized_kind}");
+            let mut builder =
+                WebviewWindowBuilder::new(app, HELPER_WINDOW_LABEL, WebviewUrl::App(url.into()))
+                    .title("拖拽添加 NearDesk")
+                    .inner_size(HELPER_WIDTH, HELPER_HEIGHT)
+                    .resizable(false)
+                    .decorations(false)
+                    .transparent(true)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .focused(false)
+                    .disable_drag_drop_handler()
+                    .accept_first_mouse(true)
+                    .visible(true);
+
+            if let Some((x, y)) = initial_pos {
+                builder = builder.position(x, y);
+            } else {
+                builder = builder.center();
+            }
+
+            let win = builder
+                .build()
+                .map_err(|err| format!("创建拖拽添加辅助窗口失败：{err}"))?;
+            macos_impl::configure_floating_helper_window(app, &win);
+        }
+
+        // 系统设置启动并布局窗口需要几百毫秒，这里自动跟随定位到系统设置正下方；
+        // 一旦用户手动拖动浮窗则立即停止自动重定位，避免抢控制权。
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            for delay_ms in [260u64, 360, 480, 650, 900] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                if HELPER_MANUALLY_MOVED.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(win) = handle.get_webview_window(HELPER_WINDOW_LABEL) else {
+                    break;
+                };
+                if let Some((x, y)) = compute_helper_position_from_settings(&handle) {
+                    let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+                }
+            }
+        });
+
+        Ok(())
+    }
+}
+
+pub fn close_permission_drag_helper(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(HELPER_WINDOW_LABEL) {
+        let _ = win.destroy();
+    }
+}
+
+pub fn reveal_app_in_finder() -> Result<String, String> {
+    let path = resolve_app_bundle_path().ok_or_else(|| "未能定位当前应用路径".to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(&path)
+            .spawn()
+            .map_err(|err| format!("在访达中显示失败：{err}"))?;
+        Ok(path.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(path.to_string_lossy().into_owned())
+    }
+}
+
+/// 可靠启动原生窗口拖动。
+///
+/// 在 macOS 上，`tao` 默认的 `drag_window()` 强依赖 `[NSApp currentEvent]` 非空；
+/// 但 WKWebView 的 mousedown → IPC 往往晚于 AppKit 事件分发，导致 `currentEvent`
+/// 为 nil 或已被后续事件替换，从而有概率拖不动。这里在必要时合成合法的
+/// `LeftMouseDown` 事件交给 `performWindowDragWithEvent:`，彻底消除拖不动的问题。
+pub fn start_window_drag(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == HELPER_WINDOW_LABEL {
+        HELPER_MANUALLY_MOVED.store(true, Ordering::Release);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::start_window_drag_macos(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        window
+            .start_dragging()
+            .map_err(|err| format!("拖动窗口失败：{err}"))
+    }
+}
+
+/// 在 macOS 上启动原生 `NSDraggingSession`，携带 `NearDesk.app` 的文件 URL 与图标，
+/// 让用户可以直接从浮窗拖进「系统设置 → 隐私与安全性」列表完成添加。
+pub fn start_drag_app_bundle(window: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let path =
+            resolve_app_bundle_path().ok_or_else(|| "未找到 NearDesk 应用路径".to_string())?;
+        macos_impl::start_app_file_drag_macos(window, path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Err("仅 macOS 支持拖拽应用到系统设置".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn clamp_to_monitor_logical(
+    app: &AppHandle,
+    target_x: f64,
+    target_y: f64,
+    anchor_cx: f64,
+    anchor_cy: f64,
+) -> (f64, f64) {
+    let monitors = app.available_monitors().unwrap_or_default();
+    let chosen = monitors
+        .iter()
+        .find(|m| {
+            let scale = m.scale_factor().max(1.0);
+            let mx = f64::from(m.position().x) / scale;
+            let my = f64::from(m.position().y) / scale;
+            let mw = f64::from(m.size().width) / scale;
+            let mh = f64::from(m.size().height) / scale;
+            anchor_cx >= mx && anchor_cx <= mx + mw && anchor_cy >= my && anchor_cy <= my + mh
+        })
+        .or_else(|| monitors.first());
+
+    let Some(monitor) = chosen else {
+        return (target_x.max(20.0), target_y.max(40.0));
+    };
+
+    let scale = monitor.scale_factor().max(1.0);
+    let mx = f64::from(monitor.position().x) / scale;
+    let my = f64::from(monitor.position().y) / scale;
+    let mw = f64::from(monitor.size().width) / scale;
+    let mh = f64::from(monitor.size().height) / scale;
+
+    // 预留顶部菜单栏与底部 Dock 安全边距，避免浮窗被系统遮挡。
+    let min_x = mx + 16.0;
+    let max_x = (mx + mw - HELPER_WIDTH - 16.0).max(min_x);
+    let min_y = my + 36.0;
+    let max_y = (my + mh - HELPER_HEIGHT - 84.0).max(min_y);
+
+    (target_x.clamp(min_x, max_x), target_y.clamp(min_y, max_y))
+}
+
+#[cfg(target_os = "macos")]
+fn compute_helper_position_from_settings(app: &AppHandle) -> Option<(f64, f64)> {
+    let (sx, sy, sw, sh) = macos_impl::find_system_settings_window_bounds()?;
+    let desired_x = sx + (sw - HELPER_WIDTH) * 0.5;
+    let desired_y = sy + sh + 12.0;
+    Some(clamp_to_monitor_logical(
+        app,
+        desired_x,
+        desired_y,
+        sx + sw * 0.5,
+        sy + sh * 0.5,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn compute_helper_position(app: &AppHandle) -> Option<(f64, f64)> {
+    if let Some(pos) = compute_helper_position_from_settings(app) {
+        return Some(pos);
+    }
+    let primary = app.primary_monitor().ok().flatten()?;
+    let scale = primary.scale_factor().max(1.0);
+    let mx = f64::from(primary.position().x) / scale;
+    let my = f64::from(primary.position().y) / scale;
+    let mw = f64::from(primary.size().width) / scale;
+    let mh = f64::from(primary.size().height) / scale;
+    let x = mx + (mw - HELPER_WIDTH) * 0.5;
+    let y = my + mh - HELPER_HEIGHT - 96.0;
+    Some((x.max(mx + 16.0), y.max(my + 48.0)))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
+        NSDraggingSource, NSEvent, NSEventType, NSPasteboardWriting, NSRunningApplication,
+        NSWindow, NSWindowCollectionBehavior, NSWorkspace,
+    };
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFString, CFType};
+    use objc2_core_graphics::{
+        kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerName, kCGWindowOwnerPID,
+        CGWindowListCopyWindowInfo, CGWindowListOption,
+    };
+    use objc2_foundation::{
+        NSArray, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+        NSURL,
+    };
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::path::PathBuf;
+    use tauri::{AppHandle, WebviewWindow};
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "NearDeskAppDragSource"]
+        struct AppDragSource;
+
+        unsafe impl NSObjectProtocol for AppDragSource {}
+
+        unsafe impl NSDraggingSource for AppDragSource {
+            #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+            fn dragging_session_source_operation_mask(
+                &self,
+                _session: &NSDraggingSession,
+                _context: NSDraggingContext,
+            ) -> NSDragOperation {
+                NSDragOperation::Copy | NSDragOperation::Link | NSDragOperation::Generic
+            }
+        }
+    );
+
+    impl AppDragSource {
+        fn new(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(());
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    thread_local! {
+        static DRAG_SOURCE_KEEPALIVE: RefCell<Option<Retained<AppDragSource>>> = const { RefCell::new(None) };
+    }
+
+    fn resolve_or_synthesize_mousedown(
+        mtm: MainThreadMarker,
+        ns_window: &NSWindow,
+    ) -> Option<Retained<NSEvent>> {
+        let window_number = ns_window.windowNumber();
+        let app = NSApplication::sharedApplication(mtm);
+        if let Some(current) = app.currentEvent() {
+            let ty = current.r#type();
+            if (ty == NSEventType::LeftMouseDown || ty == NSEventType::LeftMouseDragged)
+                && current.windowNumber() == window_number
+            {
+                return Some(current);
+            }
+        }
+
+        let screen_pt = NSEvent::mouseLocation();
+        let win_pt = ns_window.convertPointFromScreen(screen_pt);
+        let modifiers = NSEvent::modifierFlags_class();
+        let timestamp = NSProcessInfo::processInfo().systemUptime();
+
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDown,
+            win_pt,
+            modifiers,
+            timestamp,
+            window_number,
+            None,
+            0,
+            1,
+            1.0,
+        )
+    }
+
+    pub fn configure_floating_helper_window(app: &AppHandle, win: &WebviewWindow) {
+        let win_clone = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Ok(raw) = win_clone.ns_window() else {
+                return;
+            };
+            if raw.is_null() {
+                return;
+            }
+            unsafe {
+                let ns_win = &*(raw as *const NSWindow);
+                // NSFloatingWindowLevel (3) 足够浮在系统设置上方，同时不干扰全屏或屏保。
+                ns_win.setLevel(3);
+                ns_win.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::Transient,
+                );
+            }
+        });
+    }
+
+    pub fn start_window_drag_macos(window: &WebviewWindow) -> Result<(), String> {
+        let win_clone = window.clone();
+        window
+            .run_on_main_thread(move || {
+                // 只有在鼠标左键仍然按下时才进入系统拖动循环，避免快速点击后卡住拖动。
+                if (NSEvent::pressedMouseButtons() & 1) == 0 {
+                    return;
+                }
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let Ok(raw) = win_clone.ns_window() else {
+                    return;
+                };
+                if raw.is_null() {
+                    return;
+                }
+                let ns_window = unsafe { &*(raw as *const NSWindow) };
+                if let Some(event) = resolve_or_synthesize_mousedown(mtm, ns_window) {
+                    ns_window.performWindowDragWithEvent(&event);
+                }
+            })
+            .map_err(|err| format!("调度 macOS 窗口拖动失败：{err}"))
+    }
+
+    pub fn start_app_file_drag_macos(
+        window: &WebviewWindow,
+        app_path: PathBuf,
+    ) -> Result<(), String> {
+        let win_clone = window.clone();
+        let path_str = app_path.to_string_lossy().into_owned();
+        window
+            .run_on_main_thread(move || {
+                if (NSEvent::pressedMouseButtons() & 1) == 0 {
+                    return;
+                }
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let Ok(raw) = win_clone.ns_window() else {
+                    return;
+                };
+                if raw.is_null() {
+                    return;
+                }
+                let ns_window = unsafe { &*(raw as *const NSWindow) };
+                let Some(content_view) = ns_window.contentView() else {
+                    return;
+                };
+                let Some(event) = resolve_or_synthesize_mousedown(mtm, ns_window) else {
+                    return;
+                };
+
+                let ns_path = NSString::from_str(&path_str);
+                let file_url = NSURL::fileURLWithPath(&ns_path);
+                let writer: &ProtocolObject<dyn NSPasteboardWriting> =
+                    ProtocolObject::from_ref(&*file_url);
+                let drag_item =
+                    NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+
+                let icon = NSWorkspace::sharedWorkspace().iconForFile(&ns_path);
+                icon.setSize(NSSize::new(56.0, 56.0));
+
+                let screen_pt = NSEvent::mouseLocation();
+                let win_pt = ns_window.convertPointFromScreen(screen_pt);
+                let view_pt = content_view.convertPoint_fromView(win_pt, None);
+                let drag_frame = NSRect::new(
+                    NSPoint::new(view_pt.x - 28.0, view_pt.y - 28.0),
+                    NSSize::new(56.0, 56.0),
+                );
+                let icon_obj: &AnyObject = &icon;
+                unsafe {
+                    drag_item.setDraggingFrame_contents(drag_frame, Some(icon_obj));
+                }
+
+                let items = NSArray::from_retained_slice(&[drag_item]);
+                let source = AppDragSource::new(mtm);
+                let source_proto: &ProtocolObject<dyn NSDraggingSource> =
+                    ProtocolObject::from_ref(&*source);
+                DRAG_SOURCE_KEEPALIVE.with(|slot| {
+                    *slot.borrow_mut() = Some(source.clone());
+                });
+
+                let _session = content_view.beginDraggingSessionWithItems_event_source(
+                    &items,
+                    &event,
+                    source_proto,
+                );
+            })
+            .map_err(|err| format!("启动 macOS 应用拖拽失败：{err}"))
+    }
+
+    fn dict_i64(dict: &CFDictionary, key: &CFString) -> Option<i64> {
+        let raw = unsafe { dict.value(key as *const CFString as *const std::ffi::c_void) };
+        if raw.is_null() {
+            return None;
+        }
+        let cf_type = unsafe { &*(raw as *const CFType) };
+        let num = cf_type.downcast_ref::<CFNumber>()?;
+        num.as_i64()
+    }
+
+    fn dict_f64(dict: &CFDictionary, key: &CFString) -> Option<f64> {
+        let raw = unsafe { dict.value(key as *const CFString as *const std::ffi::c_void) };
+        if raw.is_null() {
+            return None;
+        }
+        let cf_type = unsafe { &*(raw as *const CFType) };
+        let num = cf_type.downcast_ref::<CFNumber>()?;
+        num.as_f64().or_else(|| num.as_i64().map(|v| v as f64))
+    }
+
+    fn dict_string(dict: &CFDictionary, key: &CFString) -> Option<String> {
+        let raw = unsafe { dict.value(key as *const CFString as *const std::ffi::c_void) };
+        if raw.is_null() {
+            return None;
+        }
+        let cf_type = unsafe { &*(raw as *const CFType) };
+        let s = cf_type.downcast_ref::<CFString>()?;
+        Some(s.to_string())
+    }
+
+    fn dict_bounds(dict: &CFDictionary, key: &CFString) -> Option<(f64, f64, f64, f64)> {
+        let raw = unsafe { dict.value(key as *const CFString as *const std::ffi::c_void) };
+        if raw.is_null() {
+            return None;
+        }
+        let cf_type = unsafe { &*(raw as *const CFType) };
+        let bounds = cf_type.downcast_ref::<CFDictionary>()?;
+        let kx = CFString::from_static_str("X");
+        let ky = CFString::from_static_str("Y");
+        let kw = CFString::from_static_str("Width");
+        let kh = CFString::from_static_str("Height");
+        Some((
+            dict_f64(bounds, &kx)?,
+            dict_f64(bounds, &ky)?,
+            dict_f64(bounds, &kw)?,
+            dict_f64(bounds, &kh)?,
+        ))
+    }
+
+    pub fn find_system_settings_window_bounds() -> Option<(f64, f64, f64, f64)> {
+        let bundle_id = NSString::from_str("com.apple.systempreferences");
+        let running =
+            NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id);
+        let mut settings_pids = HashSet::new();
+        for app in running.iter() {
+            let pid = app.processIdentifier();
+            if pid > 0 {
+                settings_pids.insert(i64::from(pid));
+            }
+        }
+
+        let options = CGWindowListOption::OptionOnScreenOnly
+            | CGWindowListOption::ExcludeDesktopElements;
+        let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+        let count = list.count();
+
+        let mut best: Option<(f64, (f64, f64, f64, f64))> = None;
+        for idx in 0..count {
+            let raw = unsafe { list.value_at_index(idx) };
+            if raw.is_null() {
+                continue;
+            }
+            let cf_type = unsafe { &*(raw as *const CFType) };
+            let Some(dict) = cf_type.downcast_ref::<CFDictionary>() else {
+                continue;
+            };
+
+            let layer = unsafe { dict_i64(dict, kCGWindowLayer) }.unwrap_or(-1);
+            if layer != 0 {
+                continue;
+            }
+
+            let pid_match = unsafe { dict_i64(dict, kCGWindowOwnerPID) }
+                .is_some_and(|pid| settings_pids.contains(&pid));
+            let name_match = if !pid_match {
+                unsafe { dict_string(dict, kCGWindowOwnerName) }.is_some_and(|name| {
+                    matches!(
+                        name.as_str(),
+                        "System Settings" | "系统设置" | "System Preferences" | "系统偏好设置"
+                    )
+                })
+            } else {
+                false
+            };
+
+            if !pid_match && !name_match {
+                continue;
+            }
+
+            let Some((x, y, w, h)) = (unsafe { dict_bounds(dict, kCGWindowBounds) }) else {
+                continue;
+            };
+            if w < 360.0 || h < 260.0 {
+                continue;
+            }
+
+            let area = w * h;
+            if best.is_none_or(|(best_area, _)| area > best_area) {
+                best = Some((area, (x, y, w, h)));
+            }
+        }
+
+        best.map(|(_, rect)| rect)
+    }
+}

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>拖拽添加 NearDesk</title>
+    <script>
+      (() => {
+        try {
+          const pref = localStorage.getItem("neardesk.theme") || "system";
+          const isLight =
+            pref === "light" ||
+            (pref !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);
+          document.documentElement.dataset.theme = isLight ? "light" : "dark";
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="aux-body">
+    <div id="helperApp" class="aux-window helper-window">
+      <header id="helperHeader" class="helper-header">
+        <div class="helper-header-left">
+          <span class="helper-grip" aria-hidden="true">
+            <span></span><span></span><span></span><span></span><span></span><span></span>
+          </span>
+          <span id="helperTitle" class="helper-title">拖入上方「录屏与系统录音」列表完成授权</span>
+        </div>
+        <button id="btnHelperClose" class="icon-btn tiny" type="button" title="关闭浮窗" aria-label="关闭拖拽浮窗">
+          <svg viewBox="0 0 12 12">
+            <path d="M2.5 2.5l7 7m0-7l-7 7" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" />
+          </svg>
+        </button>
+      </header>
+
+      <div class="helper-body">
+        <div
+          id="dragAppCard"
+          class="drag-app-card"
+          data-no-drag
+          role="button"
+          tabindex="0"
+          title="按住鼠标左键，将 NearDesk 拖入上方系统设置列表中"
+        >
+          <div class="drag-app-icon" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+              <defs>
+                <linearGradient id="hpPlate" gradientUnits="userSpaceOnUse" x1="102.5" y1="102.5" x2="921.5" y2="921.5">
+                  <stop offset="0%" stop-color="#1E2430" />
+                  <stop offset="100%" stop-color="#121720" />
+                </linearGradient>
+                <linearGradient id="hpGlyph" gradientUnits="userSpaceOnUse" x1="200" y1="260" x2="830" y2="780">
+                  <stop offset="0%" stop-color="#2D7BFF" />
+                  <stop offset="48%" stop-color="#22B9EC" />
+                  <stop offset="100%" stop-color="#35D69A" />
+                </linearGradient>
+              </defs>
+              <rect x="102.5" y="102.5" width="819" height="819" rx="183" ry="183" fill="url(#hpPlate)" />
+              <g fill="url(#hpGlyph)" stroke="url(#hpGlyph)" stroke-width="14" stroke-linejoin="round">
+                <path d="M 310,300 H 406 V 698 A 26,26 0 0 1 380,724 H 336 A 26,26 0 0 1 310,698 Z" />
+                <path d="M 618,326 A 26,26 0 0 1 644,300 H 688 A 26,26 0 0 1 714,326 V 724 H 618 Z" />
+                <polygon points="310.00,300.00 425.00,300.00 714.00,704.45 714.00,724.00 603.00,724.00 310.00,319.55" stroke="none" />
+                <polygon points="236,300 480,300 358,180" />
+                <polygon points="544,724 788,724 666,844" />
+              </g>
+            </svg>
+          </div>
+
+          <div class="drag-app-info">
+            <div class="drag-app-name-row">
+              <span id="helperAppName" class="drag-app-name">NearDesk.app</span>
+              <span class="drag-chip">按住拖入列表</span>
+            </div>
+            <div id="helperAppPath" class="drag-app-path">/Applications/NearDesk.app</div>
+          </div>
+
+          <div class="drag-app-arrow" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 15V5M6 9l4-4 4 4" />
+            </svg>
+          </div>
+        </div>
+
+        <div class="helper-foot">
+          <span id="helperStatusPill" class="helper-status">检测权限状态中…</span>
+          <div class="helper-foot-actions" data-no-drag>
+            <button id="btnHelperCopy" class="mini-link" type="button">复制路径</button>
+            <button id="btnHelperReveal" class="mini-link" type="button">访达中显示</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/permission-helper.ts"></script>
+  </body>
+</html>

@@ -2415,13 +2415,17 @@ dependencies = [
 
 [[package]]
 name = "neardesk-app"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "neardesk-capture",
  "neardesk-core",
  "neardesk-protocol",
  "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",
@@ -2434,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-capture"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "block2",
@@ -2453,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-codec"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "image",
@@ -2465,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-core"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "neardesk-capture",
@@ -2482,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-input"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "enigo",
@@ -2496,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-net"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "bincode",
@@ -2519,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-protocol"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "bincode",
  "serde",
@@ -2530,7 +2534,7 @@ dependencies = [
 
 [[package]]
 name = "neardesk-service"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "neardesk-input",
@@ -2630,8 +2634,15 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
  "block2",
+ "libc",
  "objc2",
+ "objc2-cloud-kit",
+ "objc2-core-data",
  "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-image",
+ "objc2-core-text",
+ "objc2-core-video",
  "objc2-foundation",
  "objc2-quartz-core",
 ]
@@ -2675,6 +2686,7 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b402a653efbb5e82ce4df10683b6b28027616a2715e90009947d50b8dd298fa"
 dependencies = [
+ "bitflags",
  "objc2",
  "objc2-foundation",
 ]
@@ -2686,7 +2698,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
 dependencies = [
  "bitflags",
+ "block2",
  "dispatch2",
+ "libc",
  "objc2",
 ]
 
@@ -2697,11 +2711,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
  "bitflags",
+ "block2",
  "dispatch2",
  "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-io-surface",
+ "objc2-metal",
 ]
 
 [[package]]
@@ -2787,6 +2803,7 @@ checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
 ]
@@ -2800,6 +2817,17 @@ dependencies = [
  "bitflags",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-metal"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
+dependencies = [
+ "bitflags",
+ "objc2",
+ "objc2-foundation",
 ]
 
 [[package]]

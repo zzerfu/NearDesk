@@ -4,6 +4,7 @@
 //! 真正的远程控制逻辑（握手、推流、注入）都在 `neardesk-*` crates 里。
 
 mod commands;
+mod macos_helper;
 mod screensaver;
 mod settings;
 
@@ -134,6 +135,7 @@ pub fn run() {
             {
                 let app = window.app_handle();
                 app.state::<AppState>().screensaver.on_host_stopped(app);
+                macos_helper::close_aux_windows(app);
             }
         })
         .setup(move |app| {
@@ -191,6 +193,15 @@ pub fn run() {
             commands::load_settings,
             commands::save_settings,
             commands::open_system_settings,
+            commands::get_macos_permissions,
+            commands::open_permissions_window,
+            commands::show_permission_drag_helper,
+            commands::close_permission_drag_helper,
+            commands::start_window_drag,
+            commands::start_drag_app_bundle,
+            commands::reveal_app_in_finder,
+            commands::relaunch_app,
+            commands::broadcast_theme,
             commands::get_input_service_status,
             commands::install_input_service,
             commands::start_input_service,

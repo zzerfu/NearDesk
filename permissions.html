@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>系统权限管理 · NearDesk</title>
+    <script>
+      (() => {
+        try {
+          const pref = localStorage.getItem("neardesk.theme") || "system";
+          const isLight =
+            pref === "light" ||
+            (pref !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);
+          document.documentElement.dataset.theme = isLight ? "light" : "dark";
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body class="aux-body">
+    <div id="permApp" class="aux-window perm-window">
+      <header id="permTitlebar" class="aux-titlebar">
+        <div class="aux-titlebar-left">
+          <div class="mac-controls" aria-label="窗口控制">
+            <button id="btnPermClose" class="mac-dot close" type="button" title="关闭" aria-label="关闭权限窗口">
+              <svg viewBox="0 0 12 12">
+                <path d="M3.5 3.5l5 5m0-5l-5 5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
+          <div class="aux-title">
+            <svg class="aux-title-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 2.5L4 5v4.6c0 3.7 2.5 6.8 6 7.9 3.5-1.1 6-4.2 6-7.9V5l-6-2.5Z" />
+              <path d="M7.6 10.2l1.6 1.6 3.4-3.6" />
+            </svg>
+            <span>系统权限管理</span>
+          </div>
+        </div>
+        <span id="permSummaryBadge" class="badge">检测中…</span>
+      </header>
+
+      <main class="perm-body">
+        <p class="perm-lead">
+          macOS 开启本机被控需分别授予以下两项权限。点击「前往授权」时，系统设置下方会自动弹出可拖动浮窗，方便直接把 <strong>NearDesk</strong> 拖入列表。
+        </p>
+
+        <section class="perm-cards">
+          <article id="cardScreen" class="perm-card">
+            <div class="perm-card-head">
+              <div class="perm-card-title-row">
+                <span class="perm-icon-box screen" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2.5" y="3.5" width="15" height="10.5" rx="2" />
+                    <path d="M7 16.5h6M10 14v2.5" />
+                  </svg>
+                </span>
+                <div>
+                  <h2>屏幕录制与系统音频</h2>
+                  <p>采集本机屏幕画面与系统声音并推送给主控端</p>
+                </div>
+              </div>
+              <span id="statusScreen" class="perm-pill">检测中</span>
+            </div>
+            <div class="perm-card-foot">
+              <span id="noteScreen" class="perm-note">授权后通常需要重启 NearDesk 生效</span>
+              <div class="perm-card-actions">
+                <button id="btnCheckScreen" class="btn mini ghost" type="button">单独检测</button>
+                <button id="btnGrantScreen" class="btn mini primary" type="button">前往授权</button>
+              </div>
+            </div>
+          </article>
+
+          <article id="cardAccess" class="perm-card">
+            <div class="perm-card-head">
+              <div class="perm-card-title-row">
+                <span class="perm-icon-box access" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="10" cy="4.2" r="1.6" />
+                    <path d="M4.5 7.6h11M10 7.6v4.6M7.2 16.5l2.8-4.3 2.8 4.3" />
+                  </svg>
+                </span>
+                <div>
+                  <h2>辅助功能</h2>
+                  <p>接收主控端的鼠标移动、点击与键盘输入控制</p>
+                </div>
+              </div>
+              <span id="statusAccess" class="perm-pill">检测中</span>
+            </div>
+            <div class="perm-card-foot">
+              <span id="noteAccess" class="perm-note">在系统设置勾选后立即生效，无需重启</span>
+              <div class="perm-card-actions">
+                <button id="btnCheckAccess" class="btn mini ghost" type="button">单独检测</button>
+                <button id="btnGrantAccess" class="btn mini primary" type="button">前往授权</button>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <div class="perm-path-bar">
+          <span class="perm-path-label">当前应用位置</span>
+          <code id="permAppPath" class="perm-path-value">/Applications/NearDesk.app</code>
+          <button id="btnRevealApp" class="mini-link" type="button">访达中显示</button>
+        </div>
+      </main>
+
+      <footer class="perm-footer">
+        <button id="btnShowHelper" class="btn mini" type="button">弹出拖拽浮窗</button>
+        <div class="perm-footer-right">
+          <button id="btnCheckAll" class="btn mini" type="button">全部重新检测</button>
+          <button id="btnRelaunch" class="btn mini primary hidden" type="button">重启应用生效</button>
+        </div>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/permissions.ts"></script>
+  </body>
+</html>

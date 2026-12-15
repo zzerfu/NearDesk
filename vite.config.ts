@@ -15,6 +15,8 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: "index.html",
+        permissions: "permissions.html",
+        "permission-helper": "permission-helper.html",
         screensaver: "screensaver.html",
       },
     },

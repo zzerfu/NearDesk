@@ -12,14 +12,17 @@ import {
   type DisplayDto,
   type HostSnapshot,
   type InputServiceStatus,
+  type MacosPermissionsStatus,
   type PeerView,
   type Settings,
   type ThemePreference,
   type VideoCodecPreference,
+  broadcastTheme,
   defaultSettings,
   disconnectHostClient,
   getAppInfo,
   getInputServiceStatus,
+  getMacosPermissions,
   hostStatus,
   hostSendFileChunk,
   hostSendFileControl,
@@ -28,9 +31,10 @@ import {
   listDisplays,
   loadSettings,
   localInfo,
+  onMacosPermissionsChanged,
   onSessionEvent,
+  openPermissionsWindow,
   openReceiveDir,
-  openSystemSettings,
   saveSettings,
   scanPeers,
   startHost,
@@ -43,6 +47,7 @@ import {
   viewerFileReset,
 } from "./api";
 import { PcmAudioPlayer } from "./audio";
+import { bindReliableWindowDrag } from "./window-drag";
 import {
   QUALITY_PRESETS,
   clampNumber,
@@ -107,9 +112,8 @@ const dom = {
   hostTransferList: el<HTMLDivElement>("hostTransferList"),
   inputHostFiles: el<HTMLInputElement>("inputHostFiles"),
   inputHostDir: el<HTMLInputElement>("inputHostDir"),
-  permissionHint: el<HTMLParagraphElement>("permissionHint"),
-  linkScreen: el<HTMLAnchorElement>("linkScreen"),
-  linkAccess: el<HTMLAnchorElement>("linkAccess"),
+  btnMacPermissions: el<HTMLButtonElement>("btnMacPermissions"),
+  macPermBadge: el<HTMLSpanElement>("macPermBadge"),
   winServiceSetting: el<HTMLLabelElement>("winServiceSetting"),
   winServiceLabel: el<HTMLSpanElement>("winServiceLabel"),
   setWinService: el<HTMLInputElement>("setWinService"),
@@ -265,6 +269,53 @@ function toast(message: string, kind: "info" | "error" = "info"): void {
   }, kind === "error" ? 5200 : 3000);
 }
 
+/** 打开模态弹窗时将焦点落在 dialog 容器本身，避免 macOS WKWebView 自动聚焦右上角关闭按钮并出现蓝色焦点环。 */
+function openModalDialog(dialog: HTMLDialogElement): void {
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && dialog.contains(active)) {
+    active.blur();
+  }
+  dialog.focus({ preventScroll: true });
+}
+
+function renderMacPermissionsButton(): void {
+  const mac = (appInfo?.os ?? "") === "macos";
+  dom.btnMacPermissions.classList.toggle("hidden", !mac);
+  if (!mac || !appInfo) return;
+
+  const granted =
+    Number(appInfo.screen_capture_granted) + Number(appInfo.accessibility_granted);
+  if (granted === 2) {
+    dom.macPermBadge.textContent = "已就绪";
+    dom.macPermBadge.className = "perm-entry-badge ok";
+    dom.btnMacPermissions.classList.remove("needs-attention");
+  } else {
+    dom.macPermBadge.textContent = `待授权 ${granted}/2`;
+    dom.macPermBadge.className = "perm-entry-badge warn";
+    dom.btnMacPermissions.classList.add("needs-attention");
+  }
+}
+
+function syncMacPermissionsState(status: MacosPermissionsStatus): void {
+  if (!appInfo) return;
+  appInfo.screen_capture_granted = status.screen_recording;
+  appInfo.accessibility_granted = status.accessibility;
+  renderMacPermissionsButton();
+}
+
+async function refreshMacPermissions(): Promise<void> {
+  if (!isTauri || appInfo?.os !== "macos") return;
+  try {
+    const status = await getMacosPermissions();
+    syncMacPermissionsState(status);
+  } catch {
+    /* 忽略权限刷新异常 */
+  }
+}
+
 /* -------------------------------------------------------------- 渲染状态 */
 
 function renderHost(): void {
@@ -297,14 +348,7 @@ function renderHost(): void {
   dom.hostScreen.textContent =
     running && stats && stats.screen_width > 0 ? `${stats.screen_width} × ${stats.screen_height}` : "—";
 
-  const mac = (appInfo?.os ?? "") === "macos";
-  const missingScreenPerm = mac && appInfo !== null && !appInfo.screen_capture_granted;
-  dom.permissionHint.classList.toggle("hidden", !(mac && (running || missingScreenPerm)));
-  if (dom.permissionHint.firstChild?.nodeType === Node.TEXT_NODE) {
-    dom.permissionHint.firstChild.textContent = missingScreenPerm
-      ? "未授予录屏权限（仅能看到 NearDesk 自身窗口），请授权后重启应用："
-      : "首次被控需要系统授权：";
-  }
+  renderMacPermissionsButton();
   dom.toggleHost.disabled = !isTauri;
   if (!isTauri) {
     dom.hostState.textContent = "浏览器预览模式，请在 Tauri 窗口中运行被控";
@@ -1548,11 +1592,7 @@ function bindWindowControls(): void {
   dom.btnWinMax.addEventListener("click", toggleMaximize);
   dom.btnWinClose.addEventListener("click", close);
 
-  dom.titlebar.addEventListener("dblclick", (event) => {
-    const target = event.target as HTMLElement | null;
-    if (!target || target.closest("button, input, select, a")) return;
-    void win.toggleMaximize();
-  });
+  bindReliableWindowDrag(dom.titlebar, { allowMaximize: true });
 }
 
 /* ------------------------------------------------------------- 被控开关 */
@@ -1653,6 +1693,7 @@ function applyTheme(pref: ThemePreference, persistCache = true): void {
     void getCurrentWindow()
       .setTheme(pref === "system" ? null : pref)
       .catch(() => undefined);
+    void broadcastTheme(pref).catch(() => undefined);
   }
 }
 
@@ -1709,7 +1750,7 @@ async function openSettings(): Promise<void> {
   }
   dom.setDisplay.value = settings.display_id === null ? "" : String(settings.display_id);
 
-  dom.dialog.showModal();
+  openModalDialog(dom.dialog);
 }
 
 function parseCodecPreference(raw: string): VideoCodecPreference {
@@ -1933,9 +1974,7 @@ async function bootstrap(): Promise<void> {
   dom.btnHostDisconnect.addEventListener("click", () => void disconnectCurrentHostClient());
   dom.btnHostTransfers.addEventListener("click", () => {
     renderHostTransfers();
-    if (!dom.transferDialog.open) {
-      dom.transferDialog.showModal();
-    }
+    openModalDialog(dom.transferDialog);
   });
   dom.btnTransferClose.addEventListener("click", () => {
     if (dom.transferDialog.open) {
@@ -1963,7 +2002,7 @@ async function bootstrap(): Promise<void> {
       .then((entries) => {
         sendEntriesFromHost(entries);
         if (entries.length > 0 && !dom.transferDialog.open) {
-          dom.transferDialog.showModal();
+          openModalDialog(dom.transferDialog);
         }
       })
       .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
@@ -2097,13 +2136,16 @@ async function bootstrap(): Promise<void> {
     event.preventDefault();
     void saveSettingsFromForm();
   });
-  dom.linkScreen.addEventListener("click", (event) => {
-    event.preventDefault();
-    void openSystemSettings("screen");
+  dom.btnMacPermissions.addEventListener("click", () => {
+    void openPermissionsWindow().catch((err) =>
+      toast(err instanceof Error ? err.message : String(err), "error"),
+    );
   });
-  dom.linkAccess.addEventListener("click", (event) => {
-    event.preventDefault();
-    void openSystemSettings("accessibility");
+  window.addEventListener("focus", () => {
+    void refreshMacPermissions();
+  });
+  void onMacosPermissionsChanged((status) => {
+    syncMacPermissionsState(status);
   });
   dom.setWinService.addEventListener("change", () => {
     void handleWinServiceToggle(dom.setWinService.checked);

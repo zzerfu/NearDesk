@@ -40,8 +40,17 @@ export interface AppInfo {
   hostname: string;
   hw_encoder: string | null;
   screen_capture_granted: boolean;
+  accessibility_granted: boolean;
   input_service: InputServiceStatus;
   default_download_dir: string;
+}
+
+export interface MacosPermissionsStatus {
+  supported: boolean;
+  screen_recording: boolean;
+  accessibility: boolean;
+  app_path: string | null;
+  app_name: string;
 }
 
 export interface PeerView {
@@ -218,6 +227,7 @@ export async function getAppInfo(): Promise<AppInfo> {
     hostname: "浏览器预览",
     hw_encoder: null,
     screen_capture_granted: true,
+    accessibility_granted: true,
     input_service: {
       supported: false,
       installed: false,
@@ -307,6 +317,75 @@ export async function saveSettings(settings: Settings): Promise<void> {
 export async function openSystemSettings(kind: "screen" | "accessibility"): Promise<void> {
   if (!isTauri) return;
   await invoke("open_system_settings", { kind });
+}
+
+export async function getMacosPermissions(): Promise<MacosPermissionsStatus> {
+  if (!isTauri) {
+    return {
+      supported: true,
+      screen_recording: false,
+      accessibility: true,
+      app_path: "/Applications/NearDesk.app",
+      app_name: "NearDesk.app",
+    };
+  }
+  return invoke<MacosPermissionsStatus>("get_macos_permissions");
+}
+
+export async function openPermissionsWindow(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("open_permissions_window");
+}
+
+export async function showPermissionDragHelper(kind: "screen" | "accessibility"): Promise<void> {
+  if (!isTauri) return;
+  await invoke("show_permission_drag_helper", { kind });
+}
+
+export async function closePermissionDragHelper(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("close_permission_drag_helper");
+}
+
+export async function startWindowDrag(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("start_window_drag");
+}
+
+export async function startDragAppBundle(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("start_drag_app_bundle");
+}
+
+export async function revealAppInFinder(): Promise<string> {
+  if (!isTauri) return "/Applications/NearDesk.app";
+  return invoke<string>("reveal_app_in_finder");
+}
+
+export async function relaunchApp(): Promise<void> {
+  if (!isTauri) return;
+  await invoke("relaunch_app");
+}
+
+export async function broadcastTheme(theme: ThemePreference): Promise<void> {
+  if (!isTauri) return;
+  await invoke("broadcast_theme", { theme });
+}
+
+export async function onMacosPermissionsChanged(
+  handler: (status: MacosPermissionsStatus) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<MacosPermissionsStatus>("neardesk-permissions-changed", (event) =>
+    handler(event.payload),
+  );
+}
+
+export async function onThemeBroadcast(
+  handler: (theme: ThemePreference) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri) return () => undefined;
+  return listen<ThemePreference>("neardesk-theme-changed", (event) => handler(event.payload));
 }
 
 const emptyInputService: InputServiceStatus = {

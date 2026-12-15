@@ -13,6 +13,7 @@
         "fullscreen": false,
         "decorations": false,
         "dragDropEnabled": false,
+        "acceptFirstMouse": true,
         "transparent": true
       }
     ]

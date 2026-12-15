@@ -31,18 +31,33 @@
               <svg viewBox="0 0 12 12"><path d="M3.5 4.8L6 2.5l2.5 2.3M3.5 7.2L6 9.5l2.5-2.3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>
             </button>
           </div>
-          <div class="brand" data-tauri-drag-region>
-            <svg class="brand-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-              <rect x="2" y="3" width="11" height="8" rx="1.5" stroke="currentColor" stroke-width="1.5"/>
-              <path d="M7 11v3M5 14h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-              <rect x="8.5" y="7.5" width="9.5" height="7" rx="1.4" fill="var(--surface)" stroke="currentColor" stroke-width="1.5"/>
-              <path d="M13.25 14.5V17M11.5 17h3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          <div class="brand">
+            <svg class="brand-icon" viewBox="0 0 1024 1024" aria-hidden="true">
+              <defs>
+                <linearGradient id="brandPlate" gradientUnits="userSpaceOnUse" x1="102.5" y1="102.5" x2="921.5" y2="921.5">
+                  <stop offset="0%" stop-color="#1E2636" />
+                  <stop offset="100%" stop-color="#121722" />
+                </linearGradient>
+                <linearGradient id="brandGlyph" gradientUnits="userSpaceOnUse" x1="200" y1="260" x2="830" y2="780">
+                  <stop offset="0%" stop-color="#3B8BFF" />
+                  <stop offset="50%" stop-color="#22C1EE" />
+                  <stop offset="100%" stop-color="#36D89B" />
+                </linearGradient>
+              </defs>
+              <rect x="64" y="64" width="896" height="896" rx="220" ry="220" fill="url(#brandPlate)" />
+              <g fill="url(#brandGlyph)" stroke="url(#brandGlyph)" stroke-width="14" stroke-linejoin="round">
+                <path d="M 310,300 H 406 V 698 A 26,26 0 0 1 380,724 H 336 A 26,26 0 0 1 310,698 Z" />
+                <path d="M 618,326 A 26,26 0 0 1 644,300 H 688 A 26,26 0 0 1 714,326 V 724 H 618 Z" />
+                <polygon points="310.00,300.00 425.00,300.00 714.00,704.45 714.00,724.00 603.00,724.00 310.00,319.55" stroke="none" />
+                <polygon points="236,300 480,300 358,180" />
+                <polygon points="544,724 788,724 666,844" />
+              </g>
             </svg>
-            <span class="brand-name" data-tauri-drag-region>NearDesk</span>
+            <span class="brand-name">NearDesk</span>
           </div>
         </div>
 
-        <div class="titlebar-drag" data-tauri-drag-region></div>
+        <div class="titlebar-drag"></div>
 
         <div class="titlebar-right">
           <span id="netBadge" class="badge">未启动</span>
@@ -122,9 +137,21 @@
               </span>
             </button>
 
-            <p id="permissionHint" class="hint hidden">
-              首次被控需要系统授权：<a id="linkScreen" href="#">录屏权限</a> · <a id="linkAccess" href="#">辅助功能</a>
-            </p>
+            <button id="btnMacPermissions" class="rail-action-btn perm-entry hidden" type="button" title="打开 macOS 系统权限管理窗口">
+              <span class="rail-action-main">
+                <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10 2.5L4 5v4.6c0 3.7 2.5 6.8 6 7.9 3.5-1.1 6-4.2 6-7.9V5l-6-2.5Z"/>
+                  <path d="M7.6 10.2l1.6 1.6 3.4-3.6"/>
+                </svg>
+                <span>系统权限管理</span>
+              </span>
+              <span class="rail-action-status">
+                <span id="macPermBadge" class="perm-entry-badge">检测中</span>
+                <svg class="chevron-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 3.5L10.5 8 6 12.5"/>
+                </svg>
+              </span>
+            </button>
           </section>
 
           <section class="rail-section">
@@ -299,7 +326,7 @@
       </main>
     </div>
 
-    <dialog id="settingsDialog" class="dialog">
+    <dialog id="settingsDialog" class="dialog" tabindex="-1">
       <form id="settingsForm" method="dialog">
         <div class="dialog-head">
           <h2>被控端设置</h2>
@@ -427,7 +454,7 @@
       </form>
     </dialog>
 
-    <dialog id="transferDialog" class="dialog transfer-dialog">
+    <dialog id="transferDialog" class="dialog transfer-dialog" tabindex="-1">
       <div class="dialog-head">
         <h2>文件传输列表</h2>
         <button id="btnTransferClose" class="icon-btn small" type="button" aria-label="关闭文件传输列表">

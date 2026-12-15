@@ -1,5 +1,6 @@
 //! 前端可见的命令层。所有错误都转成字符串，前端直接展示 `message`。
 
+use crate::macos_helper::{self, MacosPermissionsStatus};
 use crate::settings::Settings;
 use crate::AppState;
 use neardesk_core::input::{
@@ -13,7 +14,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::ipc::{InvokeBody, Request};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 #[derive(Debug, Serialize)]
 pub struct AppInfo {
@@ -26,6 +27,7 @@ pub struct AppInfo {
     pub hostname: String,
     pub hw_encoder: Option<String>,
     pub screen_capture_granted: bool,
+    pub accessibility_granted: bool,
     pub input_service: InputServiceStatus,
     pub default_download_dir: String,
 }
@@ -91,6 +93,7 @@ pub async fn get_app_info(app: AppHandle) -> AppInfo {
         hostname: neardesk_core::system_name(),
         hw_encoder,
         screen_capture_granted: capture::has_screen_capture_permission(),
+        accessibility_granted: macos_helper::has_accessibility_permission(),
         input_service,
         default_download_dir: default_receive_dir(&app).to_string_lossy().into_owned(),
     }
@@ -234,9 +237,9 @@ pub async fn stop_input_service() -> Result<InputServiceStatus, String> {
         .map_err(to_error)
 }
 
-/// 打开系统的隐私设置页面，省得用户自己在一堆开关里翻。
+/// 打开系统的隐私设置页面，并在 macOS 上自动于设置窗口下方弹出可拖动浮窗，方便把软件直接拖入列表。
 #[tauri::command]
-pub fn open_system_settings(kind: String) -> Result<(), String> {
+pub fn open_system_settings(app: AppHandle, kind: String) -> Result<(), String> {
     let target = match (std::env::consts::OS, kind.as_str()) {
         ("macos", "screen") => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
@@ -252,16 +255,22 @@ pub fn open_system_settings(kind: String) -> Result<(), String> {
     {
         if kind == "screen" {
             let _ = capture::request_screen_capture_permission();
+        } else if kind == "accessibility" {
+            let _ = macos_helper::request_accessibility_permission();
         }
         std::process::Command::new("open")
             .arg(target)
             .spawn()
-            .map(|_| ())
-            .map_err(|err| format!("打开系统设置失败：{err}"))
+            .map_err(|err| format!("打开系统设置失败：{err}"))?;
+        let _ = macos_helper::show_permission_drag_helper(&app, &kind);
+        let status = macos_helper::query_macos_permissions();
+        let _ = app.emit("neardesk-permissions-changed", &status);
+        Ok(())
     }
 
     #[cfg(windows)]
     {
+        let _ = app;
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         std::process::Command::new("cmd")
@@ -274,9 +283,56 @@ pub fn open_system_settings(kind: String) -> Result<(), String> {
 
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     {
-        let _ = target;
+        let _ = (app, target);
         Err("当前平台不支持跳转到隐私设置".to_string())
     }
+}
+
+#[tauri::command]
+pub fn get_macos_permissions(app: AppHandle) -> MacosPermissionsStatus {
+    let status = macos_helper::query_macos_permissions();
+    let _ = app.emit("neardesk-permissions-changed", &status);
+    status
+}
+
+#[tauri::command]
+pub fn open_permissions_window(app: AppHandle) -> Result<(), String> {
+    macos_helper::open_permissions_window(&app)
+}
+
+#[tauri::command]
+pub fn show_permission_drag_helper(app: AppHandle, kind: Option<String>) -> Result<(), String> {
+    macos_helper::show_permission_drag_helper(&app, kind.as_deref().unwrap_or("screen"))
+}
+
+#[tauri::command]
+pub fn close_permission_drag_helper(app: AppHandle) {
+    macos_helper::close_permission_drag_helper(&app);
+}
+
+#[tauri::command]
+pub fn start_window_drag(window: WebviewWindow) -> Result<(), String> {
+    macos_helper::start_window_drag(&window)
+}
+
+#[tauri::command]
+pub fn start_drag_app_bundle(window: WebviewWindow) -> Result<(), String> {
+    macos_helper::start_drag_app_bundle(&window)
+}
+
+#[tauri::command]
+pub fn reveal_app_in_finder() -> Result<String, String> {
+    macos_helper::reveal_app_in_finder()
+}
+
+#[tauri::command]
+pub fn relaunch_app(app: AppHandle) {
+    app.restart();
+}
+
+#[tauri::command]
+pub fn broadcast_theme(app: AppHandle, theme: String) {
+    let _ = app.emit("neardesk-theme-changed", theme);
 }
 
 #[derive(Debug, Serialize)]
