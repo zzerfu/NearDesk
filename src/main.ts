@@ -648,7 +648,9 @@ function enterViewer(peerName: string): void {
   canvasRectW = rect.width;
   canvasRectH = rect.height;
   canvasLayout.dirty = true;
+  remoteKeysDown.clear();
   renderAudioControls();
+  dom.canvas.focus();
 }
 
 function renderAudioControls(): void {
@@ -705,6 +707,7 @@ function leaveViewer(): void {
   dom.dockFileActiveDot.classList.add("hidden");
   dom.viewerDropOverlay.classList.add("hidden");
   viewerDragDepth = 0;
+  remoteKeysDown.clear();
   cancelPlayerBarCollapse();
   playerDockHovered = false;
   playerVolumeDragging = false;
@@ -1169,6 +1172,38 @@ let moveScheduled = false;
 let activeButtons = 0;
 let wheelAccX = 0;
 let wheelAccY = 0;
+const remoteKeysDown = new Set<string>();
+let inputTextComposing = false;
+let lastInputTextCompositionEndAt = 0;
+
+function isTextPopoverOpen(): boolean {
+  return !dom.textPopover.classList.contains("hidden");
+}
+
+function closeTextPopover(focusCanvas = true): void {
+  dom.textPopover.classList.add("hidden");
+  dom.btnTextToggle.classList.remove("active");
+  schedulePlayerBarCollapse();
+  if (focusCanvas && stream && !dom.viewer.classList.contains("hidden")) {
+    dom.canvas.focus();
+  }
+}
+
+function isEditableOrLocalUiNode(node: EventTarget | null): boolean {
+  if (!(node instanceof HTMLElement)) return false;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(node.tagName) || node.isContentEditable) {
+    return true;
+  }
+  return Boolean(node.closest("#textPopover, #filePopover, .modal, [role='dialog']"));
+}
+
+function isLocalKeyboardTarget(event: KeyboardEvent): boolean {
+  if (isTextPopoverOpen()) return true;
+  return (
+    isEditableOrLocalUiNode(event.target) ||
+    isEditableOrLocalUiNode(document.activeElement)
+  );
+}
 
 function flushMove(): void {
   moveScheduled = false;
@@ -1218,7 +1253,10 @@ function bindInputHandlers(): void {
       collapsePlayerBarNow();
     }
     audioPlayer?.resume();
-    canvas.focus();
+    // 发送文字浮窗打开时允许点击远端画面定位光标，但不抢走输入框焦点，避免后续打字漏发到被控端。
+    if (!isTextPopoverOpen()) {
+      canvas.focus();
+    }
     // 点击前先立即同步鼠标坐标，防止 rAF 节流导致点在上一帧位置。
     sendExactPosition(event);
     activeButtons |= 1 << event.button;
@@ -1262,11 +1300,20 @@ function bindInputHandlers(): void {
   window.addEventListener(
     "keydown",
     (event) => {
-      if (!stream) return;
+      if (!stream || dom.viewer.classList.contains("hidden")) return;
       // 过滤输入法组合态按键，避免中文输入法敲拼音时漏发原始字母。
       if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
-      const target = event.target as HTMLElement | null;
-      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (isLocalKeyboardTarget(event)) {
+        if (
+          isTextPopoverOpen() &&
+          event.key === "Escape" &&
+          event.target !== dom.inputText
+        ) {
+          event.preventDefault();
+          closeTextPopover(true);
+        }
+        return;
+      }
 
       if ((event.metaKey || event.ctrlKey) && event.altKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
@@ -1275,6 +1322,7 @@ function bindInputHandlers(): void {
       }
       if (event.key === "F5" || event.key === "F12") return;
 
+      remoteKeysDown.add(event.code || event.key);
       stream.sendInput({ kind: "key", code: event.code, key: event.key, down: true });
       event.preventDefault();
     },
@@ -1284,10 +1332,10 @@ function bindInputHandlers(): void {
   window.addEventListener(
     "keyup",
     (event) => {
-      if (!stream) return;
-      if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
-      const target = event.target as HTMLElement | null;
-      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      if (!stream || dom.viewer.classList.contains("hidden")) return;
+      const keyId = event.code || event.key;
+      if (!remoteKeysDown.has(keyId)) return;
+      remoteKeysDown.delete(keyId);
       stream.sendInput({ kind: "key", code: event.code, key: event.key, down: false });
     },
     { capture: true },
@@ -1298,6 +1346,7 @@ function bindInputHandlers(): void {
     activeButtons = 0;
     wheelAccX = 0;
     wheelAccY = 0;
+    remoteKeysDown.clear();
     playerVolumeDragging = false;
     playerDockHovered = false;
     collapsePlayerBarNow();
@@ -1307,20 +1356,47 @@ function bindInputHandlers(): void {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
       activeButtons = 0;
+      remoteKeysDown.clear();
       stream?.releaseModifiers();
     }
   });
 
+  dom.textPopover.addEventListener("mousedown", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target === dom.inputText || target?.closest("#btnSendText")) return;
+    event.preventDefault();
+    dom.inputText.focus();
+  });
+
+  dom.inputText.addEventListener("compositionstart", () => {
+    inputTextComposing = true;
+  });
+
+  dom.inputText.addEventListener("compositionend", () => {
+    inputTextComposing = false;
+    lastInputTextCompositionEndAt = performance.now();
+  });
+
   dom.inputText.addEventListener("keydown", (event) => {
-    if (event.isComposing) return;
+    const recentlyComposed = performance.now() - lastInputTextCompositionEndAt < 80;
+    if (
+      event.isComposing ||
+      inputTextComposing ||
+      event.key === "Process" ||
+      event.keyCode === 229 ||
+      (event.key === "Enter" && recentlyComposed)
+    ) {
+      return;
+    }
     if (event.key === "Escape") {
-      dom.textPopover.classList.add("hidden");
-      dom.btnTextToggle.classList.remove("active");
-      schedulePlayerBarCollapse();
-      dom.canvas.focus();
+      event.preventDefault();
+      event.stopPropagation();
+      closeTextPopover(true);
       return;
     }
     if (event.key !== "Enter") return;
+    event.preventDefault();
+    event.stopPropagation();
     sendCurrentText();
   });
 }
@@ -1330,6 +1406,9 @@ function sendCurrentText(): void {
   if (!value || !stream) return;
   stream.sendText(value);
   dom.inputText.value = "";
+  if (isTextPopoverOpen()) {
+    dom.inputText.focus();
+  }
   toast("已发送文本");
 }
 
@@ -1637,12 +1716,17 @@ async function bootstrap(): Promise<void> {
     const hidden = dom.textPopover.classList.toggle("hidden");
     dom.btnTextToggle.classList.toggle("active", !hidden);
     if (!hidden) {
+      remoteKeysDown.clear();
+      stream?.releaseModifiers();
       dom.filePopover.classList.add("hidden");
       dom.btnFileToggle.classList.remove("active");
       expandPlayerBar();
       dom.inputText.focus();
     } else {
       schedulePlayerBarCollapse();
+      if (stream && !dom.viewer.classList.contains("hidden")) {
+        dom.canvas.focus();
+      }
     }
   });
   dom.btnFileToggle.addEventListener("click", () => {
@@ -1735,6 +1819,9 @@ async function bootstrap(): Promise<void> {
         }
       })
       .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
+  });
+  dom.btnSendText.addEventListener("mousedown", (event) => {
+    event.preventDefault();
   });
   dom.btnSendText.addEventListener("click", () => sendCurrentText());
 

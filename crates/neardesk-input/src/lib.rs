@@ -191,6 +191,18 @@ impl InputInjector {
             }
             InputEvent::Key { code, key, down } => {
                 if let Some(mapped) = map_key(code, key, self.swap_cmd_ctrl) {
+                    #[cfg(target_os = "macos")]
+                    if let Key::Unicode(ch) = mapped {
+                        // macOS 上 enigo::Key::Unicode 会调用 HIToolbox 的 TISGetInputSourceProperty，
+                        // 该 API 内部断言在主线程执行（dispatch_assert_queue(main)），
+                        // 在后台输入线程调用会直接触发 EXC_BREAKPOINT (SIGTRAP) 崩溃。
+                        // 改为在按下时用线程安全的 CGEventKeyboardSetUnicodeString（enigo.text）注入。
+                        if *down {
+                            let mut buf = [0u8; 4];
+                            self.enigo.text(ch.encode_utf8(&mut buf))?;
+                        }
+                        return Ok(());
+                    }
                     if *down {
                         self.held_keys.insert(mapped);
                     } else {
@@ -264,6 +276,19 @@ pub fn map_key(code: &str, key: &str, swap_cmd_ctrl: bool) -> Option<Key> {
         "F10" => Some(Key::F10),
         "F11" => Some(Key::F11),
         "F12" => Some(Key::F12),
+        "F13" => Some(Key::F13),
+        "F14" => Some(Key::F14),
+        "F15" => Some(Key::F15),
+        "F16" => Some(Key::F16),
+        "F17" => Some(Key::F17),
+        "F18" => Some(Key::F18),
+        "F19" => Some(Key::F19),
+        "F20" => Some(Key::F20),
+        "NumpadAdd" => Some(Key::Add),
+        "NumpadSubtract" => Some(Key::Subtract),
+        "NumpadMultiply" => Some(Key::Multiply),
+        "NumpadDivide" => Some(Key::Divide),
+        "NumpadDecimal" => Some(Key::Decimal),
         _ => map_physical_char(code).or_else(|| map_fallback_char(key)),
     }
 }
@@ -320,6 +345,10 @@ fn map_physical_char(code: &str) -> Option<Key> {
             "KeyM" => 0x2E,
             "Period" => 0x2F,
             "Backquote" => 0x32,
+            "IntlBackslash" => 0x0A,
+            "NumpadEqual" => 0x51,
+            "IntlYen" => 0x5D,
+            "IntlRo" => 0x5E,
             "Numpad0" => return Some(Key::Numpad0),
             "Numpad1" => return Some(Key::Numpad1),
             "Numpad2" => return Some(Key::Numpad2),
@@ -385,6 +414,10 @@ fn map_physical_char(code: &str) -> Option<Key> {
             "Period" => '.',
             "Slash" => '/',
             "Backquote" => '`',
+            "NumpadEqual" => '=',
+            "IntlBackslash" => '\\',
+            "IntlYen" => '¥',
+            "IntlRo" => '_',
             _ => return None,
         };
         Some(Key::Unicode(ch))
@@ -1072,6 +1105,20 @@ mod tests {
             }
         );
         assert!(next_coalesced_event(&mut rx, &mut pending).is_none());
+    }
+
+    #[test]
+    fn maps_numpad_operators_to_physical_keys() {
+        assert_eq!(map_key("NumpadAdd", "+", true), Some(Key::Add));
+        assert_eq!(map_key("NumpadSubtract", "-", true), Some(Key::Subtract));
+        assert_eq!(map_key("NumpadMultiply", "*", true), Some(Key::Multiply));
+        assert_eq!(map_key("NumpadDivide", "/", true), Some(Key::Divide));
+        assert_eq!(map_key("NumpadDecimal", ".", true), Some(Key::Decimal));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(map_key("NumpadEqual", "=", true), Some(Key::Other(0x51)));
+            assert_eq!(map_key("IntlBackslash", "\\", true), Some(Key::Other(0x0A)));
+        }
     }
 
     #[test]
