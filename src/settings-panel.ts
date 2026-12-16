@@ -60,6 +60,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     setSwap: el<HTMLInputElement>("setSwap"),
     setAllowInput: el<HTMLInputElement>("setAllowInput"),
     setEnableAudio: el<HTMLInputElement>("setEnableAudio"),
+    setMuteHostAudio: el<HTMLInputElement>("setMuteHostAudio"),
     setLaunchOnStartup: el<HTMLInputElement>("setLaunchOnStartup"),
     setAutoStart: el<HTMLInputElement>("setAutoStart"),
     setTheme: el<HTMLSelectElement>("setTheme"),
@@ -201,6 +202,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     dom.setSwap.checked = loaded.swap_cmd_ctrl;
     dom.setAllowInput.checked = loaded.allow_input;
     dom.setEnableAudio.checked = loaded.enable_audio;
+    dom.setMuteHostAudio.checked = loaded.mute_host_audio;
     dom.setLaunchOnStartup.checked = loaded.launch_on_startup;
     dom.setAutoStart.checked = loaded.auto_start_host;
     dom.setScreensaverEnabled.checked = loaded.screensaver_enabled;
@@ -284,6 +286,7 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
       swap_cmd_ctrl: dom.setSwap.checked,
       allow_input: dom.setAllowInput.checked,
       enable_audio: dom.setEnableAudio.checked,
+      mute_host_audio: dom.setMuteHostAudio.checked,
       display_id: dom.setDisplay.value ? Number(dom.setDisplay.value) : null,
       auto_start_host: dom.setAutoStart.checked,
       launch_on_startup: dom.setLaunchOnStartup.checked,

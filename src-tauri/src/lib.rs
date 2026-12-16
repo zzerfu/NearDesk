@@ -134,6 +134,7 @@ pub fn run() {
                     }
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
                         let app = window.app_handle();
+                        neardesk_core::capture::restore_host_audio_if_muted();
                         macos_helper::release_relative_mouse_mode(app);
                         app.state::<AppState>().screensaver.on_host_stopped(app);
                         macos_helper::close_aux_windows(app);

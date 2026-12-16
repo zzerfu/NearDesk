@@ -45,6 +45,7 @@ fn mock_options(token: &str) -> SessionOptions {
         // 测试不碰系统辅助功能接口，避免 macOS 权限弹窗把用例挂住
         allow_input: false,
         enable_audio: false,
+        mute_host_audio: false,
         receive_dir: std::env::temp_dir().join("neardesk_e2e_default"),
         displays: Vec::new(),
         source_factory: factory,

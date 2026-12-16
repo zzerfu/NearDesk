@@ -88,6 +88,45 @@ impl AudioSource for SystemAudioSource {
     }
 }
 
+/// 会话期间静音被控端本机扬声器的 RAII 守卫。
+///
+/// 仅在远控连接期间生效；断开连接、停止服务或退出应用时自动恢复连接前的静音/音量状态
+/// （若连接前本机原本就是静音状态，断开后不会误解除静音）。
+pub struct HostAudioMuteGuard {
+    active: bool,
+}
+
+impl HostAudioMuteGuard {
+    pub fn mute() -> Result<Self> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            platform::mute_host_output()?;
+            Ok(Self { active: true })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Ok(Self { active: false })
+        }
+    }
+}
+
+impl Drop for HostAudioMuteGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            restore_host_audio_if_muted();
+        }
+    }
+}
+
+/// 进程级兜底恢复：窗口关闭或退出前调用，确保被控端扬声器不会残留静音状态。
+pub fn restore_host_audio_if_muted() {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::restore_host_output();
+    }
+}
+
 /// 把 `[-1.0, 1.0]` 浮点采样裁剪并量化到 `i16`。
 #[inline]
 pub fn f32_to_i16(sample: f32) -> i16 {

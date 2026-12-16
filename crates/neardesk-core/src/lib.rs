@@ -68,6 +68,9 @@ pub struct HostConfig {
     /// 是否向主控端共享系统声音。
     #[serde(default = "default_enable_audio")]
     pub enable_audio: bool,
+    /// 被控连接期间是否静音本机扬声器。
+    #[serde(default)]
+    pub mute_host_audio: bool,
     /// 文件接收目录；为空或 None 时使用系统「下载/NearDesk」。
     #[serde(default)]
     pub receive_dir: Option<String>,
@@ -87,6 +90,7 @@ impl Default for HostConfig {
             swap_cmd_ctrl: true,
             allow_input: true,
             enable_audio: default_enable_audio(),
+            mute_host_audio: false,
             receive_dir: None,
         }
     }
@@ -248,6 +252,7 @@ impl Engine {
             swap_cmd_ctrl: config.swap_cmd_ctrl,
             allow_input: config.allow_input,
             enable_audio: config.enable_audio,
+            mute_host_audio: config.mute_host_audio,
             receive_dir,
             displays,
             source_factory: neardesk_net::default_source_factory(),

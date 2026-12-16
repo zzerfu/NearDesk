@@ -2454,6 +2454,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "tracing",
  "windows 0.62.2",
+ "windows-core 0.62.2",
  "xcap",
 ]
 

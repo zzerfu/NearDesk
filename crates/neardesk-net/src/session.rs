@@ -98,6 +98,8 @@ pub struct SessionOptions {
     pub allow_input: bool,
     /// 是否向主控端分享系统音频。
     pub enable_audio: bool,
+    /// 被控连接期间是否静音本机扬声器（不影响向主控端共享系统音频）。
+    pub mute_host_audio: bool,
     /// 文件接收根目录（默认为系统「下载/NearDesk」）。
     pub receive_dir: PathBuf,
     /// 被控端可选显示器列表（供主控端会话中切换）。
@@ -116,6 +118,7 @@ impl Default for SessionOptions {
             swap_cmd_ctrl: true,
             allow_input: true,
             enable_audio: true,
+            mute_host_audio: false,
             receive_dir: default_download_dir(),
             displays: Vec::new(),
             source_factory: default_source_factory(),
@@ -134,6 +137,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("swap_cmd_ctrl", &self.swap_cmd_ctrl)
             .field("allow_input", &self.allow_input)
             .field("enable_audio", &self.enable_audio)
+            .field("mute_host_audio", &self.mute_host_audio)
             .field("receive_dir", &self.receive_dir)
             .finish()
     }
@@ -919,6 +923,22 @@ async fn run_session(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_else(|| opts.displays.clone())
+    };
+
+    let _host_mute_guard = if opts.mute_host_audio {
+        match tokio::task::spawn_blocking(neardesk_capture::HostAudioMuteGuard::mute).await {
+            Ok(Ok(guard)) => Some(guard),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "静音被控端本机扬声器失败，本次会话将保持原音量");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "静音被控端本机扬声器任务失败");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let welcome = ControlMessage::Welcome {

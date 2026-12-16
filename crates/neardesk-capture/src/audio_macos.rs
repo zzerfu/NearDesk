@@ -376,3 +376,287 @@ impl Drop for PlatformAudioSource {
         let _ = rx.recv_timeout(Duration::from_secs(2));
     }
 }
+
+/* ----------------------------------------------------- 本机扬声器静音守卫 */
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AudioObjectPropertyAddress {
+    m_selector: u32,
+    m_scope: u32,
+    m_element: u32,
+}
+
+const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
+const K_AUDIO_DEVICE_PROPERTY_MUTE: u32 = u32::from_be_bytes(*b"mute");
+const K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR: u32 = u32::from_be_bytes(*b"volm");
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
+const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+
+#[link(name = "CoreAudio", kind = "framework")]
+unsafe extern "C" {
+    fn AudioObjectHasProperty(
+        object_id: u32,
+        address: *const AudioObjectPropertyAddress,
+    ) -> u8;
+    fn AudioObjectIsPropertySettable(
+        object_id: u32,
+        address: *const AudioObjectPropertyAddress,
+        out_is_settable: *mut u8,
+    ) -> i32;
+    fn AudioObjectGetPropertyData(
+        object_id: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_data_size: u32,
+        qualifier_data: *const std::ffi::c_void,
+        io_data_size: *mut u32,
+        out_data: *mut std::ffi::c_void,
+    ) -> i32;
+    fn AudioObjectSetPropertyData(
+        object_id: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_data_size: u32,
+        qualifier_data: *const std::ffi::c_void,
+        data_size: u32,
+        data: *const std::ffi::c_void,
+    ) -> i32;
+}
+
+enum SavedMacAudioRestore {
+    Mute { device_id: u32, elements: Vec<(u32, u32)> },
+    Volume { device_id: u32, elements: Vec<(u32, f32)> },
+}
+
+static SAVED_HOST_MUTE: Mutex<Option<SavedMacAudioRestore>> = Mutex::new(None);
+
+fn default_output_device() -> Result<u32> {
+    let addr = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut device_id: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&mut device_id as *mut u32).cast(),
+        )
+    };
+    if status != 0 || device_id == 0 {
+        return Err(anyhow!("获取 macOS 默认音频输出设备失败（status={status}）"));
+    }
+    Ok(device_id)
+}
+
+fn is_property_settable(device_id: u32, addr: &AudioObjectPropertyAddress) -> bool {
+    if unsafe { AudioObjectHasProperty(device_id, addr) } == 0 {
+        return false;
+    }
+    let mut settable: u8 = 0;
+    let status = unsafe { AudioObjectIsPropertySettable(device_id, addr, &mut settable) };
+    status == 0 && settable != 0
+}
+
+fn try_mute_via_property(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, u32)>> {
+    let mut settable_elements = Vec::new();
+    for &element in elements {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            m_element: element,
+        };
+        if is_property_settable(device_id, &addr) {
+            settable_elements.push((element, addr));
+        }
+    }
+    if settable_elements.is_empty() {
+        return None;
+    }
+
+    let mut changed = Vec::new();
+    for (element, addr) in settable_elements {
+        let mut prev: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let get_status = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&mut prev as *mut u32).cast(),
+            )
+        };
+        if get_status != 0 || prev != 0 {
+            continue;
+        }
+        let muted: u32 = 1;
+        let set_status = unsafe {
+            AudioObjectSetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<u32>() as u32,
+                (&muted as *const u32).cast(),
+            )
+        };
+        if set_status == 0 {
+            changed.push((element, prev));
+        }
+    }
+    Some(changed)
+}
+
+fn try_mute_via_volume(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, f32)>> {
+    let mut settable_elements = Vec::new();
+    for &element in elements {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            m_element: element,
+        };
+        if is_property_settable(device_id, &addr) {
+            settable_elements.push((element, addr));
+        }
+    }
+    if settable_elements.is_empty() {
+        return None;
+    }
+
+    let mut changed = Vec::new();
+    for (element, addr) in settable_elements {
+        let mut prev: f32 = 0.0;
+        let mut size = std::mem::size_of::<f32>() as u32;
+        let get_status = unsafe {
+            AudioObjectGetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                (&mut prev as *mut f32).cast(),
+            )
+        };
+        if get_status != 0 || prev <= 0.0 {
+            continue;
+        }
+        let zero: f32 = 0.0;
+        let set_status = unsafe {
+            AudioObjectSetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<f32>() as u32,
+                (&zero as *const f32).cast(),
+            )
+        };
+        if set_status == 0 {
+            changed.push((element, prev));
+        }
+    }
+    Some(changed)
+}
+
+pub(crate) fn mute_host_output() -> Result<()> {
+    let mut guard = SAVED_HOST_MUTE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_some() {
+        return Ok(());
+    }
+
+    let device_id = default_output_device()?;
+    // 优先使用 CoreAudio 输出设备静音属性（ScreenCaptureKit 仍在混音上游采集完整系统音频）。
+    if let Some(changed) = try_mute_via_property(device_id, &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN])
+        .or_else(|| try_mute_via_property(device_id, &[1, 2]))
+    {
+        if !changed.is_empty() {
+            *guard = Some(SavedMacAudioRestore::Mute {
+                device_id,
+                elements: changed,
+            });
+        }
+        return Ok(());
+    }
+
+    // 某些外接声卡 / DisplayPort 音频不支持 Mute 属性，回退为暂将输出音量归零并记住原音量。
+    if let Some(changed) = try_mute_via_volume(device_id, &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN])
+        .or_else(|| try_mute_via_volume(device_id, &[1, 2]))
+    {
+        if !changed.is_empty() {
+            *guard = Some(SavedMacAudioRestore::Volume {
+                device_id,
+                elements: changed,
+            });
+        }
+        return Ok(());
+    }
+
+    Err(anyhow!("当前 macOS 默认输出设备不支持静音或音量调节"))
+}
+
+pub(crate) fn restore_host_output() {
+    let saved = SAVED_HOST_MUTE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    let Some(saved) = saved else {
+        return;
+    };
+
+    match saved {
+        SavedMacAudioRestore::Mute {
+            device_id,
+            elements,
+        } => {
+            for (element, prev) in elements {
+                let addr = AudioObjectPropertyAddress {
+                    m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                    m_element: element,
+                };
+                unsafe {
+                    let _ = AudioObjectSetPropertyData(
+                        device_id,
+                        &addr,
+                        0,
+                        std::ptr::null(),
+                        std::mem::size_of::<u32>() as u32,
+                        (&prev as *const u32).cast(),
+                    );
+                }
+            }
+        }
+        SavedMacAudioRestore::Volume {
+            device_id,
+            elements,
+        } => {
+            for (element, prev) in elements {
+                let addr = AudioObjectPropertyAddress {
+                    m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                    m_element: element,
+                };
+                unsafe {
+                    let _ = AudioObjectSetPropertyData(
+                        device_id,
+                        &addr,
+                        0,
+                        std::ptr::null(),
+                        std::mem::size_of::<f32>() as u32,
+                        (&prev as *const f32).cast(),
+                    );
+                }
+            }
+        }
+    }
+}

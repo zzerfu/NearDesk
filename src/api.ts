@@ -111,6 +111,7 @@ export interface Settings {
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
   enable_audio: boolean;
+  mute_host_audio: boolean;
   display_id: number | null;
   download_dir: string;
   auto_start_host: boolean;
@@ -132,6 +133,7 @@ export interface HostConfig {
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
   enable_audio: boolean;
+  mute_host_audio: boolean;
   receive_dir: string | null;
 }
 
@@ -170,6 +172,7 @@ export const defaultSettings: Settings = {
   swap_cmd_ctrl: true,
   allow_input: true,
   enable_audio: true,
+  mute_host_audio: false,
   display_id: null,
   download_dir: "",
   auto_start_host: false,
@@ -541,6 +544,7 @@ export function toHostConfig(settings: Settings): HostConfig {
     swap_cmd_ctrl: settings.swap_cmd_ctrl,
     allow_input: settings.allow_input,
     enable_audio: settings.enable_audio,
+    mute_host_audio: settings.mute_host_audio,
     receive_dir: settings.download_dir.trim() || null,
   };
 }

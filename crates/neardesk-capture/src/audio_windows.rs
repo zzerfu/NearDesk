@@ -5,23 +5,37 @@ use crate::audio::{
     AudioFormatInfo,
 };
 use anyhow::{anyhow, Result};
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::core::{implement, IUnknown, Interface, Ref, HRESULT, PCWSTR};
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED,
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IAgileObject,
+    IAgileObject_Impl, BLOB, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Variant::VT_BLOB;
 
+const TARGET_SAMPLE_RATE: u32 = 48_000;
 const TARGET_CHANNELS: u8 = 2;
 const WAVE_FORMAT_PCM_TAG: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
@@ -258,7 +272,143 @@ fn capture_thread(
     let _ = unsafe { audio_client.Stop() };
 }
 
-unsafe fn setup_wasapi() -> Result<(IAudioClient, IAudioCaptureClient, u32, usize, SampleKind)> {
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct ProcessLoopbackHandler {
+    tx: Mutex<Option<SyncSender<Result<IAudioClient>>>>,
+}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        activateoperation: Ref<IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        let result = (|| -> Result<IAudioClient> {
+            let op = activateoperation
+                .as_ref()
+                .ok_or_else(|| anyhow!("ActivateAudioInterfaceAsync 未返回操作句柄"))?;
+            let mut activate_hr = HRESULT(0);
+            let mut activated: Option<IUnknown> = None;
+            unsafe { op.GetActivateResult(&mut activate_hr, &mut activated) }
+                .map_err(|err| anyhow!("GetActivateResult 失败：{err}"))?;
+            activate_hr
+                .ok()
+                .map_err(|err| anyhow!("进程音频回环激活失败：{err}"))?;
+            let unknown = activated.ok_or_else(|| anyhow!("进程音频回环未返回接口对象"))?;
+            unknown
+                .cast::<IAudioClient>()
+                .map_err(|err| anyhow!("转换为 IAudioClient 失败：{err}"))
+        })();
+        if let Ok(mut slot) = self.tx.lock() {
+            if let Some(tx) = slot.take() {
+                let _ = tx.send(result);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl IAgileObject_Impl for ProcessLoopbackHandler_Impl {}
+
+/// Windows 10 (Build 20348+) / Windows 11 进程树排除回环采集。
+///
+/// 优势：
+/// 1. 在端点主静音（`IAudioEndpointVolume::SetMute`）上游抓流，开启「被控时不发出本机声音」时
+///    本机扬声器完全静音，主控端仍可听到完整清晰的系统声音；
+/// 2. 自动排除 NearDesk 自身进程树音频，避免潜在回声环路。
+unsafe fn setup_process_loopback() -> Result<(IAudioClient, IAudioCaptureClient, u32, usize, SampleKind)>
+{
+    let (tx, rx) = sync_channel::<Result<IAudioClient>>(1);
+    let handler: IActivateAudioInterfaceCompletionHandler = ProcessLoopbackHandler {
+        tx: Mutex::new(Some(tx)),
+    }
+    .into();
+
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: std::process::id(),
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    // SAFETY: `PROPVARIANT` 的 Drop 会对 `VT_BLOB` 调用 `CoTaskMemFree`，而此处 `pBlobData`
+    // 指向栈上的 `params`，必须包在 `ManuallyDrop` 中并在 `ActivateAudioInterfaceAsync` 返回后
+    // 才释放 `params`。
+    let activation_params = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
+                    },
+                },
+            }),
+        },
+    });
+
+    let _async_op = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*activation_params),
+            &handler,
+        )
+    }
+    .map_err(|err| anyhow!("ActivateAudioInterfaceAsync 失败：{err}"))?;
+
+    let audio_client = match rx.recv_timeout(Duration::from_secs(3)) {
+        Ok(res) => res?,
+        Err(_) => return Err(anyhow!("等待 WASAPI 进程回环激活超时")),
+    };
+
+    let channels = u16::from(TARGET_CHANNELS);
+    let block_align = channels * 4;
+    let wave_fmt = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+        nChannels: channels,
+        nSamplesPerSec: TARGET_SAMPLE_RATE,
+        nAvgBytesPerSec: TARGET_SAMPLE_RATE * u32::from(block_align),
+        nBlockAlign: block_align,
+        wBitsPerSample: 32,
+        cbSize: 0,
+    };
+
+    unsafe {
+        audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            1_000_000,
+            0,
+            &wave_fmt,
+            None,
+        )
+    }
+    .map_err(|err| anyhow!("初始化 WASAPI 进程回环失败：{err}"))?;
+
+    let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
+        .map_err(|err| anyhow!("获取 IAudioCaptureClient 失败：{err}"))?;
+
+    unsafe { audio_client.Start() }.map_err(|err| anyhow!("启动 WASAPI 进程回环采集失败：{err}"))?;
+
+    Ok((
+        audio_client,
+        capture_client,
+        TARGET_SAMPLE_RATE,
+        usize::from(TARGET_CHANNELS),
+        SampleKind::Float32,
+    ))
+}
+
+unsafe fn setup_endpoint_loopback() -> Result<(IAudioClient, IAudioCaptureClient, u32, usize, SampleKind)>
+{
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|err| anyhow!("创建 MMDeviceEnumerator 失败：{err}"))?;
@@ -300,4 +450,123 @@ unsafe fn setup_wasapi() -> Result<(IAudioClient, IAudioCaptureClient, u32, usiz
         src_channels,
         sample_kind,
     ))
+}
+
+unsafe fn setup_wasapi() -> Result<(IAudioClient, IAudioCaptureClient, u32, usize, SampleKind)> {
+    match unsafe { setup_process_loopback() } {
+        Ok(ready) => {
+            tracing::info!("已启用 Windows WASAPI 进程回环音频采集（本机静音不影响远端声音）");
+            Ok(ready)
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "WASAPI 进程回环不可用，回退到默认端点 Loopback 采集"
+            );
+            unsafe { setup_endpoint_loopback() }
+        }
+    }
+}
+
+/* ----------------------------------------------------- 本机扬声器静音守卫 */
+
+struct SavedWinAudioMute {
+    device_id_utf16: Vec<u16>,
+}
+
+static SAVED_HOST_MUTE: Mutex<Option<SavedWinAudioMute>> = Mutex::new(None);
+
+fn read_device_id_utf16(device: &windows::Win32::Media::Audio::IMMDevice) -> Vec<u16> {
+    let Ok(pwstr) = (unsafe { device.GetId() }) else {
+        return Vec::new();
+    };
+    if pwstr.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let mut ptr = pwstr.0;
+        while *ptr != 0 {
+            out.push(*ptr);
+            ptr = ptr.add(1);
+        }
+        out.push(0);
+        CoTaskMemFree(Some(pwstr.0.cast()));
+    }
+    out
+}
+
+pub(crate) fn mute_host_output() -> Result<()> {
+    let mut guard = SAVED_HOST_MUTE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_some() {
+        return Ok(());
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|err| anyhow!("创建 MMDeviceEnumerator 失败：{err}"))?;
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map_err(|err| anyhow!("获取默认音频播放设备失败：{err}"))?;
+    let endpoint_vol: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
+        .map_err(|err| anyhow!("激活 IAudioEndpointVolume 失败：{err}"))?;
+
+    let already_muted = unsafe { endpoint_vol.GetMute() }
+        .map_err(|err| anyhow!("读取本机静音状态失败：{err}"))?
+        .as_bool();
+    if already_muted {
+        return Ok(());
+    }
+
+    let device_id_utf16 = read_device_id_utf16(&device);
+    unsafe { endpoint_vol.SetMute(true, std::ptr::null()) }
+        .map_err(|err| anyhow!("静音本机扬声器失败：{err}"))?;
+
+    *guard = Some(SavedWinAudioMute { device_id_utf16 });
+    tracing::info!("已静音被控端本机扬声器");
+    Ok(())
+}
+
+pub(crate) fn restore_host_output() {
+    let saved = SAVED_HOST_MUTE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    let Some(saved) = saved else {
+        return;
+    };
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+        (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+    else {
+        return;
+    };
+
+    let device = if !saved.device_id_utf16.is_empty() {
+        unsafe { enumerator.GetDevice(PCWSTR(saved.device_id_utf16.as_ptr())) }
+            .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
+    } else {
+        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+    };
+
+    let Ok(device) = device else {
+        return;
+    };
+    let Ok(endpoint_vol): windows::core::Result<IAudioEndpointVolume> =
+        (unsafe { device.Activate(CLSCTX_ALL, None) })
+    else {
+        return;
+    };
+    if let Err(err) = unsafe { endpoint_vol.SetMute(false, std::ptr::null()) } {
+        tracing::warn!(error = %err, "恢复被控端本机扬声器静音状态失败");
+    } else {
+        tracing::info!("已恢复被控端本机扬声器声音");
+    }
 }

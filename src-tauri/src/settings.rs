@@ -27,6 +27,8 @@ pub struct Settings {
     pub swap_cmd_ctrl: bool,
     pub allow_input: bool,
     pub enable_audio: bool,
+    /// 被控连接期间是否静音本机扬声器。
+    pub mute_host_audio: bool,
     pub display_id: Option<u32>,
     /// 自定义文件接收目录；为空表示使用系统「下载/NearDesk」。
     pub download_dir: String,
@@ -55,6 +57,7 @@ impl Default for Settings {
             swap_cmd_ctrl: true,
             allow_input: true,
             enable_audio: true,
+            mute_host_audio: false,
             display_id: None,
             download_dir: String::new(),
             auto_start_host: false,
