@@ -900,6 +900,27 @@ async fn run_session(
         (None, None)
     };
 
+    let displays = if opts.displays.is_empty() {
+        Vec::new()
+    } else {
+        tokio::task::spawn_blocking(neardesk_capture::list_displays)
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .map(|list| {
+                list.into_iter()
+                    .map(|d| DisplayOption {
+                        id: d.id,
+                        name: d.name,
+                        width: d.width,
+                        height: d.height,
+                        is_primary: d.is_primary,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| opts.displays.clone())
+    };
+
     let welcome = ControlMessage::Welcome {
         version: PROTOCOL_VERSION,
         host: host_name(),
@@ -911,8 +932,8 @@ async fn run_session(
         format: video_format,
         encoder: encoder_name.clone(),
         audio: welcome_audio,
-        displays: opts.displays.clone(),
-        active_display_id: opts.display_id,
+        displays,
+        active_display_id: Some(display.id),
         swap_cmd_ctrl: opts.swap_cmd_ctrl,
         allow_input: opts.allow_input,
     };
@@ -1590,7 +1611,7 @@ fn screen_snapshot(screen: &Arc<Mutex<ScreenInfo>>) -> ScreenInfo {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_capture(
-    mut source: Box<dyn FrameSource>,
+    source: Box<dyn FrameSource>,
     mut encoder: Box<dyn VideoEncoder>,
     mut config: EncoderConfig,
     factory: SourceFactory,
@@ -1605,6 +1626,7 @@ fn spawn_capture(
     capture_done_tx: oneshot::Sender<String>,
     mut reconfig_rx: mpsc::Receiver<CaptureCommand>,
 ) -> std::thread::JoinHandle<()> {
+    let mut source: Option<Box<dyn FrameSource>> = Some(source);
     let mut frame_budget = Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
     let mut max_in_flight = if encoder.format() == VideoFormat::H264 {
         4
@@ -1660,6 +1682,10 @@ fn spawn_capture(
                             });
                         }
                         CaptureCommand::Display { display_id } => {
+                            let prev_display_id = source.as_ref().map(|s| s.display().id);
+                            // 先释放旧采集源，避免 Windows DXGI 重复占用输出或显存句柄导致切换失败。
+                            drop(source.take());
+
                             let capture_opts = CaptureOptions {
                                 display_id,
                                 fps: config.fps,
@@ -1667,19 +1693,19 @@ fn spawn_capture(
                             };
                             match factory(capture_opts) {
                                 Ok(next_source) => {
-                                    let display = next_source.display().clone();
+                                    let next_display = next_source.display().clone();
                                     let next_screen = ScreenInfo {
-                                        width: display.width,
-                                        height: display.height,
-                                        scale_factor: display.scale_factor.max(0.1),
-                                        origin_x: display.x,
-                                        origin_y: display.y,
+                                        width: next_display.width,
+                                        height: next_display.height,
+                                        scale_factor: next_display.scale_factor.max(0.1),
+                                        origin_x: next_display.x,
+                                        origin_y: next_display.y,
                                     };
                                     let next_encoder =
                                         select_encoder(config.clone(), &client_codecs);
                                     let format = next_encoder.format();
                                     let encoder_name = next_encoder.backend_name().to_string();
-                                    source = next_source;
+                                    source = Some(next_source);
                                     encoder = next_encoder;
                                     max_in_flight =
                                         if format == VideoFormat::H264 { 4 } else { 3 };
@@ -1696,7 +1722,10 @@ fn spawn_capture(
                                         encoder: encoder_name,
                                     });
                                     tracing::info!(
-                                        display_id = ?display_id,
+                                        display_id = next_display.id,
+                                        display_name = %next_display.name,
+                                        width = next_display.width,
+                                        height = next_display.height,
                                         "会话已切换采集显示器"
                                     );
                                 }
@@ -1704,6 +1733,16 @@ fn spawn_capture(
                                     let message = format!("切换显示器失败：{err:#}");
                                     tracing::warn!(error = %err, "切换显示器失败");
                                     let _ = events.send(SessionEvent::Error { message });
+                                    if let Ok(restored) = factory(CaptureOptions {
+                                        display_id: prev_display_id,
+                                        fps: config.fps,
+                                        max_width: config.max_width,
+                                    }) {
+                                        source = Some(restored);
+                                    } else {
+                                        exit_guard.reason = "切换显示器失败且无法恢复原采集源".into();
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -1725,7 +1764,10 @@ fn spawn_capture(
                 let iter_start = Instant::now();
                 let force_keyframe = keyframe_request.swap(false, Ordering::SeqCst);
 
-                match source.next_frame() {
+                let Some(active_source) = source.as_mut() else {
+                    break;
+                };
+                match active_source.next_frame() {
                     Ok(frame) => {
                         // 每次采集循环完成都计数：静止超时占位说明采集管线仍在按目标频率运行，
                         // 实际编码发送帧率则由 counters.frames 单独统计。
@@ -1798,7 +1840,8 @@ fn spawn_capture(
                 // 自控节拍的流式采集源（DXGI / ScreenCaptureKit）内部已完成节流，不再补 sleep，
                 // 防止 144Hz 交替出来的 13.89ms 快帧被二次睡慢；
                 // 仅对 MockFrameSource 及轮询源按目标帧间隔补齐睡眠（剩余不足 1ms 时跳过，避免 OS 调度器过睡）。
-                if !source.is_self_paced() {
+                let self_paced = source.as_ref().is_some_and(|s| s.is_self_paced());
+                if !self_paced {
                     let sleep_for = frame_budget.saturating_sub(iter_start.elapsed());
                     if sleep_for > Duration::from_millis(1) {
                         std::thread::sleep(sleep_for);

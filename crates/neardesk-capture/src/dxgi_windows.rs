@@ -27,7 +27,7 @@ use windows::Win32::Devices::Display::{
 };
 use windows::Win32::Foundation::{HMODULE, RECT, WIN32_ERROR};
 use windows::Win32::Graphics::Direct3D::{
-    ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE_HARDWARE,
+    ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE_UNKNOWN,
 };
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D11::{
@@ -56,8 +56,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
-    IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput,
+    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 
 pub struct DxgiFrame {
@@ -94,13 +95,17 @@ unsafe impl Send for SendOutputDuplication {}
 unsafe impl Send for SendDevice {}
 unsafe impl Send for SendContext {}
 
-fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+fn create_d3d_device_for_adapter(
+    adapter: &IDXGIAdapter1,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let adapter_base: IDXGIAdapter = adapter.cast().context("转换 IDXGIAdapter 失败")?;
     unsafe {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
+        // D3D11 规范要求：显式传入非空 pAdapter 时，DriverType 必须为 D3D_DRIVER_TYPE_UNKNOWN。
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            Some(&adapter_base),
+            D3D_DRIVER_TYPE_UNKNOWN,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_FLAG(D3D11_CREATE_DEVICE_BGRA_SUPPORT.0),
             None,
@@ -121,29 +126,98 @@ fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     }
 }
 
-fn find_matching_output(adapter: &IDXGIAdapter, info: &DisplayInfo) -> Result<(IDXGIOutput, [u16; 32])> {
-    let mut first_output: Option<(IDXGIOutput, [u16; 32])> = None;
-    let mut idx = 0u32;
+fn device_name_matches_str(device_name: &[u16], target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let len = device_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(device_name.len());
+    if len == 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&device_name[..len]).eq_ignore_ascii_case(trimmed)
+}
+
+/// 在所有 DXGI 显卡适配器上查找与 `info` 对应的显示输出。
+///
+/// 匹配优先级：
+/// 1. GDI 设备名精确匹配（如 `\\.\DISPLAY2`，不受 DPI 缩放或屏幕旋转影响）；
+/// 2. 桌面坐标与宽高匹配（兼容旋转屏宽高互换）；
+/// 3. 目标显示器中心点落在输出矩形内。
+///
+/// 绝不静默回落到主显示器，避免多显卡 / 多屏场景下选了副屏却始终采到主屏。
+fn find_matching_adapter_and_output(
+    info: &DisplayInfo,
+) -> Result<(IDXGIAdapter1, IDXGIOutput, [u16; 32])> {
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.context("CreateDXGIFactory1 失败")?;
+
+    let mut rect_match: Option<(IDXGIAdapter1, IDXGIOutput, [u16; 32])> = None;
+    let mut center_match: Option<(IDXGIAdapter1, IDXGIOutput, [u16; 32])> = None;
+    let center_x = info.x.saturating_add((info.width / 2) as i32);
+    let center_y = info.y.saturating_add((info.height / 2) as i32);
+
+    let mut adapter_idx = 0u32;
     loop {
-        let Ok(output) = (unsafe { adapter.EnumOutputs(idx) }) else {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_idx) }) else {
             break;
         };
-        idx += 1;
-        if let Ok(desc) = unsafe { output.GetDesc() } {
+        adapter_idx += 1;
+
+        let mut output_idx = 0u32;
+        loop {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_idx) }) else {
+                break;
+            };
+            output_idx += 1;
+
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+
+            if device_name_matches_str(&desc.DeviceName, &info.name) {
+                return Ok((adapter, output, desc.DeviceName));
+            }
+
             let r = desc.DesktopCoordinates;
             let w = (r.right - r.left).max(0) as u32;
             let h = (r.bottom - r.top).max(0) as u32;
-            if r.left == info.x && r.top == info.y && w == info.width && h == info.height {
-                return Ok((output, desc.DeviceName));
+            let dims_match = (w == info.width && h == info.height)
+                || (w == info.height && h == info.width);
+            if rect_match.is_none() && r.left == info.x && r.top == info.y && dims_match {
+                rect_match = Some((adapter.clone(), output, desc.DeviceName));
+                continue;
             }
-            if first_output.is_none() {
-                first_output = Some((output, desc.DeviceName));
+
+            if center_match.is_none()
+                && info.width > 0
+                && info.height > 0
+                && center_x >= r.left
+                && center_x < r.right
+                && center_y >= r.top
+                && center_y < r.bottom
+            {
+                center_match = Some((adapter.clone(), output, desc.DeviceName));
             }
-        } else if first_output.is_none() {
-            first_output = Some((output, [0u16; 32]));
         }
     }
-    first_output.ok_or_else(|| anyhow!("未找到可用的 DXGI 显示输出"))
+
+    rect_match.or(center_match).ok_or_else(|| {
+        anyhow!(
+            "未在任何 DXGI 显卡适配器上找到目标显示器 {} ({},{} {}x{})",
+            info.name,
+            info.x,
+            info.y,
+            info.width,
+            info.height
+        )
+    })
 }
 
 fn device_name_matches(a: &[u16], b: &[u16]) -> bool {
@@ -237,11 +311,19 @@ fn duplicate_output_hdr_aware(
 
 impl DxgiRecorder {
     pub fn start(info: &DisplayInfo, fps: u32, max_width: u32) -> Result<Self> {
-        let (d3d_device, d3d_context) = create_d3d_device()?;
+        let (adapter, output, device_name) = find_matching_adapter_and_output(info)?;
+        let (d3d_device, d3d_context) = create_d3d_device_for_adapter(&adapter)?;
         let dxgi_device: IDXGIDevice = d3d_device.cast().context("转换 IDXGIDevice 失败")?;
-        let adapter = unsafe { dxgi_device.GetAdapter() }.context("获取 DXGI Adapter 失败")?;
-        let (output, device_name) = find_matching_output(&adapter, info)?;
         let duplication = duplicate_output_hdr_aware(&output, &dxgi_device)?;
+        tracing::info!(
+            display_id = info.id,
+            display_name = %info.name,
+            x = info.x,
+            y = info.y,
+            width = info.width,
+            height = info.height,
+            "DXGI 采集已绑定目标显示器"
+        );
 
         let mailbox = Arc::new((
             Mutex::new(DxgiMailbox {

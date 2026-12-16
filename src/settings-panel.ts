@@ -221,10 +221,13 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     for (const display of displays) {
       const option = document.createElement("option");
       option.value = String(display.id);
-      option.textContent = `${display.name}（${display.width}×${display.height}）`;
+      option.textContent = `${display.name}（${display.width}×${display.height}${display.is_primary ? " · 主屏" : ""}）`;
       dom.setDisplay.appendChild(option);
     }
-    dom.setDisplay.value = selectedDisplayId === null ? "" : String(selectedDisplayId);
+    const targetValue = selectedDisplayId === null ? "" : String(selectedDisplayId);
+    const hasOption =
+      targetValue === "" || displays.some((display) => String(display.id) === targetValue);
+    dom.setDisplay.value = hasOption ? targetValue : "";
   }
 
   async function onEnter(): Promise<void> {

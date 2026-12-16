@@ -303,30 +303,37 @@ fn describe(monitor: &xcap::Monitor) -> Result<DisplayInfo> {
     })
 }
 
+fn pick_display_index(displays: &[DisplayInfo], display_id: Option<u32>) -> Option<usize> {
+    if displays.is_empty() {
+        return None;
+    }
+    if let Some(wanted) = display_id {
+        if let Some(idx) = displays.iter().position(|d| d.id == wanted) {
+            return Some(idx);
+        }
+    }
+    displays
+        .iter()
+        .position(|d| d.is_primary)
+        .or(Some(0))
+}
+
 fn select_monitor(display_id: Option<u32>) -> Result<(xcap::Monitor, DisplayInfo)> {
     let monitors = xcap::Monitor::all().context("枚举显示器失败，请检查录屏权限")?;
     if monitors.is_empty() {
         anyhow::bail!("没有检测到任何显示器");
     }
 
-    let mut chosen: Option<(xcap::Monitor, DisplayInfo)> = None;
-    let mut fallback: Option<(xcap::Monitor, DisplayInfo)> = None;
+    let mut pairs = Vec::with_capacity(monitors.len());
+    let mut infos = Vec::with_capacity(monitors.len());
     for monitor in monitors {
         let info = describe(&monitor)?;
-        if let Some(wanted) = display_id {
-            if info.id == wanted {
-                chosen = Some((monitor, info));
-                break;
-            }
-        } else if info.is_primary {
-            chosen = Some((monitor, info));
-            break;
-        } else if fallback.is_none() {
-            fallback = Some((monitor, info));
-        }
+        infos.push(info.clone());
+        pairs.push((monitor, info));
     }
 
-    chosen.or(fallback).context("没有找到可用的显示器")
+    let idx = pick_display_index(&infos, display_id).context("没有找到可用的显示器")?;
+    Ok(pairs.swap_remove(idx))
 }
 
 /// 基于 `xcap` / 原生系统采集 API 的真实采集源。
@@ -423,7 +430,18 @@ impl XcapSource {
             let max_width = opts.max_width;
             // Windows 优先走 GPU 侧下采样 + NV12 转换后的直连 DXGI 流式采集；
             // 在 UAC 安全桌面 / RDP / 无头环境等 DXGI 不可用场景下静默回落到单帧抓图或占位帧。
-            let stream = dxgi_windows::DxgiRecorder::start(&info, fps, max_width).ok();
+            let stream = match dxgi_windows::DxgiRecorder::start(&info, fps, max_width) {
+                Ok(recorder) => Some(recorder),
+                Err(err) => {
+                    tracing::warn!(
+                        display_id = info.id,
+                        display_name = %info.name,
+                        error = %err,
+                        "DXGI 采集初始化失败，将回退到该显示器的轮询抓图"
+                    );
+                    None
+                }
+            };
             let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps))
                 .clamp(Duration::from_millis(8), Duration::from_millis(50));
 
@@ -998,6 +1016,38 @@ mod tests {
             expected_frame_bytes(1920, 1080, PixelFormat::Nv12),
             Some(1920 * 1080 * 3 / 2)
         );
+    }
+
+    #[test]
+    fn pick_display_index_matches_requested_or_falls_back_to_primary() {
+        let displays = vec![
+            DisplayInfo {
+                id: 101,
+                name: r"\\.\DISPLAY2".into(),
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.0,
+                is_primary: false,
+            },
+            DisplayInfo {
+                id: 202,
+                name: r"\\.\DISPLAY1".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                is_primary: true,
+            },
+        ];
+
+        assert_eq!(pick_display_index(&displays, Some(101)), Some(0));
+        assert_eq!(pick_display_index(&displays, Some(202)), Some(1));
+        assert_eq!(pick_display_index(&displays, None), Some(1));
+        assert_eq!(pick_display_index(&displays, Some(999)), Some(1));
+        assert_eq!(pick_display_index(&[], Some(101)), None);
     }
 
     #[cfg(feature = "test-util")]
