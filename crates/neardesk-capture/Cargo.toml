@@ -22,6 +22,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 windows = { version = "0.62", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",

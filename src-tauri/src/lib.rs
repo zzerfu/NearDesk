@@ -127,14 +127,6 @@ pub fn run() {
             screensaver: screensaver.clone(),
         })
         .on_window_event(|window, event| {
-            if window.label() == macos_helper::TRANSFERS_WINDOW_LABEL {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    // 文件传输窗口关闭时仅隐藏而不销毁，确保后台正在进行的发送队列不被中断。
-                    api.prevent_close();
-                    let _ = window.hide();
-                }
-                return;
-            }
             if window.label() == "main" {
                 match event {
                     tauri::WindowEvent::Focused(false) => {
@@ -207,11 +199,6 @@ pub fn run() {
             commands::open_system_settings,
             commands::get_macos_permissions,
             commands::reset_macos_permissions,
-            commands::open_permissions_window,
-            commands::open_settings_window,
-            commands::open_transfers_window,
-            commands::broadcast_settings_saved,
-            commands::broadcast_transfers_event,
             commands::show_permission_drag_helper,
             commands::close_permission_drag_helper,
             commands::start_window_drag,

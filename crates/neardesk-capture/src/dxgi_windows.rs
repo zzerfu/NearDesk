@@ -10,6 +10,7 @@
 use crate::{scaled_capture_size, DisplayInfo, PixelFormat};
 use anyhow::{anyhow, Context, Result};
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -38,7 +39,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoProcessorOutputView, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_CPU_ACCESS_READ,
     D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
-    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD,
+    D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ,
+    D3D11_MAP_WRITE_DISCARD,
     D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
     D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
     D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -54,8 +56,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter, IDXGIDevice, IDXGIOutput,
-    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    IDXGIDevice, IDXGIOutput, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
 };
 
 pub struct DxgiFrame {
@@ -73,7 +75,6 @@ pub enum DxgiWaitResult {
 
 struct DxgiMailbox {
     latest: Option<DxgiFrame>,
-    spare: Vec<u8>,
     seq: u64,
     closed: bool,
 }
@@ -245,7 +246,6 @@ impl DxgiRecorder {
         let mailbox = Arc::new((
             Mutex::new(DxgiMailbox {
                 latest: None,
-                spare: Vec::new(),
                 seq: 0,
                 closed: false,
             }),
@@ -336,12 +336,26 @@ struct VideoProcessorStage {
     input_view: ID3D11VideoProcessorInputView,
     output_tex: ID3D11Texture2D,
     output_view: ID3D11VideoProcessorOutputView,
-    staging_tex: ID3D11Texture2D,
     out_format: PixelFormat,
 }
 
+fn copy_texture_resource(
+    context: &ID3D11DeviceContext,
+    dst: &ID3D11Texture2D,
+    src: &ID3D11Texture2D,
+) -> bool {
+    let (Ok(dst_r), Ok(src_r)) = (dst.cast::<ID3D11Resource>(), src.cast::<ID3D11Resource>())
+    else {
+        return false;
+    };
+    unsafe {
+        context.CopyResource(Some(&dst_r), Some(&src_r));
+    }
+    true
+}
+
 impl VideoProcessorStage {
-    fn run_blt(&self, context: &ID3D11DeviceContext) -> bool {
+    fn run_blt(&self, context: &ID3D11DeviceContext, staging_tex: &ID3D11Texture2D) -> bool {
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
@@ -355,20 +369,7 @@ impl VideoProcessorStage {
         unsafe {
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
         }
-        if blt_res.is_err() {
-            return false;
-        }
-        if let (Ok(dst_r), Ok(src_r)) = (
-            self.staging_tex.cast::<ID3D11Resource>(),
-            self.output_tex.cast::<ID3D11Resource>(),
-        ) {
-            unsafe {
-                context.CopyResource(Some(&dst_r), Some(&src_r));
-            }
-            true
-        } else {
-            false
-        }
+        blt_res.is_ok() && copy_texture_resource(context, staging_tex, &self.output_tex)
     }
 }
 
@@ -589,12 +590,10 @@ enum GpuReadbackMode {
         tonemapper: HdrGpuTonemapper,
         hdr_input_tex: ID3D11Texture2D,
         hdr_srv: ID3D11ShaderResourceView,
-        _bgra_tex: ID3D11Texture2D,
+        bgra_tex: ID3D11Texture2D,
         bgra_rtv: ID3D11RenderTargetView,
-        staging_tex: ID3D11Texture2D,
     },
     DirectStaging {
-        staging_tex: ID3D11Texture2D,
         is_hdr_fp16: bool,
     },
 }
@@ -605,7 +604,127 @@ struct GpuReadbackPipeline {
     src_format: DXGI_FORMAT,
     out_w: u32,
     out_h: u32,
+    staging_format: DXGI_FORMAT,
+    ring_capacity: usize,
     mode: GpuReadbackMode,
+}
+
+impl GpuReadbackPipeline {
+    fn mode_name(&self) -> &'static str {
+        match self.mode {
+            GpuReadbackMode::VideoProcessor(_) => "video_processor",
+            GpuReadbackMode::HdrVideoProcessor { .. } => "hdr_video_processor",
+            GpuReadbackMode::HdrBgraStaging { .. } => "hdr_bgra_staging",
+            GpuReadbackMode::DirectStaging { .. } => "direct_staging",
+        }
+    }
+
+    /// 上游源纹理先拷贝到管线内部快照，随后立刻可以 ReleaseFrame。
+    fn copy_source_to_gpu(
+        &self,
+        context: &ID3D11DeviceContext,
+        source_tex: &ID3D11Texture2D,
+        staging_tex: &ID3D11Texture2D,
+    ) -> bool {
+        let target = match &self.mode {
+            GpuReadbackMode::VideoProcessor(vp) => &vp.input_tex,
+            GpuReadbackMode::HdrVideoProcessor { hdr_input_tex, .. }
+            | GpuReadbackMode::HdrBgraStaging { hdr_input_tex, .. } => hdr_input_tex,
+            GpuReadbackMode::DirectStaging { .. } => staging_tex,
+        };
+        copy_texture_resource(context, target, source_tex)
+    }
+
+    /// 提交后续 GPU 缩放/色调映射/拷贝到 staging；只入队命令，由后续非阻塞 Map 收集结果。
+    fn finish_gpu_readback(
+        &self,
+        context: &ID3D11DeviceContext,
+        staging_tex: &ID3D11Texture2D,
+        inv_sdr_white: f32,
+    ) -> bool {
+        match &self.mode {
+            GpuReadbackMode::VideoProcessor(vp) => vp.run_blt(context, staging_tex),
+            GpuReadbackMode::HdrVideoProcessor {
+                tonemapper,
+                hdr_srv,
+                tonemap_rtv,
+                vp,
+                ..
+            } => {
+                tonemapper
+                    .render(
+                        context,
+                        hdr_srv,
+                        tonemap_rtv,
+                        self.src_w,
+                        self.src_h,
+                        inv_sdr_white,
+                    )
+                    .is_ok()
+                    && vp.run_blt(context, staging_tex)
+            }
+            GpuReadbackMode::HdrBgraStaging {
+                tonemapper,
+                hdr_srv,
+                bgra_tex,
+                bgra_rtv,
+                ..
+            } => {
+                tonemapper
+                    .render(
+                        context,
+                        hdr_srv,
+                        bgra_rtv,
+                        self.src_w,
+                        self.src_h,
+                        inv_sdr_white,
+                    )
+                    .is_ok()
+                    && copy_texture_resource(context, staging_tex, bgra_tex)
+            }
+            GpuReadbackMode::DirectStaging { .. } => true,
+        }
+    }
+
+    fn pending_readback(&self, slot: usize, inv_sdr_white: f32) -> PendingReadback {
+        let (pixel_format, is_fp16) = match &self.mode {
+            GpuReadbackMode::DirectStaging { is_hdr_fp16 } => {
+                (PixelFormat::Bgra, *is_hdr_fp16)
+            }
+            GpuReadbackMode::HdrBgraStaging { .. } => (PixelFormat::Bgra, false),
+            GpuReadbackMode::VideoProcessor(vp) => (vp.out_format, false),
+            GpuReadbackMode::HdrVideoProcessor { vp, .. } => (vp.out_format, false),
+        };
+        PendingReadback {
+            slot,
+            width: self.out_w,
+            height: self.out_h,
+            pixel_format,
+            is_fp16,
+            inv_sdr_white,
+        }
+    }
+}
+
+struct ReadbackRing {
+    textures: Vec<ID3D11Texture2D>,
+    free_slots: Vec<usize>,
+    pending: VecDeque<PendingReadback>,
+}
+
+struct PipelineState {
+    pipeline: GpuReadbackPipeline,
+    ring: ReadbackRing,
+}
+
+#[derive(Clone, Copy)]
+struct PendingReadback {
+    slot: usize,
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+    is_fp16: bool,
+    inv_sdr_white: f32,
 }
 
 fn create_staging_texture(
@@ -720,7 +839,6 @@ fn try_create_video_processor_stage(
         dxgi_out_format,
         D3D11_BIND_RENDER_TARGET.0 as u32,
     )?;
-    let staging_tex = create_staging_texture(device, out_w, out_h, dxgi_out_format)?;
 
     let in_res: ID3D11Resource = input_tex.cast()?;
     let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -816,7 +934,6 @@ fn try_create_video_processor_stage(
         input_view,
         output_tex,
         output_view,
-        staging_tex,
         out_format: pixel_format,
     })
 }
@@ -860,19 +977,81 @@ fn create_hdr_tonemap_resources(
     ))
 }
 
+fn pixel_format_to_dxgi(format: PixelFormat) -> DXGI_FORMAT {
+    match format {
+        PixelFormat::Nv12 => DXGI_FORMAT_NV12,
+        PixelFormat::Bgra | PixelFormat::Rgba => DXGI_FORMAT_B8G8R8A8_UNORM,
+    }
+}
+
+fn create_ring(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    capacity: usize,
+) -> Result<ReadbackRing> {
+    let capacity = capacity.max(1);
+    let mut textures = Vec::with_capacity(capacity);
+    for _ in 0..capacity {
+        textures.push(create_staging_texture(device, width, height, format)?);
+    }
+    Ok(ReadbackRing {
+        textures,
+        free_slots: (0..capacity).rev().collect(),
+        pending: VecDeque::with_capacity(capacity),
+    })
+}
+
+fn make_pipeline_state(
+    device: &ID3D11Device,
+    pipeline: GpuReadbackPipeline,
+) -> Result<PipelineState> {
+    let ring = create_ring(
+        device,
+        pipeline.out_w,
+        pipeline.out_h,
+        pipeline.staging_format,
+        pipeline.ring_capacity,
+    )?;
+    Ok(PipelineState { pipeline, ring })
+}
+
+fn build_direct_staging_state(
+    device: &ID3D11Device,
+    src_w: u32,
+    src_h: u32,
+    src_format: DXGI_FORMAT,
+) -> Result<PipelineState> {
+    let pipeline = GpuReadbackPipeline {
+        src_w,
+        src_h,
+        src_format,
+        out_w: src_w,
+        out_h: src_h,
+        staging_format: src_format,
+        ring_capacity: 2,
+        mode: GpuReadbackMode::DirectStaging {
+            is_hdr_fp16: src_format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
+    };
+    make_pipeline_state(device, pipeline)
+}
+
 fn ensure_pipeline(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
-    cache: &mut Option<GpuReadbackPipeline>,
+    cache: &mut Option<PipelineState>,
     src_w: u32,
     src_h: u32,
     src_format: DXGI_FORMAT,
     fps: u32,
     max_width: u32,
-) -> Result<()> {
+) -> Result<bool> {
     if let Some(p) = cache.as_ref() {
+        let p = &p.pipeline;
         if p.src_w == src_w && p.src_h == src_h && p.src_format == src_format {
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -904,12 +1083,6 @@ fn ensure_pipeline(
                 }
             } else {
                 GpuReadbackMode::DirectStaging {
-                    staging_tex: create_staging_texture(
-                        device,
-                        src_w,
-                        src_h,
-                        DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    )?,
                     is_hdr_fp16: true,
                 }
             }
@@ -937,12 +1110,6 @@ fn ensure_pipeline(
                 }
             } else {
                 GpuReadbackMode::DirectStaging {
-                    staging_tex: create_staging_texture(
-                        device,
-                        src_w,
-                        src_h,
-                        DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    )?,
                     is_hdr_fp16: true,
                 }
             }
@@ -957,27 +1124,18 @@ fn ensure_pipeline(
             );
             match bgra_tex.and_then(|tex| {
                 let res = create_hdr_tonemap_resources(device, src_w, src_h, &tex)?;
-                let staging_tex =
-                    create_staging_texture(device, src_w, src_h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-                Ok((tex, res, staging_tex))
+                Ok((tex, res))
             }) {
-                Ok((bgra_tex, (tonemapper, hdr_input_tex, hdr_srv, bgra_rtv), staging_tex)) => {
+                Ok((bgra_tex, (tonemapper, hdr_input_tex, hdr_srv, bgra_rtv))) => {
                     GpuReadbackMode::HdrBgraStaging {
                         tonemapper,
                         hdr_input_tex,
                         hdr_srv,
-                        _bgra_tex: bgra_tex,
+                        bgra_tex,
                         bgra_rtv,
-                        staging_tex,
                     }
                 }
                 Err(_) => GpuReadbackMode::DirectStaging {
-                    staging_tex: create_staging_texture(
-                        device,
-                        src_w,
-                        src_h,
-                        DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    )?,
                     is_hdr_fp16: true,
                 },
             }
@@ -1010,45 +1168,59 @@ fn ensure_pipeline(
         ) {
             Ok(vp_bgra) => GpuReadbackMode::VideoProcessor(vp_bgra),
             Err(_) => GpuReadbackMode::DirectStaging {
-                staging_tex: create_staging_texture(
-                    device,
-                    src_w,
-                    src_h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                )?,
                 is_hdr_fp16: false,
             },
         }
     } else {
         GpuReadbackMode::DirectStaging {
-            staging_tex: create_staging_texture(
-                device,
-                src_w,
-                src_h,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-            )?,
             is_hdr_fp16: false,
         }
     };
 
-    let (actual_w, actual_h) = match &mode {
-        GpuReadbackMode::VideoProcessor(_) | GpuReadbackMode::HdrVideoProcessor { .. } => {
-            (out_w, out_h)
+    // 双缓冲（ring_capacity = 2）即可实现 GPU 读回与下帧采集异步重叠，同时把在途延迟上限压在 1 帧内。
+    let (actual_w, actual_h, staging_format, ring_capacity) = match &mode {
+        GpuReadbackMode::VideoProcessor(vp) => {
+            (out_w, out_h, pixel_format_to_dxgi(vp.out_format), 2)
         }
-        GpuReadbackMode::HdrBgraStaging { .. } | GpuReadbackMode::DirectStaging { .. } => {
-            (src_w, src_h)
+        GpuReadbackMode::HdrVideoProcessor { vp, .. } => {
+            (out_w, out_h, pixel_format_to_dxgi(vp.out_format), 2)
         }
+        GpuReadbackMode::HdrBgraStaging { .. } => {
+            (src_w, src_h, DXGI_FORMAT_B8G8R8A8_UNORM, 2)
+        }
+        GpuReadbackMode::DirectStaging { is_hdr_fp16 } => (
+            src_w,
+            src_h,
+            if *is_hdr_fp16 {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            },
+            2,
+        ),
     };
 
-    *cache = Some(GpuReadbackPipeline {
+    let pipeline = GpuReadbackPipeline {
         src_w,
         src_h,
         src_format,
         out_w: actual_w,
         out_h: actual_h,
+        staging_format,
+        ring_capacity,
         mode,
-    });
-    Ok(())
+    };
+    tracing::info!(
+        src_w,
+        src_h,
+        out_w = actual_w,
+        out_h = actual_h,
+        mode = pipeline.mode_name(),
+        ring_capacity,
+        "DXGI 采集管线已建立"
+    );
+    *cache = Some(make_pipeline_state(device, pipeline)?);
+    Ok(true)
 }
 
 fn copy_mapped_nv12(
@@ -1133,6 +1305,137 @@ fn advance_next_due(now: Instant, next_due: Option<Instant>, min_interval: Durat
     }
 }
 
+fn deliver_mailbox_frame(
+    mailbox: &Arc<(Mutex<DxgiMailbox>, Condvar)>,
+    cpu_bufs: &mut Vec<Vec<u8>>,
+    data: Vec<u8>,
+    width: u32,
+    height: u32,
+    pixel_format: PixelFormat,
+) {
+    let (lock, cvar) = &**mailbox;
+    if let Ok(mut guard) = lock.lock() {
+        let stale = guard.latest.take().map(|frame| frame.data);
+        guard.latest = Some(DxgiFrame {
+            width,
+            height,
+            data,
+            pixel_format,
+        });
+        if let Some(old) = stale {
+            if cpu_bufs.len() < 2 {
+                cpu_bufs.push(old);
+            }
+        }
+        guard.seq = guard.seq.wrapping_add(1);
+        cvar.notify_one();
+    }
+}
+
+/// 尝试收集 `pending[idx]` 的 GPU 读回结果，并直接回收比它更老的在途槽位。
+///
+/// 同一 D3D11 ImmediateContext 上的命令按 FIFO 顺序完成：若 `pending[idx]` 已就绪，
+/// 则 `0..idx` 的旧帧也必然已过期且会被 `mailbox` 覆盖，直接跳过 `Map`/`memcpy` 归还槽位。
+fn try_drain_at(
+    context: &ID3D11DeviceContext,
+    state: &mut PipelineState,
+    idx: usize,
+    mailbox: &Arc<(Mutex<DxgiMailbox>, Condvar)>,
+    cpu_bufs: &mut Vec<Vec<u8>>,
+    blocking: bool,
+) -> Result<bool> {
+    let Some(pending) = state.ring.pending.get(idx).copied() else {
+        return Ok(false);
+    };
+    let staging_tex = state.ring.textures[pending.slot].clone();
+    let staging_res: ID3D11Resource = staging_tex.cast().context("转换 staging 纹理失败")?;
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let flags = if blocking {
+        0
+    } else {
+        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+    };
+    let map_res = unsafe {
+        context.Map(
+            Some(&staging_res),
+            0,
+            D3D11_MAP_READ,
+            flags,
+            Some(&mut mapped),
+        )
+    };
+    if let Err(err) = map_res {
+        if !blocking && err.code() == DXGI_ERROR_WAS_STILL_DRAWING {
+            return Ok(false);
+        }
+        return Err(anyhow!("Map 读回 staging 纹理失败: {err:?}"));
+    }
+    if mapped.pData.is_null() {
+        unsafe {
+            context.Unmap(Some(&staging_res), 0);
+        }
+        return Err(anyhow!("Map 返回空数据指针"));
+    }
+
+    let mut cpu_buf = cpu_bufs.pop().unwrap_or_default();
+    let out_w = pending.width as usize;
+    let out_h = pending.height as usize;
+    let src_ptr = mapped.pData as *const u8;
+    let row_pitch = mapped.RowPitch as usize;
+    if pending.is_fp16 {
+        let total_mapped = row_pitch.saturating_mul(out_h);
+        let mapped_slice = unsafe { std::slice::from_raw_parts(src_ptr, total_mapped) };
+        crate::hdr::convert_fp16_frame_to_bgra(
+            mapped_slice,
+            row_pitch,
+            out_w,
+            out_h,
+            pending.inv_sdr_white,
+            &mut cpu_buf,
+        );
+    } else {
+        match pending.pixel_format {
+            PixelFormat::Nv12 => copy_mapped_nv12(src_ptr, row_pitch, out_w, out_h, &mut cpu_buf),
+            PixelFormat::Bgra | PixelFormat::Rgba => {
+                copy_mapped_bgra(src_ptr, row_pitch, out_w, out_h, &mut cpu_buf)
+            }
+        }
+    }
+    unsafe {
+        context.Unmap(Some(&staging_res), 0);
+    }
+
+    for _ in 0..=idx {
+        if let Some(done) = state.ring.pending.pop_front() {
+            state.ring.free_slots.push(done.slot);
+        }
+    }
+    deliver_mailbox_frame(
+        mailbox,
+        cpu_bufs,
+        cpu_buf,
+        pending.width,
+        pending.height,
+        pending.pixel_format,
+    );
+    Ok(true)
+}
+
+fn drain_ready_readbacks(
+    context: &ID3D11DeviceContext,
+    state: &mut PipelineState,
+    mailbox: &Arc<(Mutex<DxgiMailbox>, Condvar)>,
+    cpu_bufs: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    // 从最新在途帧倒序试探：若最新帧已就绪，直接跳过并回收旧帧，避免无效 CPU 拷贝。
+    for idx in (0..state.ring.pending.len()).rev() {
+        if try_drain_at(context, state, idx, mailbox, cpu_bufs, false)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn capture_loop(
     dev: SendDevice,
@@ -1148,17 +1451,47 @@ fn capture_loop(
     let device = dev.0;
     let context = ctx.0;
     let duplication = dup.0;
-    let mut pipeline: Option<GpuReadbackPipeline> = None;
+    let mut pipeline_state: Option<PipelineState> = None;
     let mut next_due: Option<Instant> = None;
-    let mut work_buf: Vec<u8> = Vec::new();
+    let mut cpu_bufs: Vec<Vec<u8>> = Vec::new();
     let mut sdr_white_scale = query_sdr_white_scale(&device_name);
     let mut last_sdr_white_refresh = Instant::now();
 
     while !stop_flag.load(Ordering::Acquire) {
+        if let Some(state) = pipeline_state.as_mut() {
+            if let Err(err) =
+                drain_ready_readbacks(&context, state, &mailbox, &mut cpu_bufs)
+            {
+                tracing::warn!(error = %err, "DXGI 异步读回失败，重启采集流");
+                break;
+            }
+            // 环形缓冲已满时在 Acquire 之前等待最老一帧完成，避免占着桌面帧阻塞 DWM 合成。
+            while state.ring.free_slots.is_empty() {
+                match try_drain_at(&context, state, 0, &mailbox, &mut cpu_bufs, true) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!("DXGI 阻塞读回未完成，重启采集流");
+                        return finish_capture(&mailbox);
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "DXGI 阻塞读回失败，重启采集流");
+                        return finish_capture(&mailbox);
+                    }
+                }
+            }
+        }
+
+        let has_pending = pipeline_state
+            .as_ref()
+            .is_some_and(|state| !state.ring.pending.is_empty());
+        // 有在途读回时缩短 Acquire 超时，以便及时轮询 GPU 完成事件而非阻塞等到下一个桌面更新。
+        let acquire_timeout_ms = if has_pending { 1 } else { 50 };
+
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
-        let acquire_res = unsafe { duplication.AcquireNextFrame(50, &mut frame_info, &mut resource) };
+        let acquire_res =
+            unsafe { duplication.AcquireNextFrame(acquire_timeout_ms, &mut frame_info, &mut resource) };
         if let Err(err) = acquire_res {
             unsafe {
                 let _ = duplication.ReleaseFrame();
@@ -1221,203 +1554,100 @@ fn capture_loop(
             last_sdr_white_refresh = Instant::now();
         }
 
-        if ensure_pipeline(
+        match ensure_pipeline(
             &device,
             &context,
-            &mut pipeline,
+            &mut pipeline_state,
             src_w,
             src_h,
             src_format,
             fps,
             max_width,
-        )
-        .is_err()
-        {
-            unsafe {
-                let _ = duplication.ReleaseFrame();
+        ) {
+            Ok(rebuilt) => {
+                if rebuilt {
+                    // 切换分辨率/像素格式时清理旧规格 CPU 缓冲，避免大尺寸 BGRA/FP16 缓冲长期常驻。
+                    cpu_bufs.clear();
+                }
             }
-            break;
+            Err(_) => {
+                unsafe {
+                    let _ = duplication.ReleaseFrame();
+                }
+                break;
+            }
         }
 
-        let Some(pipe) = pipeline.as_ref() else {
+        let Some(state) = pipeline_state.as_mut() else {
             unsafe {
                 let _ = duplication.ReleaseFrame();
             }
             break;
         };
-
-        let gpu_target_tex = match &pipe.mode {
-            GpuReadbackMode::VideoProcessor(vp) => &vp.input_tex,
-            GpuReadbackMode::HdrVideoProcessor { hdr_input_tex, .. }
-            | GpuReadbackMode::HdrBgraStaging { hdr_input_tex, .. } => hdr_input_tex,
-            GpuReadbackMode::DirectStaging { staging_tex, .. } => staging_tex,
-        };
-
-        let copy_in_ok = unsafe {
-            let dst_res: Result<ID3D11Resource, _> = gpu_target_tex.cast();
-            let src_res: Result<ID3D11Resource, _> = source_tex.cast();
-            if let (Ok(dst_r), Ok(src_r)) = (dst_res, src_res) {
-                context.CopyResource(Some(&dst_r), Some(&src_r));
-                true
-            } else {
-                false
+        let Some(slot) = state.ring.free_slots.pop() else {
+            unsafe {
+                let _ = duplication.ReleaseFrame();
             }
+            continue;
         };
-        // 立刻释放桌面帧，避免在后续 GPU Blt 与 CPU Map 期间阻塞 DWM 合成下一帧。
+        let staging_tex = state.ring.textures[slot].clone();
+
+        if !state
+            .pipeline
+            .copy_source_to_gpu(&context, &source_tex, &staging_tex)
+        {
+            state.ring.free_slots.push(slot);
+            // 立刻释放桌面帧，后续提交/读回不再占用 DXGI duplication 帧。
+            unsafe {
+                let _ = duplication.ReleaseFrame();
+            }
+            tracing::warn!("DXGI 源纹理拷贝失败，重启采集流");
+            break;
+        }
         unsafe {
             let _ = duplication.ReleaseFrame();
         }
-        if !copy_in_ok {
-            break;
-        }
 
         let inv_sdr_white = 1.0 / sdr_white_scale.max(1.0);
-        let (staging_tex, out_format, out_w, out_h, is_fp16_readback, gpu_ok) = match &pipe.mode {
-            GpuReadbackMode::VideoProcessor(vp) => {
-                let ok = vp.run_blt(&context);
-                (&vp.staging_tex, vp.out_format, pipe.out_w, pipe.out_h, false, ok)
-            }
-            GpuReadbackMode::HdrVideoProcessor {
-                tonemapper,
-                hdr_srv,
-                tonemap_rtv,
-                vp,
-                ..
-            } => {
-                let ok = tonemapper
-                    .render(
-                        &context,
-                        hdr_srv,
-                        tonemap_rtv,
-                        pipe.src_w,
-                        pipe.src_h,
-                        inv_sdr_white,
-                    )
-                    .is_ok()
-                    && vp.run_blt(&context);
-                (&vp.staging_tex, vp.out_format, pipe.out_w, pipe.out_h, false, ok)
-            }
-            GpuReadbackMode::HdrBgraStaging {
-                tonemapper,
-                hdr_srv,
-                _bgra_tex: bgra_tex,
-                bgra_rtv,
-                staging_tex,
-                ..
-            } => {
-                let rendered = tonemapper
-                    .render(
-                        &context,
-                        hdr_srv,
-                        bgra_rtv,
-                        pipe.src_w,
-                        pipe.src_h,
-                        inv_sdr_white,
-                    )
-                    .is_ok();
-                let ok = rendered
-                    && if let (Ok(dst_r), Ok(src_r)) = (
-                        staging_tex.cast::<ID3D11Resource>(),
-                        bgra_tex.cast::<ID3D11Resource>(),
-                    ) {
-                        unsafe {
-                            context.CopyResource(Some(&dst_r), Some(&src_r));
-                        }
-                        true
-                    } else {
-                        false
-                    };
-                (staging_tex, PixelFormat::Bgra, pipe.out_w, pipe.out_h, false, ok)
-            }
-            GpuReadbackMode::DirectStaging {
-                staging_tex,
-                is_hdr_fp16,
-            } => (
-                staging_tex,
-                PixelFormat::Bgra,
-                pipe.out_w,
-                pipe.out_h,
-                *is_hdr_fp16,
-                true,
-            ),
-        };
-
+        let gpu_ok =
+            state
+                .pipeline
+                .finish_gpu_readback(&context, &staging_tex, inv_sdr_white);
         if !gpu_ok {
-            // 若驱动运行时 VideoProcessorBlt / Tonemap 失败，下轮重构并回退到 DirectStaging 保持推流不断。
-            let fallback_fmt = src_format;
-            if let Ok(fallback) = create_staging_texture(&device, src_w, src_h, fallback_fmt) {
-                pipeline = Some(GpuReadbackPipeline {
-                    src_w,
-                    src_h,
-                    src_format,
-                    out_w: src_w,
-                    out_h: src_h,
-                    mode: GpuReadbackMode::DirectStaging {
-                        staging_tex: fallback,
-                        is_hdr_fp16: fallback_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    },
-                });
+            state.ring.free_slots.push(slot);
+            // 若驱动运行时 VideoProcessorBlt / Tonemap 失败，重构为 DirectStaging 保持推流不断。
+            match build_direct_staging_state(&device, src_w, src_h, src_format) {
+                Ok(fallback) => {
+                    tracing::warn!(
+                        src_w,
+                        src_h,
+                        "DXGI GPU 缩放/色调映射失败，回退 DirectStaging"
+                    );
+                    cpu_bufs.clear();
+                    pipeline_state = Some(fallback);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "DXGI 回退 DirectStaging 失败，重启采集流");
+                    break;
+                }
             }
             continue;
         }
 
-        let Ok(staging_res) = staging_tex.cast::<ID3D11Resource>() else {
-            break;
-        };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        let map_res =
-            unsafe { context.Map(Some(&staging_res), 0, D3D11_MAP_READ, 0, Some(&mut mapped)) };
-        if map_res.is_err() || mapped.pData.is_null() {
-            continue;
-        }
-
-        let src_ptr = mapped.pData as *const u8;
-        let row_pitch = mapped.RowPitch as usize;
-        if is_fp16_readback {
-            let total_mapped = row_pitch.saturating_mul(out_h as usize);
-            let mapped_slice = unsafe { std::slice::from_raw_parts(src_ptr, total_mapped) };
-            crate::hdr::convert_fp16_frame_to_bgra(
-                mapped_slice,
-                row_pitch,
-                out_w as usize,
-                out_h as usize,
-                inv_sdr_white,
-                &mut work_buf,
-            );
-        } else {
-            match out_format {
-                PixelFormat::Nv12 => {
-                    copy_mapped_nv12(src_ptr, row_pitch, out_w as usize, out_h as usize, &mut work_buf)
-                }
-                PixelFormat::Bgra | PixelFormat::Rgba => {
-                    copy_mapped_bgra(src_ptr, row_pitch, out_w as usize, out_h as usize, &mut work_buf)
-                }
-            }
-        }
+        // 立刻刷新 D3D11 命令队列：避免静止画面下 Map(DO_NOT_WAIT) 因命令滞留用户态缓冲而空转丢尾帧。
         unsafe {
-            context.Unmap(Some(&staging_res), 0);
+            context.Flush();
         }
-
+        let pending = state.pipeline.pending_readback(slot, inv_sdr_white);
+        state.ring.pending.push_back(pending);
         next_due = Some(advance_next_due(now, next_due, min_interval));
-        let (lock, cvar) = &*mailbox;
-        if let Ok(mut guard) = lock.lock() {
-            let prev = guard.latest.take().map(|f| f.data);
-            let delivered = std::mem::replace(
-                &mut work_buf,
-                prev.unwrap_or_else(|| guard.spare.split_off(0)),
-            );
-            guard.latest = Some(DxgiFrame {
-                width: out_w,
-                height: out_h,
-                data: delivered,
-                pixel_format: out_format,
-            });
-            guard.seq = guard.seq.wrapping_add(1);
-            cvar.notify_one();
-        }
     }
 
-    let (lock, cvar) = &*mailbox;
+    finish_capture(&mailbox);
+}
+
+fn finish_capture(mailbox: &Arc<(Mutex<DxgiMailbox>, Condvar)>) {
+    let (lock, cvar) = &**mailbox;
     if let Ok(mut guard) = lock.lock() {
         guard.closed = true;
         cvar.notify_all();

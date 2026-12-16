@@ -5,24 +5,11 @@
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 #[cfg(target_os = "macos")]
-use tauri::Emitter;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{Emitter, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewWindow};
 
-pub const PERMISSIONS_WINDOW_LABEL: &str = "permissions";
 pub const HELPER_WINDOW_LABEL: &str = "permission-helper";
-pub const SETTINGS_WINDOW_LABEL: &str = "settings";
-pub const TRANSFERS_WINDOW_LABEL: &str = "transfers";
-
-const PERMISSIONS_WIDTH: f64 = 520.0;
-const PERMISSIONS_HEIGHT: f64 = 492.0;
-
-const SETTINGS_WIDTH: f64 = 596.0;
-const SETTINGS_HEIGHT: f64 = 656.0;
-
-const TRANSFERS_WIDTH: f64 = 520.0;
-const TRANSFERS_HEIGHT: f64 = 540.0;
 
 #[cfg(target_os = "macos")]
 const HELPER_WIDTH: f64 = 472.0;
@@ -30,7 +17,6 @@ const HELPER_WIDTH: f64 = 472.0;
 const HELPER_HEIGHT: f64 = 152.0;
 
 static HELPER_MANUALLY_MOVED: AtomicBool = AtomicBool::new(false);
-static WINDOW_OPEN_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MacosPermissionsStatus {
@@ -168,116 +154,9 @@ pub fn query_macos_permissions() -> MacosPermissionsStatus {
     }
 }
 
-/// 关闭所有辅助窗口（主窗口关闭时调用）。
+/// 关闭辅助浮窗（主窗口关闭时调用）。
 pub fn close_aux_windows(app: &AppHandle) {
-    for label in [
-        PERMISSIONS_WINDOW_LABEL,
-        HELPER_WINDOW_LABEL,
-        SETTINGS_WINDOW_LABEL,
-        TRANSFERS_WINDOW_LABEL,
-    ] {
-        if let Some(win) = app.get_webview_window(label) {
-            let _ = win.destroy();
-        }
-    }
-}
-
-fn open_system_aux_window(
-    app: &AppHandle,
-    label: &str,
-    url: &str,
-    title: &str,
-    width: f64,
-    height: f64,
-    min_width: f64,
-    min_height: f64,
-    resizable: bool,
-) -> Result<(), String> {
-    let _guard = WINDOW_OPEN_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-    if let Some(win) = app.get_webview_window(label) {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-        return Ok(());
-    }
-
-    #[allow(unused_mut)]
-    let mut builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(url.into()))
-        .title(title)
-        .inner_size(width, height)
-        .min_inner_size(min_width, min_height)
-        .resizable(resizable)
-        .decorations(false)
-        .disable_drag_drop_handler()
-        .accept_first_mouse(true)
-        .center()
-        .visible(true);
-
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder.transparent(true);
-    }
-
-    let win = builder
-        .build()
-        .map_err(|err| format!("创建{title}窗口失败：{err}"))?;
-    #[cfg(windows)]
-    {
-        let win_clone = win.clone();
-        let _ = app.run_on_main_thread(move || {
-            crate::apply_windows_rounded_corners(&win_clone);
-        });
-    }
-    let _ = win.set_focus();
-    Ok(())
-}
-
-/// 打开或聚焦独立的 macOS 权限管理窗口。
-pub fn open_permissions_window(app: &AppHandle) -> Result<(), String> {
-    open_system_aux_window(
-        app,
-        PERMISSIONS_WINDOW_LABEL,
-        "permissions.html",
-        "系统权限管理",
-        PERMISSIONS_WIDTH,
-        PERMISSIONS_HEIGHT,
-        PERMISSIONS_WIDTH,
-        420.0,
-        false,
-    )
-}
-
-/// 打开或聚焦独立的设置窗口（与系统权限管理窗口保持一致的系统样式）。
-pub fn open_settings_window(app: &AppHandle) -> Result<(), String> {
-    open_system_aux_window(
-        app,
-        SETTINGS_WINDOW_LABEL,
-        "settings.html",
-        "被控端设置",
-        SETTINGS_WIDTH,
-        SETTINGS_HEIGHT,
-        520.0,
-        500.0,
-        true,
-    )
-}
-
-/// 打开或聚焦独立的文件传输窗口（与系统权限管理窗口保持一致的系统样式）。
-pub fn open_transfers_window(app: &AppHandle) -> Result<(), String> {
-    open_system_aux_window(
-        app,
-        TRANSFERS_WINDOW_LABEL,
-        "transfers.html",
-        "文件传输列表",
-        TRANSFERS_WIDTH,
-        TRANSFERS_HEIGHT,
-        440.0,
-        380.0,
-        true,
-    )
+    close_permission_drag_helper(app);
 }
 
 /// 在系统设置窗口下方弹出可拖动浮窗，方便将 NearDesk.app 直接拖入系统设置列表。

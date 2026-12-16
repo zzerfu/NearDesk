@@ -303,51 +303,6 @@ pub async fn reset_macos_permissions(
 }
 
 #[tauri::command]
-pub async fn open_permissions_window(app: AppHandle) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || macos_helper::open_permissions_window(&app))
-        .await
-        .map_err(|err| format!("打开系统权限管理窗口任务失败：{err}"))?
-}
-
-#[tauri::command]
-pub async fn open_settings_window(app: AppHandle) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || macos_helper::open_settings_window(&app))
-        .await
-        .map_err(|err| format!("打开设置窗口任务失败：{err}"))?
-}
-
-#[tauri::command]
-pub async fn open_transfers_window(app: AppHandle) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || macos_helper::open_transfers_window(&app))
-        .await
-        .map_err(|err| format!("打开文件传输窗口任务失败：{err}"))?
-}
-
-#[tauri::command]
-pub fn broadcast_settings_saved(app: AppHandle, settings: Settings) {
-    let _ = app.emit("neardesk-settings-saved", settings);
-}
-
-#[tauri::command]
-pub fn broadcast_transfers_event(
-    app: AppHandle,
-    event_name: String,
-    payload: serde_json::Value,
-) -> Result<(), String> {
-    match event_name.as_str() {
-        "neardesk-transfers-request-sync"
-        | "neardesk-transfers-sync"
-        | "neardesk-transfers-window-batches"
-        | "neardesk-transfers-cancel-main"
-        | "neardesk-transfers-clear-texts" => {
-            let _ = app.emit(&event_name, payload);
-            Ok(())
-        }
-        _ => Err(format!("不支持的跨窗口事件：{event_name}")),
-    }
-}
-
-#[tauri::command]
 pub async fn show_permission_drag_helper(
     app: AppHandle,
     kind: Option<String>,

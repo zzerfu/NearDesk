@@ -15,7 +15,6 @@ import {
   type Settings,
   type ThemePreference,
   broadcastTheme,
-  broadcastTransfersEvent,
   defaultSettings,
   disconnectHostClient,
   getAppInfo,
@@ -30,13 +29,7 @@ import {
   onRelativeMouseDelta,
   onRelativeMouseState,
   onSessionEvent,
-  onSettingsSaved,
-  onThemeBroadcast,
-  onTransfersEvent,
-  openPermissionsWindow,
   openReceiveDir,
-  openSettingsWindow,
-  openTransfersWindow,
   scanPeers,
   setRelativeMouseMode,
   startHost,
@@ -48,7 +41,9 @@ import {
   viewerFileReset,
 } from "./api";
 import { PcmAudioPlayer } from "./audio";
-import { parseThemePreference } from "./theme-sync";
+import { createPermissionsPanel, type PermissionsPanelController } from "./permissions-panel";
+import { createSettingsPanel, type SettingsPanelController } from "./settings-panel";
+import { createTransfersPanel, type TransfersPanelController } from "./transfers-panel";
 import { bindReliableWindowDrag } from "./window-drag";
 import {
   QUALITY_PRESETS,
@@ -109,6 +104,9 @@ const dom = {
   inputToken: el<HTMLInputElement>("inputToken"),
   btnConnect: el<HTMLButtonElement>("btnConnect"),
   welcome: el<HTMLDivElement>("welcome"),
+  transfersView: el<HTMLElement>("transfersView"),
+  permissionsView: el<HTMLElement>("permissionsView"),
+  settingsView: el<HTMLElement>("settingsView"),
   viewer: el<HTMLDivElement>("viewer"),
   canvas: el<HTMLCanvasElement>("screen"),
   hudPeer: el<HTMLSpanElement>("hudPeer"),
@@ -174,12 +172,30 @@ let nativeSystemTheme: "light" | "dark" | null = null;
 let previewThemePref: ThemePreference | null = null;
 let receivedTexts: string[] = [];
 let resizeKeyframeTimer: number | null = null;
+type WorkspaceView = "welcome" | "transfers" | "permissions" | "settings" | "viewer";
+
+const WORKSPACE_VIEW_ORDER: Record<WorkspaceView, number> = {
+  welcome: 0,
+  viewer: 0,
+  transfers: 1,
+  permissions: 2,
+  settings: 3,
+};
+
+const VIEW_ANIMATION_MS = 270;
+
+let activeWorkspaceView: WorkspaceView = "welcome";
+let isViewingSession = false;
+const viewCleanupTimers = new Map<WorkspaceView, number>();
+let settingsPanel: SettingsPanelController | null = null;
+let transfersPanel: TransfersPanelController | null = null;
+let permissionsPanel: PermissionsPanelController | null = null;
+
 let viewerSender: FileSendQueue | null = null;
 let viewerSendBatches: TransferBatchItem[] = [];
 const viewerReceiveItems = new Map<number, TransferBatchItem>();
 let hostSender: FileSendQueue | null = null;
 let hostSendBatches: TransferBatchItem[] = [];
-let transferWindowSendBatches: TransferBatchItem[] = [];
 const hostReceiveItems = new Map<number, TransferBatchItem>();
 let viewerDragDepth = 0;
 const PLAYER_BAR_INITIAL_HIDE_MS = 2400;
@@ -251,6 +267,7 @@ function syncMacPermissionsState(status: MacosPermissionsStatus): void {
   appInfo.screen_capture_granted = status.screen_recording;
   appInfo.accessibility_granted = status.accessibility;
   renderMacPermissionsButton();
+  permissionsPanel?.applyStatus(status);
 }
 
 async function refreshMacPermissions(): Promise<void> {
@@ -303,6 +320,7 @@ function renderHost(): void {
   const showHostSend = Boolean(isTauri && running && snapshot?.connected);
   dom.btnHostDisconnect.classList.toggle("hidden", !showHostSend);
   dom.btnHostDisconnect.disabled = hostDisconnecting;
+  transfersPanel?.render();
 }
 
 function renderPeers(): void {
@@ -405,7 +423,6 @@ function pushReceivedText(text: string): void {
     receivedTexts.length = 20;
   }
   renderHostTransfers();
-  syncTransfersWindow();
 }
 
 function renderTransferList(
@@ -541,32 +558,182 @@ function expandPlayerBar(autoHideAfterMs?: number): void {
   }
 }
 
-function syncTransfersWindow(): void {
-  if (!isTauri) return;
-  void broadcastTransfersEvent("neardesk-transfers-sync", {
-    connected: Boolean(snapshot?.connected),
-    client: snapshot?.client ?? null,
-    sendBatches: hostSendBatches,
-    receiveItems: Array.from(hostReceiveItems.values()),
-    receivedTexts,
-  }).catch(() => undefined);
+function getWorkspaceViewElement(view: WorkspaceView): HTMLElement {
+  switch (view) {
+    case "welcome":
+      return dom.welcome;
+    case "transfers":
+      return dom.transfersView;
+    case "permissions":
+      return dom.permissionsView;
+    case "settings":
+      return dom.settingsView;
+    case "viewer":
+      return dom.viewer;
+  }
+}
+
+function isViewerActive(): boolean {
+  return isViewingSession && activeWorkspaceView === "viewer";
+}
+
+function baseWorkspaceView(): "welcome" | "viewer" {
+  return isViewingSession ? "viewer" : "welcome";
+}
+
+function clearViewAnimationClasses(node: HTMLElement): void {
+  node.classList.remove(
+    "anim-in-forward",
+    "anim-out-forward",
+    "anim-in-back",
+    "anim-out-back",
+    "is-leaving",
+  );
+}
+
+function cancelViewCleanupTimer(view: WorkspaceView): void {
+  const timer = viewCleanupTimers.get(view);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    viewCleanupTimers.delete(view);
+  }
+}
+
+function updateBackButtonLabels(): void {
+  const label = isViewingSession ? "返回远程画面" : "返回设备列表";
+  for (const node of document.querySelectorAll<HTMLElement>("[data-back-label]")) {
+    node.textContent = label;
+  }
+}
+
+function updateNavActiveStates(): void {
+  dom.btnHostTransfers.classList.toggle("is-active", activeWorkspaceView === "transfers");
+  dom.btnMacPermissions.classList.toggle("is-active", activeWorkspaceView === "permissions");
+  dom.btnSettings.classList.toggle("is-active", activeWorkspaceView === "settings");
+}
+
+function switchWorkspaceView(next: WorkspaceView, animate = true): void {
+  const prev = activeWorkspaceView;
+  if (next === prev) return;
+
+  if (prev === "settings") {
+    settingsPanel?.onLeave();
+  } else if (prev === "permissions") {
+    permissionsPanel?.onLeave();
+  } else if (prev === "viewer") {
+    exitRelativeMouse(true);
+    activeButtons = 0;
+    remoteKeysDown.clear();
+    stream?.releaseModifiers();
+    dom.textPopover.classList.add("hidden");
+    dom.btnTextToggle.classList.remove("active");
+    dom.filePopover.classList.add("hidden");
+    dom.btnFileToggle.classList.remove("active");
+  }
+
+  const prevEl = getWorkspaceViewElement(prev);
+  const nextEl = getWorkspaceViewElement(next);
+  const allViews: WorkspaceView[] = ["welcome", "transfers", "permissions", "settings", "viewer"];
+
+  for (const view of allViews) {
+    if (view !== prev && view !== next) {
+      cancelViewCleanupTimer(view);
+      const otherEl = getWorkspaceViewElement(view);
+      clearViewAnimationClasses(otherEl);
+      otherEl.classList.remove("is-active");
+      otherEl.classList.add("hidden");
+    }
+  }
+
+  cancelViewCleanupTimer(prev);
+  cancelViewCleanupTimer(next);
+  clearViewAnimationClasses(prevEl);
+  clearViewAnimationClasses(nextEl);
+
+  const forward =
+    WORKSPACE_VIEW_ORDER[next] !== WORKSPACE_VIEW_ORDER[prev]
+      ? WORKSPACE_VIEW_ORDER[next] > WORKSPACE_VIEW_ORDER[prev]
+      : next === "viewer";
+
+  if (!animate) {
+    prevEl.classList.remove("is-active");
+    prevEl.classList.add("hidden");
+    nextEl.classList.remove("hidden");
+    nextEl.classList.add("is-active");
+  } else {
+    prevEl.classList.remove("is-active", "hidden");
+    prevEl.classList.add("is-leaving", forward ? "anim-out-forward" : "anim-out-back");
+
+    nextEl.classList.remove("hidden", "is-leaving");
+    // 强制重排以支持快速连续切换时重新触发 CSS 动画。
+    void nextEl.offsetWidth;
+    nextEl.classList.add("is-active", forward ? "anim-in-forward" : "anim-in-back");
+
+    viewCleanupTimers.set(
+      prev,
+      window.setTimeout(() => {
+        viewCleanupTimers.delete(prev);
+        clearViewAnimationClasses(prevEl);
+        if (activeWorkspaceView !== prev) {
+          prevEl.classList.add("hidden");
+        }
+      }, VIEW_ANIMATION_MS),
+    );
+
+    viewCleanupTimers.set(
+      next,
+      window.setTimeout(() => {
+        viewCleanupTimers.delete(next);
+        clearViewAnimationClasses(nextEl);
+      }, VIEW_ANIMATION_MS),
+    );
+  }
+
+  activeWorkspaceView = next;
+  updateNavActiveStates();
+  updateBackButtonLabels();
+
+  if (next === "settings") {
+    void settingsPanel?.onEnter();
+  } else if (next === "transfers") {
+    transfersPanel?.render();
+  } else if (next === "permissions") {
+    permissionsPanel?.onEnter();
+  } else if (next === "viewer") {
+    const rect = dom.canvas.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      canvasRectW = rect.width;
+      canvasRectH = rect.height;
+    }
+    canvasLayout.dirty = true;
+    stream?.requestKeyframe();
+    dom.canvas.focus();
+  }
+}
+
+function toggleWorkspaceSubpage(target: "transfers" | "permissions" | "settings"): void {
+  if (activeWorkspaceView === target) {
+    switchWorkspaceView(baseWorkspaceView(), true);
+  } else {
+    switchWorkspaceView(target, true);
+  }
 }
 
 function renderHostTransfers(): void {
-  const allSends = [...transferWindowSendBatches, ...hostSendBatches];
   const receiveList = Array.from(hostReceiveItems.values());
-  const totalCount = allSends.length + receiveList.length + receivedTexts.length;
+  const totalCount = hostSendBatches.length + receiveList.length + receivedTexts.length;
   const hasActive =
-    allSends.some((item) => item.status === "active") ||
+    hostSendBatches.some((item) => item.status === "active") ||
     receiveList.some((item) => item.status === "active");
   dom.hostTransferBadge.textContent = String(totalCount);
   dom.hostTransferBadge.classList.toggle("hidden", totalCount === 0);
   dom.hostTransferActiveDot.classList.toggle("hidden", !hasActive);
+  transfersPanel?.render();
 }
 
 function createHostSender(): FileSendQueue {
   return new FileSendQueue(
-    200000,
+    2,
     {
       sendOffer: async (transferId, path, size, isDir) => {
         await hostSendFileControl({
@@ -588,7 +755,6 @@ function createHostSender(): FileSendQueue {
     (batches) => {
       hostSendBatches = batches;
       renderHostTransfers();
-      syncTransfersWindow();
     },
   );
 }
@@ -624,10 +790,11 @@ function sendEntriesFromHost(entries: TransferEntry[]): void {
 }
 
 function enterViewer(peerName: string): void {
+  isViewingSession = true;
   dom.app.classList.add("is-viewing");
   setWindowFullscreenUi(false);
-  dom.welcome.classList.add("hidden");
-  dom.viewer.classList.remove("hidden");
+  updateBackButtonLabels();
+  switchWorkspaceView("viewer", true);
   dom.textPopover.classList.add("hidden");
   dom.btnTextToggle.classList.remove("active");
   dom.filePopover.classList.add("hidden");
@@ -702,8 +869,8 @@ function leaveViewer(): void {
   viewerReceiveItems.clear();
   renderViewerTransfers();
   void viewerFileReset();
+  isViewingSession = false;
   dom.app.classList.remove("is-viewing");
-  dom.viewer.classList.add("hidden");
   dom.hudReadonly.classList.add("hidden");
   dom.hudSwap.classList.add("hidden");
   dom.viewerDisplay.classList.add("hidden");
@@ -719,7 +886,10 @@ function leaveViewer(): void {
   playerDockHovered = false;
   playerVolumeDragging = false;
   setPlayerBarExpanded(false);
-  dom.welcome.classList.remove("hidden");
+  updateBackButtonLabels();
+  if (activeWorkspaceView === "viewer") {
+    switchWorkspaceView("welcome", true);
+  }
   hideOverlay();
   canvasLayout.srcW = 0;
   canvasLayout.srcH = 0;
@@ -1067,7 +1237,7 @@ function flushRenderFrame(): void {
   const frame = pendingRenderFrame;
   pendingRenderFrame = null;
   if (!frame) return;
-  if (dom.viewer.classList.contains("hidden")) {
+  if (!isViewerActive()) {
     frame.source.close();
     return;
   }
@@ -1262,7 +1432,7 @@ function enqueueRelativeMove(dx: number, dy: number): void {
 }
 
 async function lockRelativePointer(silent: boolean): Promise<void> {
-  if (!stream || dom.viewer.classList.contains("hidden")) return;
+  if (!stream || !isViewerActive()) return;
   if (relativeMouseActive) return;
   const rect = dom.canvas.getBoundingClientRect();
   const anchorX = rect.left + rect.width * 0.5;
@@ -1333,7 +1503,7 @@ function unlockRelativePointer(): void {
 function handleRemoteCursorState(visible: boolean): void {
   const prev = remoteCursorVisible;
   remoteCursorVisible = visible;
-  if (!gameMouseEnabled || !stream || dom.viewer.classList.contains("hidden")) return;
+  if (!gameMouseEnabled || !stream || !isViewerActive()) return;
   if (visible) {
     pendingAutoLockOnClick = false;
     // 游戏从隐藏光标切回显示光标（如打开设置/背包/地图）：自动解除锁定让本地指针出现。
@@ -1378,7 +1548,7 @@ function closeTextPopover(focusCanvas = true): void {
   dom.textPopover.classList.add("hidden");
   dom.btnTextToggle.classList.remove("active");
   schedulePlayerBarCollapse();
-  if (focusCanvas && stream && !dom.viewer.classList.contains("hidden")) {
+  if (focusCanvas && stream && isViewerActive()) {
     dom.canvas.focus();
   }
 }
@@ -1455,7 +1625,7 @@ function bindInputHandlers(): void {
   document.addEventListener("pointerlockchange", () => {
     if (nativeRelativeMouse) return;
     const locked = document.pointerLockElement === canvas;
-    if (locked && stream && !dom.viewer.classList.contains("hidden")) {
+    if (locked && stream && isViewerActive()) {
       const firstEnable = !gameMouseEnabled;
       gameMouseEnabled = true;
       setRelativeMouseUi(true);
@@ -1552,7 +1722,19 @@ function bindInputHandlers(): void {
   window.addEventListener(
     "keydown",
     (event) => {
-      if (!stream || dom.viewer.classList.contains("hidden")) return;
+      if (!stream || !isViewerActive()) {
+        if (
+          event.key === "Escape" &&
+          !event.isComposing &&
+          event.keyCode !== 229 &&
+          activeWorkspaceView !== "welcome" &&
+          activeWorkspaceView !== "viewer"
+        ) {
+          event.preventDefault();
+          switchWorkspaceView(baseWorkspaceView(), true);
+        }
+        return;
+      }
       // 过滤输入法组合态按键，避免中文输入法敲拼音时漏发原始字母。
       if (event.isComposing || event.key === "Process" || event.keyCode === 229) return;
       if (isLocalKeyboardTarget(event)) {
@@ -1597,7 +1779,7 @@ function bindInputHandlers(): void {
   window.addEventListener(
     "keyup",
     (event) => {
-      if (!stream || dom.viewer.classList.contains("hidden")) return;
+      if (!stream || !isViewerActive()) return;
       const keyId = event.code || event.key;
       if (!remoteKeysDown.has(keyId)) return;
       remoteKeysDown.delete(keyId);
@@ -1878,11 +2060,11 @@ function applyTheme(pref: ThemePreference, persistCache = true, emitBroadcast = 
   }
 }
 
-async function applySavedSettingsFromWindow(next: Settings): Promise<void> {
+async function applySavedSettings(next: Settings): Promise<void> {
   const wasRunning = snapshot?.running ?? false;
   settings = { ...defaultSettings, ...next };
   previewThemePref = null;
-  applyTheme(settings.theme, true, false);
+  applyTheme(settings.theme, true, true);
   renderHost();
   if (wasRunning) {
     try {
@@ -2001,7 +2183,7 @@ async function bootstrap(): Promise<void> {
       dom.inputText.focus();
     } else {
       schedulePlayerBarCollapse();
-      if (stream && !dom.viewer.classList.contains("hidden")) {
+      if (stream && isViewerActive()) {
         dom.canvas.focus();
       }
     }
@@ -2072,9 +2254,7 @@ async function bootstrap(): Promise<void> {
 
   dom.btnHostDisconnect.addEventListener("click", () => void disconnectCurrentHostClient());
   dom.btnHostTransfers.addEventListener("click", () => {
-    void openTransfersWindow()
-      .then(() => syncTransfersWindow())
-      .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
+    toggleWorkspaceSubpage("transfers");
   });
   dom.btnHostTransfers.addEventListener("dragover", (event) => {
     if (!snapshot?.connected || !isFileDrag(event)) return;
@@ -2092,7 +2272,7 @@ async function bootstrap(): Promise<void> {
       .then((entries) => {
         sendEntriesFromHost(entries);
         if (entries.length > 0) {
-          void openTransfersWindow().then(() => syncTransfersWindow());
+          switchWorkspaceView("transfers", true);
         }
       })
       .catch((err) => toast(err instanceof Error ? err.message : String(err), "error"));
@@ -2112,13 +2292,13 @@ async function bootstrap(): Promise<void> {
       canvasRectH = 0;
     }
     canvasLayout.dirty = true;
-    if (!stream || dom.viewer.classList.contains("hidden")) return;
+    if (!stream || !isViewerActive()) return;
     if (resizeKeyframeTimer !== null) {
       window.clearTimeout(resizeKeyframeTimer);
     }
     resizeKeyframeTimer = window.setTimeout(() => {
       resizeKeyframeTimer = null;
-      if (stream && !dom.viewer.classList.contains("hidden")) {
+      if (stream && isViewerActive()) {
         stream.requestKeyframe();
       }
     }, 120);
@@ -2145,9 +2325,7 @@ async function bootstrap(): Promise<void> {
   });
   dom.toggleHost.addEventListener("change", () => void toggleHost(dom.toggleHost.checked));
   dom.btnSettings.addEventListener("click", () => {
-    void openSettingsWindow().catch((err) =>
-      toast(err instanceof Error ? err.message : String(err), "error"),
-    );
+    toggleWorkspaceSubpage("settings");
   });
   systemColorScheme.addEventListener("change", () => {
     nativeSystemTheme = null;
@@ -2156,38 +2334,62 @@ async function bootstrap(): Promise<void> {
     }
   });
   dom.btnMacPermissions.addEventListener("click", () => {
-    void openPermissionsWindow().catch((err) =>
-      toast(err instanceof Error ? err.message : String(err), "error"),
-    );
+    toggleWorkspaceSubpage("permissions");
   });
+  for (const backBtn of document.querySelectorAll<HTMLButtonElement>("[data-page-back]")) {
+    backBtn.addEventListener("click", () => {
+      switchWorkspaceView(baseWorkspaceView(), true);
+    });
+  }
+
+  settingsPanel = createSettingsPanel({
+    getAppInfo: () => appInfo,
+    getSettings: () => settings,
+    onPreviewTheme: (pref) => {
+      previewThemePref = pref;
+      applyTheme(pref, false, true);
+    },
+    onRestoreTheme: () => {
+      previewThemePref = null;
+      applyTheme(settings.theme, false, true);
+    },
+    onSaved: async (next) => {
+      await applySavedSettings(next);
+    },
+    onClose: () => {
+      switchWorkspaceView(baseWorkspaceView(), true);
+    },
+    toast,
+  });
+
+  transfersPanel = createTransfersPanel({
+    getAppInfo: () => appInfo,
+    getSettings: () => settings,
+    getSnapshot: () => snapshot,
+    getSendBatches: () => hostSendBatches,
+    getReceiveItems: () => hostReceiveItems,
+    getReceivedTexts: () => receivedTexts,
+    onSendEntries: (entries) => sendEntriesFromHost(entries),
+    onCancelSendBatch: (batchId) => hostSender?.cancelBatch(batchId),
+    onClearReceivedTexts: () => {
+      receivedTexts = [];
+      renderHostTransfers();
+    },
+    toast,
+  });
+
+  permissionsPanel = createPermissionsPanel({
+    onStatusChanged: (status) => {
+      syncMacPermissionsState(status);
+    },
+    toast,
+  });
+
   window.addEventListener("focus", () => {
     void refreshMacPermissions();
   });
   void onMacosPermissionsChanged((status) => {
     syncMacPermissionsState(status);
-  });
-  void onThemeBroadcast((nextTheme) => {
-    previewThemePref = parseThemePreference(nextTheme);
-    applyTheme(previewThemePref, false, false);
-  });
-  void onSettingsSaved((next) => {
-    void applySavedSettingsFromWindow(next);
-  });
-  void onTransfersEvent<null>("neardesk-transfers-request-sync", () => {
-    syncTransfersWindow();
-  });
-  void onTransfersEvent<TransferBatchItem[]>("neardesk-transfers-window-batches", (batches) => {
-    transferWindowSendBatches = Array.isArray(batches) ? batches : [];
-    renderHostTransfers();
-  });
-  void onTransfersEvent<number>("neardesk-transfers-cancel-main", (batchId) => {
-    if (typeof batchId === "number") {
-      hostSender?.cancelBatch(batchId);
-    }
-  });
-  void onTransfersEvent<null>("neardesk-transfers-clear-texts", () => {
-    receivedTexts = [];
-    renderHostTransfers();
   });
 
   try {
@@ -2249,10 +2451,8 @@ async function bootstrap(): Promise<void> {
         hostSender?.reset();
         hostSender = createHostSender();
         hostSendBatches = [];
-        transferWindowSendBatches = [];
         hostReceiveItems.clear();
         renderHostTransfers();
-        syncTransfersWindow();
         renderHost();
         toast(`${event.peer} 已连接到本机`);
         break;

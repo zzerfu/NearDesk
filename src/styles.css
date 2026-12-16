@@ -443,6 +443,20 @@ html.platform-macos.is-tauri .app.is-fullscreen {
   transform: scale(0.94);
 }
 
+.icon-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.icon-btn.is-active svg {
+  transform: rotate(45deg);
+}
+
+.icon-btn svg {
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 /* ----------------------------------------------------------- 工作区布局 */
 
 .workbench {
@@ -688,9 +702,33 @@ html.platform-macos.is-tauri .app.is-fullscreen {
   transform: scale(0.99);
 }
 
+.rail-transfer-btn.is-active,
+.rail-action-btn.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.rail-transfer-btn.is-active .btn-icon,
+.rail-action-btn.is-active .btn-icon,
+.rail-transfer-btn.is-active .chevron-icon,
+.rail-action-btn.is-active .chevron-icon {
+  color: var(--accent);
+}
+
+.rail-transfer-btn.is-active .chevron-icon,
+.rail-action-btn.is-active .chevron-icon {
+  transform: translateX(2px);
+}
+
 .rail-action-btn.perm-entry.needs-attention {
   border-color: var(--warn-border);
   background: var(--warn-bg);
+}
+
+.rail-action-btn.perm-entry.needs-attention.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
 }
 
 .rail-action-btn.perm-entry.needs-attention:hover {
@@ -723,6 +761,7 @@ html.platform-macos.is-tauri .app.is-fullscreen {
   height: 13px;
   color: var(--muted);
   flex: none;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), color 0.16s ease;
 }
 
 .perm-entry-badge {
@@ -1111,13 +1150,221 @@ select:not(.player-select):focus {
   min-width: 0;
   min-height: 0;
   background: transparent;
+  overflow: hidden;
+}
+
+.workspace-view {
+  position: absolute;
+  inset: 0;
+  min-width: 0;
+  min-height: 0;
+  will-change: transform, opacity;
+}
+
+.workspace-view.is-active {
+  z-index: 2;
+  pointer-events: auto;
+}
+
+.workspace-view.is-leaving {
+  z-index: 1;
+  pointer-events: none;
+}
+
+.workspace-view.anim-in-forward {
+  animation: ndViewInForward 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.workspace-view.anim-out-forward {
+  animation: ndViewOutForward 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.workspace-view.anim-in-back {
+  animation: ndViewInBack 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.workspace-view.anim-out-back {
+  animation: ndViewOutBack 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ndViewInForward {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ndViewOutForward {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(-16px, 0, 0) scale(0.99);
+  }
+}
+
+@keyframes ndViewInBack {
+  from {
+    opacity: 0;
+    transform: translate3d(-18px, 0, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes ndViewOutBack {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(22px, 0, 0) scale(0.99);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-view.anim-in-forward,
+  .workspace-view.anim-out-forward,
+  .workspace-view.anim-in-back,
+  .workspace-view.anim-out-back {
+    animation-duration: 0.01ms !important;
+  }
+}
+
+.workspace-page {
+  display: flex;
+  flex-direction: column;
+  background: transparent;
+}
+
+.page-form {
+  flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
 
-.lobby {
+.page-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 20px 30px 14px;
+}
+
+.page-head-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.page-head-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.page-back-btn {
+  padding: 5px 10px 5px 7px;
+  border-radius: var(--radius-pill);
+  color: var(--text-secondary);
+}
+
+.page-back-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.page-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.page-title h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.page-body {
   flex: 1;
   min-height: 0;
+  overflow-y: auto;
+  padding: 4px 30px 24px;
+}
+
+.page-content {
+  width: 100%;
+  max-width: 780px;
+}
+
+.settings-content {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+}
+
+.settings-content .settings-group {
+  background: var(--surface);
+  box-shadow: var(--inner-highlight), var(--shadow-card);
+}
+
+.settings-content .slider-field {
+  background: var(--input-bg);
+}
+
+.perm-content {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.transfers-page-body {
+  display: flex;
+  flex-direction: column;
+  transition: background 0.16s ease;
+}
+
+.transfers-page-body.drag-over {
+  background: var(--accent-soft);
+}
+
+.transfers-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.page-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 30px;
+  background: var(--chrome);
+  border-top: 1px solid var(--line);
+}
+
+.lobby {
   display: flex;
   flex-direction: column;
   padding: 26px 30px;
@@ -1230,9 +1477,6 @@ select:not(.player-select):focus {
 /* ----------------------------------------------------------- 远程画面 */
 
 .viewer {
-  position: relative;
-  flex: 1;
-  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
