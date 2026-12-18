@@ -470,7 +470,14 @@ async fn streams_audio_and_honors_set_audio_toggle() {
     assert!(saw_audio && saw_video, "应同时收到音频帧和视频帧");
 
     // 暂停音频推流后，排空已在途缓冲，随后不应再收到新的音频帧
-    send_json(&mut client, &ControlMessage::SetAudio { enabled: false }).await;
+    send_json(
+        &mut client,
+        &ControlMessage::SetAudio {
+            enabled: false,
+            host_muted: None,
+        },
+    )
+    .await;
     let drain_until = tokio::time::Instant::now() + Duration::from_millis(120);
     while tokio::time::Instant::now() < drain_until {
         let _ = tokio::time::timeout(Duration::from_millis(20), client.next()).await;
@@ -490,7 +497,14 @@ async fn streams_audio_and_honors_set_audio_toggle() {
     }
 
     // 恢复音频推流后应能继续收到音频帧
-    send_json(&mut client, &ControlMessage::SetAudio { enabled: true }).await;
+    send_json(
+        &mut client,
+        &ControlMessage::SetAudio {
+            enabled: true,
+            host_muted: None,
+        },
+    )
+    .await;
     let mut resumed = false;
     let resume_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < resume_deadline {

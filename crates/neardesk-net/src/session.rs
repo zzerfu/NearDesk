@@ -925,7 +925,7 @@ async fn run_session(
             .unwrap_or_else(|| opts.displays.clone())
     };
 
-    let _host_mute_guard = if opts.mute_host_audio {
+    let initial_host_mute = if opts.mute_host_audio {
         match tokio::task::spawn_blocking(neardesk_capture::HostAudioMuteGuard::mute).await {
             Ok(Ok(guard)) => Some(guard),
             Ok(Err(err)) => {
@@ -940,6 +940,8 @@ async fn run_session(
     } else {
         None
     };
+    let host_audio_muted = initial_host_mute.is_some();
+    let host_mute_guard = Arc::new(tokio::sync::Mutex::new(initial_host_mute));
 
     let welcome = ControlMessage::Welcome {
         version: PROTOCOL_VERSION,
@@ -956,6 +958,7 @@ async fn run_session(
         active_display_id: Some(display.id),
         swap_cmd_ctrl: opts.swap_cmd_ctrl,
         allow_input: opts.allow_input,
+        host_audio_muted,
     };
     sink.send(Message::Text(serde_json::to_string(&welcome)?.into()))
         .await
@@ -1005,6 +1008,7 @@ async fn run_session(
         ctrl_tx.clone(),
         keyframe_request.clone(),
         audio_enabled.clone(),
+        host_mute_guard.clone(),
         flow.clone(),
         events.clone(),
         opts.receive_dir,
@@ -1093,6 +1097,9 @@ async fn run_session(
     writer.abort();
     if let Some(handle) = audio_handle {
         let _ = handle.join();
+    }
+    if let Some(guard) = host_mute_guard.lock().await.take() {
+        let _ = tokio::task::spawn_blocking(move || drop(guard)).await;
     }
     drop(capture);
     drop(input);
@@ -1201,6 +1208,7 @@ async fn reader_loop(
     ctrl_tx: mpsc::Sender<Message>,
     keyframe_request: Arc<AtomicBool>,
     audio_enabled: Arc<AtomicBool>,
+    host_mute_guard: Arc<tokio::sync::Mutex<Option<neardesk_capture::HostAudioMuteGuard>>>,
     flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
     receive_dir: PathBuf,
@@ -1241,8 +1249,45 @@ async fn reader_loop(
                     ControlMessage::RequestKeyframe => {
                         keyframe_request.store(true, Ordering::SeqCst);
                     }
-                    ControlMessage::SetAudio { enabled } => {
+                    ControlMessage::SetAudio {
+                        enabled,
+                        host_muted,
+                    } => {
                         audio_enabled.store(enabled, Ordering::Release);
+                        if let Some(should_mute_host) = host_muted {
+                            let mut slot = host_mute_guard.lock().await;
+                            if should_mute_host {
+                                if slot.is_none() {
+                                    match tokio::task::spawn_blocking(
+                                        neardesk_capture::HostAudioMuteGuard::mute,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(guard)) => *slot = Some(guard),
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "动态静音被控端本机扬声器失败"
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                error = %err,
+                                                "动态静音被控端本机扬声器任务失败"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else if let Some(guard) = slot.take() {
+                                let _ =
+                                    tokio::task::spawn_blocking(move || drop(guard)).await;
+                            } else {
+                                let _ = tokio::task::spawn_blocking(
+                                    neardesk_capture::unmute_host_audio,
+                                )
+                                .await;
+                            }
+                        }
                     }
                     ControlMessage::SetQuality {
                         fps,

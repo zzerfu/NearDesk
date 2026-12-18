@@ -19,6 +19,7 @@ export interface AndroidNativeBridge {
   setKeepScreenOn?: (enabled: boolean) => void;
   setImmersive?: (enabled: boolean) => void;
   setOrientation?: (mode: "auto" | "landscape" | "portrait") => void;
+  setTheme?: (isLight: boolean) => void;
 }
 
 declare global {

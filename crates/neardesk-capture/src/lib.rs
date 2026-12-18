@@ -26,8 +26,8 @@ mod audio;
 pub use audio::{
     f32_to_i16, is_silent_s16le, mix_interleaved_f32_to_stereo_s16le,
     mix_interleaved_i16_to_stereo_s16le, mix_planar_f32_to_stereo_s16le,
-    restore_host_audio_if_muted, AudioChunk, AudioFormatInfo, AudioSource, HostAudioMuteGuard,
-    SystemAudioSource,
+    restore_host_audio_if_muted, unmute_host_audio, AudioChunk, AudioFormatInfo, AudioSource,
+    HostAudioMuteGuard, SystemAudioSource,
 };
 
 #[cfg(target_os = "macos")]

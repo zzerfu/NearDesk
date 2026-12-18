@@ -3,6 +3,8 @@ package com.zzerfu.neardesk
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.Color
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -21,15 +23,21 @@ import androidx.core.view.WindowInsetsControllerCompat
  * 相比默认 TauriActivity 额外提供：
  * 1. 前台持有 Wi-Fi MulticastLock，避免部分机型丢弃 UDP 9528 局域网发现回包；
  * 2. 允许 WebView 无手势限制播放远控音频与连接局域网 ws://；
- * 3. 暴露 window.__NEARDESK_ANDROID__ 桥接接口（屏幕常亮、沉浸式全屏、横竖屏锁定、真实设备型号）；
+ * 3. 暴露 window.__NEARDESK_ANDROID__ 桥接接口（屏幕常亮、沉浸式全屏、横竖屏锁定、状态栏明暗同步、真实设备型号）；
  * 4. 拦截系统返回键交由前端处理（收起浮层 / 退出设置 / 远控界面二次确认防误触）。
  */
 class MainActivity : TauriActivity() {
   private var activeWebView: WebView? = null
   private var multicastLock: WifiManager.MulticastLock? = null
+  private var isLightTheme: Boolean = false
+  private var isImmersiveMode: Boolean = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+
+    val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    isLightTheme = nightMask != Configuration.UI_MODE_NIGHT_YES
+    applySystemBarsAppearance()
 
     onBackPressedDispatcher.addCallback(
       this,
@@ -67,6 +75,14 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     acquireMulticastLock()
+    applySystemBarsAppearance()
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) {
+      applySystemBarsAppearance()
+    }
   }
 
   override fun onPause() {
@@ -78,6 +94,26 @@ class MainActivity : TauriActivity() {
     releaseMulticastLock()
     activeWebView = null
     super.onDestroy()
+  }
+
+  @Suppress("DEPRECATION")
+  private fun applySystemBarsAppearance() {
+    val useLightBars = isLightTheme && !isImmersiveMode
+    window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS)
+    window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+    window.statusBarColor = when {
+      isImmersiveMode -> Color.BLACK
+      useLightBars -> Color.parseColor("#F7F9FC")
+      else -> Color.parseColor("#10141D")
+    }
+    window.navigationBarColor = when {
+      isImmersiveMode -> Color.BLACK
+      useLightBars -> Color.parseColor("#F1F5FA")
+      else -> Color.parseColor("#0B0E14")
+    }
+    val controller = WindowInsetsControllerCompat(window, window.decorView)
+    controller.isAppearanceLightStatusBars = useLightBars
+    controller.isAppearanceLightNavigationBars = useLightBars
   }
 
   private fun acquireMulticastLock() {
@@ -133,6 +169,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setImmersive(enabled: Boolean) {
       runOnUiThread {
+        isImmersiveMode = enabled
         WindowCompat.setDecorFitsSystemWindows(window, !enabled)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         if (enabled) {
@@ -142,6 +179,15 @@ class MainActivity : TauriActivity() {
         } else {
           controller.show(WindowInsetsCompat.Type.systemBars())
         }
+        applySystemBarsAppearance()
+      }
+    }
+
+    @JavascriptInterface
+    fun setTheme(isLight: Boolean) {
+      runOnUiThread {
+        isLightTheme = isLight
+        applySystemBarsAppearance()
       }
     }
 

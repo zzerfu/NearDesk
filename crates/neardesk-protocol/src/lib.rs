@@ -419,10 +419,16 @@ pub enum ControlMessage {
         /// 被控端是否允许注入键鼠；false 表示只读观看。
         #[serde(default)]
         allow_input: bool,
+        /// 本次会话建立时被控端本机扬声器是否处于静音状态（由被控端默认设置决定）。
+        #[serde(default)]
+        host_audio_muted: bool,
     },
-    /// 主控端动态开关音频推流（如静音/取消静音时通知被控端暂停或恢复发送）。
+    /// 主控端动态开关音频推流与被控端扬声器静音状态。
     SetAudio {
         enabled: bool,
+        /// 主控端显式控制被控端本机扬声器是否静音；`None` 表示保持现状（向后兼容旧版主控端）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_muted: Option<bool>,
     },
     /// 主控端会话中动态调整画质参数（不切换编码格式）。
     SetQuality {
@@ -1054,10 +1060,27 @@ mod tests {
 
     #[test]
     fn set_audio_json_roundtrip() {
-        let msg = ControlMessage::SetAudio { enabled: false };
+        let msg = ControlMessage::SetAudio {
+            enabled: false,
+            host_muted: None,
+        };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"t":"set_audio","enabled":false}"#);
         assert_eq!(serde_json::from_str::<ControlMessage>(&json).unwrap(), msg);
+
+        let with_host = ControlMessage::SetAudio {
+            enabled: true,
+            host_muted: Some(true),
+        };
+        let json2 = serde_json::to_string(&with_host).unwrap();
+        assert_eq!(
+            json2,
+            r#"{"t":"set_audio","enabled":true,"host_muted":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json2).unwrap(),
+            with_host
+        );
     }
 
     #[test]

@@ -427,6 +427,13 @@ unsafe extern "C" {
 enum SavedMacAudioRestore {
     Mute { device_id: u32, elements: Vec<(u32, u32)> },
     Volume { device_id: u32, elements: Vec<(u32, f32)> },
+    AppleScript,
+}
+
+enum MuteAttempt<T> {
+    Muted(Vec<T>),
+    AlreadyMuted,
+    Unavailable,
 }
 
 static SAVED_HOST_MUTE: Mutex<Option<SavedMacAudioRestore>> = Mutex::new(None);
@@ -464,7 +471,7 @@ fn is_property_settable(device_id: u32, addr: &AudioObjectPropertyAddress) -> bo
     status == 0 && settable != 0
 }
 
-fn try_mute_via_property(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, u32)>> {
+fn try_mute_via_property(device_id: u32, elements: &[u32]) -> MuteAttempt<(u32, u32)> {
     let mut settable_elements = Vec::new();
     for &element in elements {
         let addr = AudioObjectPropertyAddress {
@@ -477,31 +484,36 @@ fn try_mute_via_property(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, u
         }
     }
     if settable_elements.is_empty() {
-        return None;
+        return MuteAttempt::Unavailable;
     }
 
     let mut changed = Vec::new();
-    for (element, addr) in settable_elements {
+    let mut already_muted_count = 0usize;
+    for (element, addr) in &settable_elements {
         let mut prev: u32 = 0;
         let mut size = std::mem::size_of::<u32>() as u32;
         let get_status = unsafe {
             AudioObjectGetPropertyData(
                 device_id,
-                &addr,
+                addr,
                 0,
                 std::ptr::null(),
                 &mut size,
                 (&mut prev as *mut u32).cast(),
             )
         };
-        if get_status != 0 || prev != 0 {
+        if get_status != 0 {
+            continue;
+        }
+        if prev != 0 {
+            already_muted_count += 1;
             continue;
         }
         let muted: u32 = 1;
         let set_status = unsafe {
             AudioObjectSetPropertyData(
                 device_id,
-                &addr,
+                addr,
                 0,
                 std::ptr::null(),
                 std::mem::size_of::<u32>() as u32,
@@ -509,13 +521,19 @@ fn try_mute_via_property(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, u
             )
         };
         if set_status == 0 {
-            changed.push((element, prev));
+            changed.push((*element, prev));
         }
     }
-    Some(changed)
+    if !changed.is_empty() {
+        MuteAttempt::Muted(changed)
+    } else if already_muted_count == settable_elements.len() {
+        MuteAttempt::AlreadyMuted
+    } else {
+        MuteAttempt::Unavailable
+    }
 }
 
-fn try_mute_via_volume(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, f32)>> {
+fn try_mute_via_volume(device_id: u32, elements: &[u32]) -> MuteAttempt<(u32, f32)> {
     let mut settable_elements = Vec::new();
     for &element in elements {
         let addr = AudioObjectPropertyAddress {
@@ -528,31 +546,36 @@ fn try_mute_via_volume(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, f32
         }
     }
     if settable_elements.is_empty() {
-        return None;
+        return MuteAttempt::Unavailable;
     }
 
     let mut changed = Vec::new();
-    for (element, addr) in settable_elements {
+    let mut already_zero_count = 0usize;
+    for (element, addr) in &settable_elements {
         let mut prev: f32 = 0.0;
         let mut size = std::mem::size_of::<f32>() as u32;
         let get_status = unsafe {
             AudioObjectGetPropertyData(
                 device_id,
-                &addr,
+                addr,
                 0,
                 std::ptr::null(),
                 &mut size,
                 (&mut prev as *mut f32).cast(),
             )
         };
-        if get_status != 0 || prev <= 0.0 {
+        if get_status != 0 {
+            continue;
+        }
+        if prev <= 0.0 {
+            already_zero_count += 1;
             continue;
         }
         let zero: f32 = 0.0;
         let set_status = unsafe {
             AudioObjectSetPropertyData(
                 device_id,
-                &addr,
+                addr,
                 0,
                 std::ptr::null(),
                 std::mem::size_of::<f32>() as u32,
@@ -560,10 +583,65 @@ fn try_mute_via_volume(device_id: u32, elements: &[u32]) -> Option<Vec<(u32, f32
             )
         };
         if set_status == 0 {
-            changed.push((element, prev));
+            changed.push((*element, prev));
         }
     }
-    Some(changed)
+    if !changed.is_empty() {
+        MuteAttempt::Muted(changed)
+    } else if already_zero_count == settable_elements.len() {
+        MuteAttempt::AlreadyMuted
+    } else {
+        MuteAttempt::Unavailable
+    }
+}
+
+fn try_mute_via_osascript() -> Result<bool> {
+    let check = std::process::Command::new("osascript")
+        .args(["-e", "output muted of (get volume settings)"])
+        .output()?;
+    if check.status.success() {
+        let stdout = String::from_utf8_lossy(&check.stdout);
+        if stdout.trim().eq_ignore_ascii_case("true") {
+            return Ok(false);
+        }
+    }
+    let status = std::process::Command::new("osascript")
+        .args(["-e", "set volume with output muted"])
+        .status()?;
+    if status.success() {
+        Ok(true)
+    } else {
+        Err(anyhow!("osascript 静音失败（status={status}）"))
+    }
+}
+
+fn try_unmute_device_elements(device_id: u32, elements: &[u32]) -> bool {
+    let mut unmuted_any = false;
+    for &element in elements {
+        let addr = AudioObjectPropertyAddress {
+            m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+            m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+            m_element: element,
+        };
+        if !is_property_settable(device_id, &addr) {
+            continue;
+        }
+        let unmuted: u32 = 0;
+        let status = unsafe {
+            AudioObjectSetPropertyData(
+                device_id,
+                &addr,
+                0,
+                std::ptr::null(),
+                std::mem::size_of::<u32>() as u32,
+                (&unmuted as *const u32).cast(),
+            )
+        };
+        if status == 0 {
+            unmuted_any = true;
+        }
+    }
+    unmuted_any
 }
 
 pub(crate) fn mute_host_output() -> Result<()> {
@@ -574,34 +652,60 @@ pub(crate) fn mute_host_output() -> Result<()> {
         return Ok(());
     }
 
-    let device_id = default_output_device()?;
-    // 优先使用 CoreAudio 输出设备静音属性（ScreenCaptureKit 仍在混音上游采集完整系统音频）。
-    if let Some(changed) = try_mute_via_property(device_id, &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN])
-        .or_else(|| try_mute_via_property(device_id, &[1, 2]))
-    {
-        if !changed.is_empty() {
-            *guard = Some(SavedMacAudioRestore::Mute {
-                device_id,
-                elements: changed,
-            });
+    if let Ok(device_id) = default_output_device() {
+        // 优先使用 CoreAudio 输出设备静音属性（ScreenCaptureKit 仍在混音上游采集完整系统音频）。
+        for elements in [
+            &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN][..],
+            &[1u32, 2u32][..],
+        ] {
+            match try_mute_via_property(device_id, elements) {
+                MuteAttempt::Muted(changed) => {
+                    *guard = Some(SavedMacAudioRestore::Mute {
+                        device_id,
+                        elements: changed,
+                    });
+                    return Ok(());
+                }
+                MuteAttempt::AlreadyMuted => return Ok(()),
+                MuteAttempt::Unavailable => {}
+            }
         }
-        return Ok(());
+
+        // 某些外接声卡 / DisplayPort 音频不支持 Mute 属性，回退为暂将输出音量归零并记住原音量。
+        for elements in [
+            &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN][..],
+            &[1u32, 2u32][..],
+        ] {
+            match try_mute_via_volume(device_id, elements) {
+                MuteAttempt::Muted(changed) => {
+                    *guard = Some(SavedMacAudioRestore::Volume {
+                        device_id,
+                        elements: changed,
+                    });
+                    return Ok(());
+                }
+                MuteAttempt::AlreadyMuted => return Ok(()),
+                MuteAttempt::Unavailable => {}
+            }
+        }
     }
 
-    // 某些外接声卡 / DisplayPort 音频不支持 Mute 属性，回退为暂将输出音量归零并记住原音量。
-    if let Some(changed) = try_mute_via_volume(device_id, &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN])
-        .or_else(|| try_mute_via_volume(device_id, &[1, 2]))
-    {
-        if !changed.is_empty() {
-            *guard = Some(SavedMacAudioRestore::Volume {
-                device_id,
-                elements: changed,
-            });
-        }
-        return Ok(());
+    // 兜底：通过 macOS 系统音频控制接口静音（覆盖部分虚拟声卡 / 蓝牙 / HDMI 场景）。
+    if try_mute_via_osascript()? {
+        *guard = Some(SavedMacAudioRestore::AppleScript);
     }
+    Ok(())
+}
 
-    Err(anyhow!("当前 macOS 默认输出设备不支持静音或音量调节"))
+pub(crate) fn unmute_host_output() -> Result<()> {
+    restore_host_output();
+    if let Ok(device_id) = default_output_device() {
+        let _ = try_unmute_device_elements(device_id, &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN, 1, 2]);
+    }
+    let _ = std::process::Command::new("osascript")
+        .args(["-e", "set volume without output muted"])
+        .status();
+    Ok(())
 }
 
 pub(crate) fn restore_host_output() {
@@ -657,6 +761,11 @@ pub(crate) fn restore_host_output() {
                     );
                 }
             }
+        }
+        SavedMacAudioRestore::AppleScript => {
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", "set volume without output muted"])
+                .status();
         }
     }
 }

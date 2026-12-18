@@ -14,15 +14,15 @@ use std::time::{Duration, Instant};
 use windows::core::{implement, IUnknown, Interface, Ref, HRESULT, PCWSTR};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
-    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eCommunications, eConsole, eMultimedia, eRender, ActivateAudioInterfaceAsync,
+    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -471,7 +471,7 @@ unsafe fn setup_wasapi() -> Result<(IAudioClient, IAudioCaptureClient, u32, usiz
 /* ----------------------------------------------------- 本机扬声器静音守卫 */
 
 struct SavedWinAudioMute {
-    device_id_utf16: Vec<u16>,
+    device_ids_utf16: Vec<Vec<u16>>,
 }
 
 static SAVED_HOST_MUTE: Mutex<Option<SavedWinAudioMute>> = Mutex::new(None);
@@ -510,24 +510,79 @@ pub(crate) fn mute_host_output() -> Result<()> {
     let enumerator: IMMDeviceEnumerator =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             .map_err(|err| anyhow!("创建 MMDeviceEnumerator 失败：{err}"))?;
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-        .map_err(|err| anyhow!("获取默认音频播放设备失败：{err}"))?;
-    let endpoint_vol: IAudioEndpointVolume = unsafe { device.Activate(CLSCTX_ALL, None) }
-        .map_err(|err| anyhow!("激活 IAudioEndpointVolume 失败：{err}"))?;
 
-    let already_muted = unsafe { endpoint_vol.GetMute() }
-        .map_err(|err| anyhow!("读取本机静音状态失败：{err}"))?
-        .as_bool();
-    if already_muted {
+    let mut muted_ids: Vec<Vec<u16>> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    for role in [eConsole, eMultimedia, eCommunications] {
+        let device = match unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) } {
+            Ok(dev) => dev,
+            Err(err) => {
+                last_err = Some(anyhow!("获取默认音频播放设备失败：{err}"));
+                continue;
+            }
+        };
+        let device_id_utf16 = read_device_id_utf16(&device);
+        if !device_id_utf16.is_empty() && muted_ids.iter().any(|id| id == &device_id_utf16) {
+            continue;
+        }
+        let endpoint_vol: IAudioEndpointVolume = match unsafe { device.Activate(CLSCTX_ALL, None) }
+        {
+            Ok(vol) => vol,
+            Err(err) => {
+                last_err = Some(anyhow!("激活 IAudioEndpointVolume 失败：{err}"));
+                continue;
+            }
+        };
+        let already_muted = match unsafe { endpoint_vol.GetMute() } {
+            Ok(b) => b.as_bool(),
+            Err(err) => {
+                last_err = Some(anyhow!("读取本机静音状态失败：{err}"));
+                continue;
+            }
+        };
+        if already_muted {
+            continue;
+        }
+        match unsafe { endpoint_vol.SetMute(true, std::ptr::null()) } {
+            Ok(()) => {
+                muted_ids.push(device_id_utf16);
+            }
+            Err(err) => {
+                last_err = Some(anyhow!("静音本机扬声器失败：{err}"));
+            }
+        }
+    }
+
+    if !muted_ids.is_empty() {
+        *guard = Some(SavedWinAudioMute {
+            device_ids_utf16: muted_ids,
+        });
+        tracing::info!("已静音被控端本机扬声器");
         return Ok(());
     }
 
-    let device_id_utf16 = read_device_id_utf16(&device);
-    unsafe { endpoint_vol.SetMute(true, std::ptr::null()) }
-        .map_err(|err| anyhow!("静音本机扬声器失败：{err}"))?;
+    if let Some(err) = last_err {
+        return Err(err);
+    }
+    Ok(())
+}
 
-    *guard = Some(SavedWinAudioMute { device_id_utf16 });
-    tracing::info!("已静音被控端本机扬声器");
+pub(crate) fn unmute_host_output() -> Result<()> {
+    restore_host_output();
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let _com = ComGuard(hr.is_ok());
+
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+            .map_err(|err| anyhow!("创建 MMDeviceEnumerator 失败：{err}"))?;
+    for role in [eConsole, eMultimedia, eCommunications] {
+        if let Ok(device) = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, role) } {
+            if let Ok(endpoint_vol) = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) } {
+                let _ = unsafe { endpoint_vol.SetMute(false, std::ptr::null()) };
+            }
+        }
+    }
     Ok(())
 }
 
@@ -549,24 +604,26 @@ pub(crate) fn restore_host_output() {
         return;
     };
 
-    let device = if !saved.device_id_utf16.is_empty() {
-        unsafe { enumerator.GetDevice(PCWSTR(saved.device_id_utf16.as_ptr())) }
-            .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
-    } else {
-        unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
-    };
+    for device_id_utf16 in saved.device_ids_utf16 {
+        let device = if !device_id_utf16.is_empty() {
+            unsafe { enumerator.GetDevice(PCWSTR(device_id_utf16.as_ptr())) }
+                .or_else(|_| unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) })
+        } else {
+            unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        };
 
-    let Ok(device) = device else {
-        return;
-    };
-    let Ok(endpoint_vol): windows::core::Result<IAudioEndpointVolume> =
-        (unsafe { device.Activate(CLSCTX_ALL, None) })
-    else {
-        return;
-    };
-    if let Err(err) = unsafe { endpoint_vol.SetMute(false, std::ptr::null()) } {
-        tracing::warn!(error = %err, "恢复被控端本机扬声器静音状态失败");
-    } else {
-        tracing::info!("已恢复被控端本机扬声器声音");
+        let Ok(device) = device else {
+            continue;
+        };
+        let Ok(endpoint_vol): windows::core::Result<IAudioEndpointVolume> =
+            (unsafe { device.Activate(CLSCTX_ALL, None) })
+        else {
+            continue;
+        };
+        if let Err(err) = unsafe { endpoint_vol.SetMute(false, std::ptr::null()) } {
+            tracing::warn!(error = %err, "恢复被控端本机扬声器静音状态失败");
+        } else {
+            tracing::info!("已恢复被控端本机扬声器声音");
+        }
     }
 }

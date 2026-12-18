@@ -27,6 +27,8 @@ export interface TouchInputOptions {
   getMode: () => TouchControlMode;
   getSensitivity: () => number;
   getCanvasLayout: () => CanvasLayoutMetrics;
+  /** 返回 true 表示本次触摸仅用于关闭浮层，不向远端发送点击/移动。 */
+  onBeforeTouchStart?: () => boolean;
   onInteractionStart: () => void;
   onZoomChange: (scale: number) => void;
   onToggleToolbar: () => void;
@@ -86,6 +88,7 @@ export function createTouchInputController(options: TouchInputOptions): TouchInp
   // 手势状态
   let gestureMode:
     | "none"
+    | "dismissed"
     | "single"
     | "two-pending"
     | "two-scroll"
@@ -313,6 +316,13 @@ export function createTouchInputController(options: TouchInputOptions): TouchInp
       if (!options.isActive() || !options.getStream()) return;
       event.preventDefault();
       hasTouchSession = true;
+
+      if (gestureMode === "none" && options.onBeforeTouchStart?.()) {
+        gestureMode = "dismissed";
+        return;
+      }
+      if (gestureMode === "dismissed") return;
+
       options.onInteractionStart();
 
       const count = event.touches.length;
@@ -374,6 +384,7 @@ export function createTouchInputController(options: TouchInputOptions): TouchInp
     (event) => {
       if (!options.isActive() || !options.getStream()) return;
       event.preventDefault();
+      if (gestureMode === "dismissed") return;
 
       if (gestureMode === "single" && event.touches.length === 1) {
         const touch = event.touches[0];
@@ -486,6 +497,11 @@ export function createTouchInputController(options: TouchInputOptions): TouchInp
     const elapsed = performance.now() - gestureStartAt;
 
     if (remaining === 0) {
+      if (gestureMode === "dismissed") {
+        gestureMode = "none";
+        maxTouchCount = 0;
+        return;
+      }
       clearLongPressTimer();
       if (gestureMode === "single") {
         if (leftButtonDown) {

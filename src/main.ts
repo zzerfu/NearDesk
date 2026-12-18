@@ -116,6 +116,7 @@ const dom = {
   viewer: el<HTMLDivElement>("viewer"),
   canvas: el<HTMLCanvasElement>("screen"),
   virtualCursor: el<HTMLDivElement>("virtualCursor"),
+  audioPopover: el<HTMLDivElement>("audioPopover"),
   shortcutBar: el<HTMLDivElement>("shortcutBar"),
   hudPeer: el<HTMLSpanElement>("hudPeer"),
   hudCodec: el<HTMLSpanElement>("hudCodec"),
@@ -142,6 +143,7 @@ const dom = {
   btnShortcutBar: el<HTMLButtonElement>("btnShortcutBar"),
   btnResetZoom: el<HTMLButtonElement>("btnResetZoom"),
   btnRotateScreen: el<HTMLButtonElement>("btnRotateScreen"),
+  btnCollapseDock: el<HTMLButtonElement>("btnCollapseDock"),
   viewerQuality: el<HTMLSelectElement>("viewerQuality"),
   viewerDisplay: el<HTMLSelectElement>("viewerDisplay"),
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
@@ -179,6 +181,10 @@ let stream: StreamClient | null = null;
 let audioPlayer: PcmAudioPlayer | null = null;
 let audioAvailable = false;
 let audioMuted = false;
+type AudioRouteMode = "viewer_only" | "host_only" | "both" | "mute_all";
+let audioRoute: AudioRouteMode = "both";
+let hostAudioMuted = false;
+let userOverrodeAudioRoute = false;
 let canvasCtx: CanvasRenderingContext2D | null = null;
 let isWindowFullscreen = false;
 let isFullscreenActive = false;
@@ -376,7 +382,15 @@ function applyPlatformModeUi(): void {
   dom.btnRightClick.classList.toggle("hidden", !isAndroidMode);
   dom.btnShortcutBar.classList.toggle("hidden", !isAndroidMode);
   dom.btnRotateScreen.classList.toggle("hidden", !isAndroidMode);
+  dom.btnCollapseDock.classList.toggle("hidden", !isAndroidMode);
   syncTouchModeUi();
+}
+
+function blurOnTouch(target: EventTarget | null): void {
+  if (!isAndroidMode) return;
+  if (target instanceof HTMLElement) {
+    target.blur();
+  }
 }
 
 function toast(message: string, kind: "info" | "error" = "info"): void {
@@ -668,12 +682,69 @@ function renderViewerTransfers(): void {
   dom.dockFileActiveDot.classList.toggle("hidden", !hasActive);
 }
 
+type ViewerPopoverKind = "audio" | "text" | "file" | "shortcut";
+
 function hasOpenViewerPopover(): boolean {
   return (
+    !dom.audioPopover.classList.contains("hidden") ||
     !dom.textPopover.classList.contains("hidden") ||
     !dom.filePopover.classList.contains("hidden") ||
     !dom.shortcutBar.classList.contains("hidden")
   );
+}
+
+function closeAllViewerPopovers(focusCanvas = false): void {
+  dom.audioPopover.classList.add("hidden");
+  dom.btnAudio.classList.remove("active");
+  dom.textPopover.classList.add("hidden");
+  dom.btnTextToggle.classList.remove("active");
+  dom.filePopover.classList.add("hidden");
+  dom.btnFileToggle.classList.remove("active");
+  dom.shortcutBar.classList.add("hidden");
+  dom.btnShortcutBar.classList.remove("active");
+  releaseStickyModifiers();
+  if (isAndroidMode) {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && dom.viewer.contains(active)) {
+      active.blur();
+    }
+  } else if (focusCanvas && stream && isViewerActive()) {
+    dom.canvas.focus();
+  }
+}
+
+function toggleViewerPopover(kind: ViewerPopoverKind): void {
+  const map: Record<ViewerPopoverKind, { panel: HTMLElement; button: HTMLButtonElement }> = {
+    audio: { panel: dom.audioPopover, button: dom.btnAudio },
+    text: { panel: dom.textPopover, button: dom.btnTextToggle },
+    file: { panel: dom.filePopover, button: dom.btnFileToggle },
+    shortcut: { panel: dom.shortcutBar, button: dom.btnShortcutBar },
+  };
+  const { panel, button } = map[kind];
+  const wasOpen = !panel.classList.contains("hidden");
+  closeAllViewerPopovers(false);
+  if (!wasOpen) {
+    if (kind === "text") {
+      remoteKeysDown.clear();
+      stream?.releaseModifiers();
+    }
+    panel.classList.remove("hidden");
+    button.classList.add("active");
+    expandPlayerBar();
+    if (kind === "text") {
+      dom.inputText.focus();
+    } else {
+      blurOnTouch(button);
+    }
+  } else {
+    blurOnTouch(button);
+    if (!isAndroidMode) {
+      schedulePlayerBarCollapse();
+      if (kind === "text" && stream && isViewerActive()) {
+        dom.canvas.focus();
+      }
+    }
+  }
 }
 
 function cancelPlayerBarCollapse(): void {
@@ -686,6 +757,12 @@ function cancelPlayerBarCollapse(): void {
 function setPlayerBarExpanded(expanded: boolean): void {
   dom.playerDock.classList.toggle("is-expanded", expanded);
   dom.playerDockHandle.setAttribute("aria-expanded", String(expanded));
+  if (!expanded && isAndroidMode) {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && dom.playerDock.contains(active)) {
+      active.blur();
+    }
+  }
 }
 
 function collapsePlayerBarNow(): void {
@@ -780,13 +857,7 @@ function switchWorkspaceView(next: WorkspaceView, animate = true): void {
     activeButtons = 0;
     remoteKeysDown.clear();
     stream?.releaseModifiers();
-    dom.textPopover.classList.add("hidden");
-    dom.btnTextToggle.classList.remove("active");
-    dom.filePopover.classList.add("hidden");
-    dom.btnFileToggle.classList.remove("active");
-    dom.shortcutBar.classList.add("hidden");
-    dom.btnShortcutBar.classList.remove("active");
-    releaseStickyModifiers();
+    closeAllViewerPopovers(false);
   }
 
   const prevEl = getWorkspaceViewElement(prev);
@@ -925,10 +996,9 @@ function sendEntriesFromViewer(entries: TransferEntry[]): void {
   }
   const batch = viewerSender.enqueue(entries);
   if (batch) {
+    closeAllViewerPopovers(false);
     dom.filePopover.classList.remove("hidden");
     dom.btnFileToggle.classList.add("active");
-    dom.textPopover.classList.add("hidden");
-    dom.btnTextToggle.classList.remove("active");
     expandPlayerBar();
     toast(`开始发送：${batch.name}`);
   }
@@ -953,13 +1023,7 @@ function enterViewer(peerName: string): void {
   setWindowFullscreenUi(false);
   updateBackButtonLabels();
   switchWorkspaceView("viewer", true);
-  dom.textPopover.classList.add("hidden");
-  dom.btnTextToggle.classList.remove("active");
-  dom.filePopover.classList.add("hidden");
-  dom.btnFileToggle.classList.remove("active");
-  dom.shortcutBar.classList.add("hidden");
-  dom.btnShortcutBar.classList.remove("active");
-  releaseStickyModifiers();
+  closeAllViewerPopovers(false);
   touchInput?.reset();
   syncZoomButton(1);
   if (isAndroidMode) {
@@ -984,6 +1048,9 @@ function enterViewer(peerName: string): void {
   dom.hudResolution.textContent = "—";
   audioAvailable = false;
   audioMuted = false;
+  hostAudioMuted = false;
+  audioRoute = "both";
+  userOverrodeAudioRoute = false;
   const rect = dom.canvas.getBoundingClientRect();
   canvasRectW = rect.width;
   canvasRectH = rect.height;
@@ -993,20 +1060,61 @@ function enterViewer(peerName: string): void {
   dom.canvas.focus();
 }
 
+const AUDIO_ROUTE_LABELS: Record<AudioRouteMode, string> = {
+  viewer_only: "声音在本机（远程端静音）",
+  host_only: "声音在远程端（本机静音）",
+  both: "两端均播放",
+  mute_all: "两端均静音",
+};
+
+function applyAudioRoute(route: AudioRouteMode, notifyHost: boolean, showToast = false): void {
+  const effectiveRoute: AudioRouteMode =
+    !audioAvailable && (route === "viewer_only" || route === "both")
+      ? route === "viewer_only"
+        ? "mute_all"
+        : "host_only"
+      : route;
+
+  audioRoute = effectiveRoute;
+  const playLocal = audioAvailable && (effectiveRoute === "viewer_only" || effectiveRoute === "both");
+  const muteRemote = effectiveRoute === "viewer_only" || effectiveRoute === "mute_all";
+
+  audioMuted = !playLocal;
+  hostAudioMuted = muteRemote;
+  audioPlayer?.setMuted(audioMuted);
+  if (!audioMuted) {
+    audioPlayer?.resume();
+  }
+  if (notifyHost && stream) {
+    stream.setAudioEnabled(playLocal, muteRemote);
+  }
+  renderAudioControls();
+  if (showToast) {
+    toast(AUDIO_ROUTE_LABELS[effectiveRoute]);
+  }
+}
+
 function renderAudioControls(): void {
-  const mutedOrOff = !audioAvailable || audioMuted;
-  dom.btnAudio.disabled = !audioAvailable;
-  dom.audioVolume.disabled = !audioAvailable;
-  dom.btnAudio.classList.toggle("muted", mutedOrOff);
-  dom.iconAudioOn.classList.toggle("hidden", mutedOrOff);
-  dom.iconAudioOff.classList.toggle("hidden", !mutedOrOff);
-  const label = !audioAvailable
-    ? "被控端未开启声音共享"
-    : audioMuted
-      ? "取消静音"
-      : "静音";
+  const localMutedOrOff = !audioAvailable || audioMuted;
+  dom.btnAudio.disabled = !stream;
+  dom.audioVolume.disabled = !audioAvailable || audioMuted;
+  dom.btnAudio.classList.toggle("muted", localMutedOrOff);
+  dom.iconAudioOn.classList.toggle("hidden", localMutedOrOff);
+  dom.iconAudioOff.classList.toggle("hidden", !localMutedOrOff);
+  const label = stream ? `声音输出：${AUDIO_ROUTE_LABELS[audioRoute]}` : "声音输出设置";
   dom.btnAudio.title = label;
   dom.btnAudio.setAttribute("aria-label", label);
+
+  for (const btn of dom.audioPopover.querySelectorAll<HTMLButtonElement>("[data-audio-route]")) {
+    const mode = btn.dataset.audioRoute as AudioRouteMode | undefined;
+    if (!mode) continue;
+    const needsStream = mode === "viewer_only" || mode === "both";
+    const disabled = needsStream && !audioAvailable;
+    const selected = mode === audioRoute;
+    btn.disabled = disabled;
+    btn.classList.toggle("is-selected", selected);
+    btn.setAttribute("aria-checked", String(selected));
+  }
 }
 
 function leaveViewer(): void {
@@ -1030,6 +1138,9 @@ function leaveViewer(): void {
   audioPlayer = null;
   audioAvailable = false;
   audioMuted = false;
+  hostAudioMuted = false;
+  audioRoute = "both";
+  userOverrodeAudioRoute = false;
   renderAudioControls();
   viewerSender?.reset();
   viewerSender = null;
@@ -1042,13 +1153,7 @@ function leaveViewer(): void {
   dom.hudReadonly.classList.add("hidden");
   dom.hudSwap.classList.add("hidden");
   dom.viewerDisplay.classList.add("hidden");
-  dom.textPopover.classList.add("hidden");
-  dom.btnTextToggle.classList.remove("active");
-  dom.filePopover.classList.add("hidden");
-  dom.btnFileToggle.classList.remove("active");
-  dom.shortcutBar.classList.add("hidden");
-  dom.btnShortcutBar.classList.remove("active");
-  releaseStickyModifiers();
+  closeAllViewerPopovers(false);
   touchInput?.reset();
   syncZoomButton(1);
   remoteHostOs = "";
@@ -1149,9 +1254,19 @@ async function connectTo(addresses: string[], port: number, token: string, name:
       remoteHostOs = info.os;
       remoteSwapCmdCtrl = info.swap_cmd_ctrl;
       audioAvailable = Boolean(info.audio);
-      renderAudioControls();
-      if (audioAvailable) {
-        audioPlayer?.resume();
+      hostAudioMuted = Boolean(info.host_audio_muted);
+      if (userOverrodeAudioRoute) {
+        // 已在底部栏手动调整过声音方案（例如断线重连后），继续以底部栏选择为准。
+        applyAudioRoute(audioRoute, true, false);
+      } else {
+        const defaultRoute: AudioRouteMode = audioAvailable
+          ? hostAudioMuted
+            ? "viewer_only"
+            : "both"
+          : hostAudioMuted
+            ? "mute_all"
+            : "host_only";
+        applyAudioRoute(defaultRoute, false, false);
       }
       renderResolution();
       dom.hudReadonly.classList.toggle("hidden", info.allow_input);
@@ -1737,9 +1852,14 @@ function isTextPopoverOpen(): boolean {
 function closeTextPopover(focusCanvas = true): void {
   dom.textPopover.classList.add("hidden");
   dom.btnTextToggle.classList.remove("active");
-  schedulePlayerBarCollapse();
-  if (focusCanvas && stream && isViewerActive()) {
-    dom.canvas.focus();
+  if (isAndroidMode) {
+    dom.inputText.blur();
+    blurOnTouch(dom.btnTextToggle);
+  } else {
+    schedulePlayerBarCollapse();
+    if (focusCanvas && stream && isViewerActive()) {
+      dom.canvas.focus();
+    }
   }
 }
 
@@ -1851,6 +1971,9 @@ function bindInputHandlers(): void {
 
   canvas.addEventListener("mousedown", (event) => {
     if (!stream) return;
+    if (!dom.audioPopover.classList.contains("hidden")) {
+      closeAllViewerPopovers(false);
+    }
     if (!hasOpenViewerPopover()) {
       playerDockHovered = false;
       collapsePlayerBarNow();
@@ -2252,7 +2375,8 @@ function activeThemePreference(): ThemePreference {
 }
 
 function applyTheme(pref: ThemePreference, persistCache = true, emitBroadcast = true): void {
-  document.documentElement.dataset.theme = resolveEffectiveTheme(pref);
+  const effective = resolveEffectiveTheme(pref);
+  document.documentElement.dataset.theme = effective;
   if (persistCache) {
     try {
       localStorage.setItem(THEME_CACHE_KEY, pref);
@@ -2260,7 +2384,9 @@ function applyTheme(pref: ThemePreference, persistCache = true, emitBroadcast = 
       /* 忽略隐私模式等存储限制 */
     }
   }
-  if (isTauri && !isAndroidMode) {
+  if (isAndroidMode) {
+    getAndroidBridge()?.setTheme?.(effective === "light");
+  } else if (isTauri) {
     void getCurrentWindow()
       .setTheme(pref === "system" ? null : pref)
       .catch(() => undefined);
@@ -2311,6 +2437,14 @@ async function bootstrap(): Promise<void> {
     getMode: () => activeTouchMode(),
     getSensitivity: () => settings.touch_sensitivity ?? 1.2,
     getCanvasLayout: () => canvasLayout,
+    onBeforeTouchStart: () => {
+      audioPlayer?.resume();
+      if (hasOpenViewerPopover()) {
+        closeAllViewerPopovers(false);
+        return true;
+      }
+      return false;
+    },
     onInteractionStart: () => {
       audioPlayer?.resume();
       if (!hasOpenViewerPopover()) {
@@ -2321,6 +2455,7 @@ async function bootstrap(): Promise<void> {
     onZoomChange: (scale) => syncZoomButton(scale),
     onToggleToolbar: () => {
       if (dom.playerDock.classList.contains("is-expanded")) {
+        closeAllViewerPopovers(false);
         collapsePlayerBarNow();
       } else {
         expandPlayerBar();
@@ -2332,21 +2467,25 @@ async function bootstrap(): Promise<void> {
     const nextMode: TouchControlMode = activeTouchMode() === "trackpad" ? "direct" : "trackpad";
     settings = { ...settings, touch_mode: nextMode };
     syncTouchModeUi();
+    blurOnTouch(dom.btnTouchMode);
     void saveSettings(settings).catch(() => undefined);
     toast(nextMode === "trackpad" ? "已切换为触控板模式" : "已切换为直接触控模式");
   });
 
   dom.btnRightClick.addEventListener("click", () => {
     touchInput?.sendRightClick();
+    blurOnTouch(dom.btnRightClick);
   });
 
   dom.btnResetZoom.addEventListener("click", () => {
     touchInput?.resetZoom();
+    blurOnTouch(dom.btnResetZoom);
   });
 
   dom.btnRotateScreen.addEventListener("click", () => {
     landscapeLocked = !landscapeLocked;
     dom.btnRotateScreen.classList.toggle("active", landscapeLocked);
+    blurOnTouch(dom.btnRotateScreen);
     const bridge = getAndroidBridge();
     if (bridge?.setOrientation) {
       bridge.setOrientation(landscapeLocked ? "landscape" : "auto");
@@ -2356,19 +2495,15 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  dom.btnCollapseDock.addEventListener("click", () => {
+    closeAllViewerPopovers(false);
+    playerDockHovered = false;
+    collapsePlayerBarNow();
+    blurOnTouch(dom.btnCollapseDock);
+  });
+
   dom.btnShortcutBar.addEventListener("click", () => {
-    const hidden = dom.shortcutBar.classList.toggle("hidden");
-    dom.btnShortcutBar.classList.toggle("active", !hidden);
-    if (!hidden) {
-      dom.textPopover.classList.add("hidden");
-      dom.btnTextToggle.classList.remove("active");
-      dom.filePopover.classList.add("hidden");
-      dom.btnFileToggle.classList.remove("active");
-      expandPlayerBar();
-    } else {
-      releaseStickyModifiers();
-      schedulePlayerBarCollapse();
-    }
+    toggleViewerPopover("shortcut");
   });
 
   dom.shortcutBar.addEventListener("click", (event) => {
@@ -2387,6 +2522,7 @@ async function bootstrap(): Promise<void> {
         target.classList.add("active");
         stream.sendInput({ kind: "key", code: modCode, key: modKey, down: true });
       }
+      blurOnTouch(target);
       return;
     }
 
@@ -2394,25 +2530,24 @@ async function bootstrap(): Promise<void> {
     const keyVal = target.dataset.keyVal;
     if (keyCode && keyVal) {
       sendTapKey(keyCode, keyVal);
+      blurOnTouch(target);
       return;
     }
 
     const combo = target.dataset.combo;
     if (combo) {
       sendShortcutCombo(combo);
+      blurOnTouch(target);
     }
   });
 
   const handleAndroidBack = (): boolean => {
     if (hasOpenViewerPopover()) {
-      dom.textPopover.classList.add("hidden");
-      dom.btnTextToggle.classList.remove("active");
-      dom.filePopover.classList.add("hidden");
-      dom.btnFileToggle.classList.remove("active");
-      dom.shortcutBar.classList.add("hidden");
-      dom.btnShortcutBar.classList.remove("active");
-      releaseStickyModifiers();
-      schedulePlayerBarCollapse();
+      closeAllViewerPopovers(false);
+      return true;
+    }
+    if (dom.playerDock.classList.contains("is-expanded") && isViewingSession) {
+      collapsePlayerBarNow();
       return true;
     }
     if (activeWorkspaceView !== "welcome" && activeWorkspaceView !== "viewer") {
@@ -2437,8 +2572,12 @@ async function bootstrap(): Promise<void> {
     handleAndroidBack();
   });
 
-  dom.btnScan.addEventListener("click", () => void refreshPeers());
+  dom.btnScan.addEventListener("click", () => {
+    blurOnTouch(dom.btnScan);
+    void refreshPeers();
+  });
   dom.btnConnect.addEventListener("click", () => {
+    blurOnTouch(dom.btnConnect);
     const parsed = parseAddress(dom.inputAddress.value, settings.port);
     if (!parsed) {
       toast("请填写形如 192.168.1.20:9527 的地址", "error");
@@ -2447,32 +2586,32 @@ async function bootstrap(): Promise<void> {
     void connectTo([parsed.host], parsed.port, dom.inputToken.value.trim(), parsed.host);
   });
   dom.playerDockHandle.addEventListener("mouseenter", () => {
-    if (activeButtons !== 0) return;
+    if (isAndroidMode || activeButtons !== 0) return;
     playerDockHovered = true;
     expandPlayerBar();
   });
   dom.playerDockHandle.addEventListener("click", () => {
-    if (isAndroidMode && dom.playerDock.classList.contains("is-expanded")) {
-      collapsePlayerBarNow();
-    } else {
-      expandPlayerBar();
-    }
+    expandPlayerBar();
+    blurOnTouch(dom.playerDockHandle);
   });
   dom.playerDock.addEventListener("mouseenter", () => {
-    if (activeButtons !== 0) return;
+    if (isAndroidMode || activeButtons !== 0) return;
     playerDockHovered = true;
     if (dom.playerDock.classList.contains("is-expanded")) {
       cancelPlayerBarCollapse();
     }
   });
   dom.playerDock.addEventListener("mouseleave", () => {
+    if (isAndroidMode) return;
     playerDockHovered = false;
     schedulePlayerBarCollapse();
   });
   dom.playerBar.addEventListener("focusin", () => {
+    if (isAndroidMode) return;
     expandPlayerBar();
   });
   dom.playerBar.addEventListener("focusout", (event) => {
+    if (isAndroidMode) return;
     const next = event.relatedTarget as Node | null;
     if (!next || !dom.playerBar.contains(next)) {
       schedulePlayerBarCollapse();
@@ -2489,29 +2628,40 @@ async function bootstrap(): Promise<void> {
   };
   window.addEventListener("pointerup", endVolumeDrag);
   window.addEventListener("pointercancel", endVolumeDrag);
-  dom.btnDisconnect.addEventListener("click", () => disconnect());
+  dom.btnDisconnect.addEventListener("click", () => {
+    blurOnTouch(dom.btnDisconnect);
+    disconnect();
+  });
   dom.btnAudio.addEventListener("click", () => {
-    if (!audioAvailable || !stream) return;
-    audioMuted = !audioMuted;
-    audioPlayer?.setMuted(audioMuted);
-    if (!audioMuted) {
-      audioPlayer?.resume();
+    if (!stream) return;
+    toggleViewerPopover("audio");
+  });
+  dom.audioPopover.addEventListener("click", (event) => {
+    const target = (event.target as HTMLElement | null)?.closest(
+      "[data-audio-route]",
+    ) as HTMLButtonElement | null;
+    if (!target || target.disabled || !stream) return;
+    const mode = target.dataset.audioRoute as AudioRouteMode | undefined;
+    if (!mode) return;
+    userOverrodeAudioRoute = true;
+    applyAudioRoute(mode, true, true);
+    closeAllViewerPopovers(!isAndroidMode);
+    if (!isAndroidMode) {
+      schedulePlayerBarCollapse();
     }
-    stream.setAudioEnabled(!audioMuted);
-    renderAudioControls();
   });
   dom.audioVolume.addEventListener("input", () => {
     const vol = clampNumber(dom.audioVolume.value, 100, 0, 100) / 100;
     if (vol > 0 && audioMuted && audioAvailable && stream) {
-      audioMuted = false;
-      audioPlayer?.setMuted(false);
-      audioPlayer?.resume();
-      stream.setAudioEnabled(true);
-      renderAudioControls();
+      userOverrodeAudioRoute = true;
+      applyAudioRoute(hostAudioMuted ? "viewer_only" : "both", true, false);
     }
     audioPlayer?.setVolume(vol);
   });
-  dom.btnKeyframe.addEventListener("click", () => stream?.requestKeyframe());
+  dom.btnKeyframe.addEventListener("click", () => {
+    stream?.requestKeyframe();
+    blurOnTouch(dom.btnKeyframe);
+  });
   dom.btnRelMouse.addEventListener("click", () => toggleRelativeMouse());
   void onRelativeMouseDelta(({ dx, dy }) => {
     enqueueRelativeMove(dx, dy);
@@ -2523,45 +2673,20 @@ async function bootstrap(): Promise<void> {
     }
   });
   dom.btnTextToggle.addEventListener("click", () => {
-    const hidden = dom.textPopover.classList.toggle("hidden");
-    dom.btnTextToggle.classList.toggle("active", !hidden);
-    if (!hidden) {
-      remoteKeysDown.clear();
-      stream?.releaseModifiers();
-      dom.filePopover.classList.add("hidden");
-      dom.btnFileToggle.classList.remove("active");
-      dom.shortcutBar.classList.add("hidden");
-      dom.btnShortcutBar.classList.remove("active");
-      releaseStickyModifiers();
-      expandPlayerBar();
-      dom.inputText.focus();
-    } else {
-      schedulePlayerBarCollapse();
-      if (stream && isViewerActive()) {
-        dom.canvas.focus();
-      }
-    }
+    toggleViewerPopover("text");
   });
   dom.btnFileToggle.addEventListener("click", () => {
-    const hidden = dom.filePopover.classList.toggle("hidden");
-    dom.btnFileToggle.classList.toggle("active", !hidden);
-    if (!hidden) {
-      dom.textPopover.classList.add("hidden");
-      dom.btnTextToggle.classList.remove("active");
-      dom.shortcutBar.classList.add("hidden");
-      dom.btnShortcutBar.classList.remove("active");
-      releaseStickyModifiers();
-      expandPlayerBar();
-    } else {
-      schedulePlayerBarCollapse();
-    }
+    toggleViewerPopover("file");
   });
   dom.btnViewerOpenDir.addEventListener("click", () => {
     void openReceiveDir(settings.download_dir).catch((err) =>
       toast(err instanceof Error ? err.message : String(err), "error"),
     );
   });
-  dom.btnViewerPickFiles.addEventListener("click", () => dom.inputViewerFiles.click());
+  dom.btnViewerPickFiles.addEventListener("click", () => {
+    blurOnTouch(dom.btnViewerPickFiles);
+    dom.inputViewerFiles.click();
+  });
   dom.btnViewerPickDir.addEventListener("click", () => dom.inputViewerDir.click());
   dom.inputViewerFiles.addEventListener("change", () => {
     if (dom.inputViewerFiles.files) {
@@ -2637,7 +2762,10 @@ async function bootstrap(): Promise<void> {
   dom.btnSendText.addEventListener("mousedown", (event) => {
     event.preventDefault();
   });
-  dom.btnSendText.addEventListener("click", () => sendCurrentText());
+  dom.btnSendText.addEventListener("click", () => {
+    blurOnTouch(dom.btnSendText);
+    sendCurrentText();
+  });
 
   const markCanvasDirty = (entries?: ResizeObserverEntry[]): void => {
     if (entries && entries.length > 0) {
@@ -2682,6 +2810,7 @@ async function bootstrap(): Promise<void> {
   });
   dom.toggleHost.addEventListener("change", () => void toggleHost(dom.toggleHost.checked));
   dom.btnSettings.addEventListener("click", () => {
+    blurOnTouch(dom.btnSettings);
     toggleWorkspaceSubpage("settings");
   });
   systemColorScheme.addEventListener("change", () => {
@@ -2695,6 +2824,7 @@ async function bootstrap(): Promise<void> {
   });
   for (const backBtn of document.querySelectorAll<HTMLButtonElement>("[data-page-back]")) {
     backBtn.addEventListener("click", () => {
+      blurOnTouch(backBtn);
       switchWorkspaceView(baseWorkspaceView(), true);
     });
   }

@@ -127,6 +127,18 @@ pub fn restore_host_audio_if_muted() {
     }
 }
 
+/// 显式取消被控端本机扬声器静音（主控端底部栏切换为「声音在远程端 / 两端均播放」时使用）。
+pub fn unmute_host_audio() -> Result<()> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::unmute_host_output()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(())
+    }
+}
+
 /// 把 `[-1.0, 1.0]` 浮点采样裁剪并量化到 `i16`。
 #[inline]
 pub fn f32_to_i16(sample: f32) -> i16 {

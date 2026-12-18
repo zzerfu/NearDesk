@@ -70,6 +70,7 @@ export interface WelcomeInfo {
   active_display_id: number | null;
   swap_cmd_ctrl: boolean;
   allow_input: boolean;
+  host_audio_muted: boolean;
 }
 
 export interface WireStats {
@@ -254,8 +255,12 @@ export class StreamClient {
     this.sendJson({ t: "request_keyframe" });
   }
 
-  setAudioEnabled(enabled: boolean): void {
-    this.sendJson({ t: "set_audio", enabled });
+  setAudioEnabled(enabled: boolean, hostMuted?: boolean): void {
+    const payload: Record<string, unknown> = { t: "set_audio", enabled };
+    if (hostMuted !== undefined) {
+      payload.host_muted = hostMuted;
+    }
+    this.sendJson(payload);
   }
 
   setQuality(quality: {
@@ -377,6 +382,7 @@ export class StreamClient {
             typeof message.active_display_id === "number" ? message.active_display_id : null,
           swap_cmd_ctrl: Boolean(message.swap_cmd_ctrl),
           allow_input: Boolean(message.allow_input),
+          host_audio_muted: Boolean(message.host_audio_muted),
         });
         if (wasReconnecting) {
           this.handlers.onReconnected?.();
