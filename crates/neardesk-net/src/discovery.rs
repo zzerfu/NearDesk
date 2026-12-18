@@ -465,6 +465,15 @@ fn is_virtual_interface_name(name: &str) -> bool {
         "wireguard",
         "loopback",
         "npcap",
+        // Android 蜂窝移动网络、CLAT/464XLAT、IPsec 与虚拟回环接口，仅保留 Wi-Fi / 以太网 / 热点。
+        "rmnet",
+        "ccmni",
+        "clat",
+        "pdp",
+        "epdg",
+        "dummy",
+        "ipsec",
+        "sit",
     ];
     PATTERNS.iter().any(|pat| lower.contains(pat))
 }
@@ -570,7 +579,12 @@ mod tests {
         assert!(is_virtual_interface_name("vEthernet (Default Switch)"));
         assert!(is_virtual_interface_name("utun4"));
         assert!(is_virtual_interface_name("Tailscale"));
+        assert!(is_virtual_interface_name("rmnet_data0"));
+        assert!(is_virtual_interface_name("v4-rmnet_data1"));
+        assert!(is_virtual_interface_name("ccmni0"));
+        assert!(is_virtual_interface_name("dummy0"));
         assert!(!is_virtual_interface_name("WLAN"));
+        assert!(!is_virtual_interface_name("wlan0"));
         assert!(!is_virtual_interface_name("以太网"));
         assert!(!is_virtual_interface_name("en0"));
     }

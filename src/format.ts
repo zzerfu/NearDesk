@@ -29,6 +29,8 @@ export function osLabel(os: string): string {
       return "Windows";
     case "linux":
       return "Linux";
+    case "android":
+      return "Android";
     default:
       return os || "未知系统";
   }

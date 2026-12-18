@@ -1,38 +1,68 @@
 //! NearDesk 会话编排核心。
 //!
-//! 把协议、采集、编码、输入、网络五个 crate 组装成两个可直接被宿主（Tauri）调用的能力：
+//! 把协议、采集、编码、输入、网络五个 crate 组装成可直接被宿主（Tauri）调用的能力：
 //!
-//! * [`Engine::start_host`] / [`Engine::stop_host`]：把本机变成被控端。
-//! * [`Engine::scan_peers`]：发现局域网内其它被控端。
+//! * [`Engine::start_host`] / [`Engine::stop_host`]：把本机变成被控端（仅桌面端 `host` 特性启用）。
+//! * [`Engine::scan_peers`]：发现局域网内其它被控端（桌面端与 Android 控制端共用）。
 //!
 //! 主控端本身不需要在 Rust 侧建连：画面与输入都跑在 WebView 里，
 //! 前端直接用 `WebSocket` 连被控端的 9527 端口，避免多一次内存拷贝。
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
+use neardesk_net::scan_peers_excluding;
+#[cfg(feature = "host")]
 use neardesk_net::{
-    advertise, scan_peers_excluding, spawn_responder, DiscoveryResponder, HostServer, SessionEvent,
-    SessionOptions, StreamStats,
+    advertise, spawn_responder, DiscoveryResponder, HostServer, SessionEvent, SessionOptions,
 };
-use neardesk_protocol::{
-    ControlMessage, DisplayOption, PeerInfo, ScreenInfo, CONTROL_PORT, DISCOVERY_PORT,
-    PROTOCOL_VERSION,
-};
+#[cfg(feature = "host")]
+pub use neardesk_net::StreamStats;
+#[cfg(feature = "host")]
+use neardesk_protocol::{ControlMessage, DisplayOption, PeerInfo};
+use neardesk_protocol::{ScreenInfo, VideoCodecPreference, CONTROL_PORT, PROTOCOL_VERSION};
+#[cfg(feature = "host")]
+use neardesk_protocol::DISCOVERY_PORT;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "host")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "host")]
+use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "host")]
 use tokio::sync::mpsc;
+#[cfg(feature = "host")]
 use tokio::sync::Mutex as AsyncMutex;
 
 pub mod autostart;
 
+#[cfg(feature = "host")]
 pub use neardesk_capture as capture;
+#[cfg(feature = "host")]
 pub use neardesk_codec as codec;
+#[cfg(feature = "host")]
 pub use neardesk_input as input;
 pub use neardesk_net as net;
 pub use neardesk_net::{default_download_dir, ChunkOutcome, FileReceiver, OfferOutcome};
 pub use neardesk_protocol as protocol;
+
+/// 当前编译目标是否支持作为被控端（Host）运行。
+pub const fn host_supported() -> bool {
+    cfg!(feature = "host")
+}
+
+/// 纯控制端构建下的推流统计占位结构，与桌面端字段保持一致以便前端复用。
+#[cfg(not(feature = "host"))]
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct StreamStats {
+    pub fps: f32,
+    pub capture_fps: f32,
+    pub kbps: f32,
+    pub frames: u64,
+    pub dropped: u64,
+    pub screen_width: u32,
+    pub screen_height: u32,
+}
 
 fn default_bitrate_kbps() -> u32 {
     20_000
@@ -58,7 +88,7 @@ pub struct HostConfig {
     pub bitrate_kbps: u32,
     /// 视频编码策略（auto / h264 / jpeg）。
     #[serde(default)]
-    pub codec: codec::VideoCodecPreference,
+    pub codec: VideoCodecPreference,
     /// 连接密码，空字符串表示免密码。
     pub token: String,
     /// Cmd / Ctrl 互换。
@@ -85,7 +115,7 @@ impl Default for HostConfig {
             max_width: 2560,
             jpeg_quality: 78,
             bitrate_kbps: default_bitrate_kbps(),
-            codec: codec::VideoCodecPreference::Auto,
+            codec: VideoCodecPreference::Auto,
             token: String::new(),
             swap_cmd_ctrl: true,
             allow_input: true,
@@ -141,66 +171,87 @@ fn generate_instance_id() -> String {
 
 /// 会话编排器。整个应用只创建一个，作为 Tauri 托管的全局状态。
 pub struct Engine {
+    #[cfg(feature = "host")]
     host: AsyncMutex<Option<HostServer>>,
     /// 只用于保活：Drop 时自动关闭 UDP 发现应答器。
+    #[cfg(feature = "host")]
     #[allow(dead_code)]
     responder: Mutex<Option<DiscoveryResponder>>,
     snapshot: Arc<Mutex<HostSnapshot>>,
+    #[cfg(feature = "host")]
     peer: Arc<RwLock<PeerInfo>>,
+    #[cfg(feature = "host")]
     events_tx: mpsc::UnboundedSender<SessionEvent>,
+    #[cfg(feature = "host")]
     events_rx: AsyncMutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
     name: String,
     instance_id: String,
 }
 
 impl Engine {
-    /// 创建编排器并启动 UDP 发现应答器（失败只记日志，不影响被控功能）。
+    /// 创建编排器；桌面端同时启动 UDP 发现应答器，纯控制端（如 Android）不对外广播被控。
     pub async fn new(name: String) -> Self {
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
         let instance_id = generate_instance_id();
-
-        let peer = PeerInfo {
-            name: name.clone(),
-            os: std::env::consts::OS.to_string(),
-            version: env!("CARGO_PKG_VERSION").to_string(),
-            control_port: CONTROL_PORT,
-            screen: None,
-            serving: false,
-            requires_token: false,
-            instance_id: instance_id.clone(),
-        };
+        let os = std::env::consts::OS.to_string();
+        let version = env!("CARGO_PKG_VERSION").to_string();
 
         let snapshot = HostSnapshot {
             name: name.clone(),
-            os: peer.os.clone(),
-            version: peer.version.clone(),
+            os: os.clone(),
+            version: version.clone(),
             port: CONTROL_PORT,
             ..Default::default()
         };
 
-        let peer = Arc::new(RwLock::new(peer));
-        let responder = match spawn_responder(peer.clone(), DISCOVERY_PORT).await {
-            Ok(responder) => Some(responder),
-            Err(err) => {
-                tracing::warn!(error = %err, "局域网发现应答器启动失败，仍可通过 IP 直连");
-                None
-            }
-        };
+        #[cfg(feature = "host")]
+        {
+            let (events_tx, events_rx) = mpsc::unbounded_channel();
+            let peer = PeerInfo {
+                name: name.clone(),
+                os,
+                version,
+                control_port: CONTROL_PORT,
+                screen: None,
+                serving: false,
+                requires_token: false,
+                instance_id: instance_id.clone(),
+            };
+            let peer = Arc::new(RwLock::new(peer));
+            let responder = match spawn_responder(peer.clone(), DISCOVERY_PORT).await {
+                Ok(responder) => Some(responder),
+                Err(err) => {
+                    tracing::warn!(error = %err, "局域网发现应答器启动失败，仍可通过 IP 直连");
+                    None
+                }
+            };
 
-        Self {
-            host: AsyncMutex::new(None),
-            responder: Mutex::new(responder),
-            snapshot: Arc::new(Mutex::new(snapshot)),
-            peer,
-            events_tx,
-            events_rx: AsyncMutex::new(Some(events_rx)),
-            name,
-            instance_id,
+            Self {
+                host: AsyncMutex::new(None),
+                responder: Mutex::new(responder),
+                snapshot: Arc::new(Mutex::new(snapshot)),
+                peer,
+                events_tx,
+                events_rx: AsyncMutex::new(Some(events_rx)),
+                name,
+                instance_id,
+            }
+        }
+
+        #[cfg(not(feature = "host"))]
+        {
+            Self {
+                snapshot: Arc::new(Mutex::new(snapshot)),
+                name,
+                instance_id,
+            }
         }
     }
 
     /// 启动被控服务。已经在运行则直接返回当前快照。
+    #[cfg(feature = "host")]
     pub async fn start_host(&self, config: HostConfig) -> Result<HostSnapshot> {
+        use anyhow::anyhow;
+
         let mut slot = self.host.lock().await;
         if let Some(server) = slot.as_ref() {
             if !server.is_stopped() {
@@ -286,14 +337,18 @@ impl Engine {
     }
 
     /// 主动断开当前已连接的主控端会话，同时保持被控服务继续监听。
+    #[cfg(feature = "host")]
     pub async fn disconnect_client(&self) -> Result<HostSnapshot> {
         let slot = self.host.lock().await;
-        let server = slot.as_ref().ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        let server = slot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("被控端服务未开启"))?;
         server.disconnect_client();
         Ok(self.snapshot())
     }
 
     /// 停止被控服务，并等待监听端口完全释放。
+    #[cfg(feature = "host")]
     pub async fn stop_host(&self) -> HostSnapshot {
         let mut slot = self.host.lock().await;
         if let Some(server) = slot.take() {
@@ -321,6 +376,7 @@ impl Engine {
     }
 
     /// 等一条会话事件，同时把事件里的统计写回快照。
+    #[cfg(feature = "host")]
     pub async fn next_event(&self) -> Option<SessionEvent> {
         let mut guard = self.events_rx.lock().await;
         let receiver = guard.as_mut()?;
@@ -330,6 +386,7 @@ impl Engine {
         Some(event)
     }
 
+    #[cfg(feature = "host")]
     fn apply_event(&self, event: &SessionEvent) {
         let mut guard = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
         match event {
@@ -359,13 +416,17 @@ impl Engine {
     }
 
     /// 通过当前运行中的被控端向主控端发送一条控制消息（例如文件传输信令）。
+    #[cfg(feature = "host")]
     pub async fn send_control(&self, msg: ControlMessage) -> Result<()> {
         let slot = self.host.lock().await;
-        let server = slot.as_ref().ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        let server = slot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("被控端服务未开启"))?;
         server.send_control(msg).await
     }
 
     /// 通过当前运行中的被控端向主控端发送一个文件分片。
+    #[cfg(feature = "host")]
     pub async fn send_file_chunk(
         &self,
         transfer_id: u32,
@@ -374,7 +435,9 @@ impl Engine {
         data: Vec<u8>,
     ) -> Result<()> {
         let slot = self.host.lock().await;
-        let server = slot.as_ref().ok_or_else(|| anyhow!("被控端服务未开启"))?;
+        let server = slot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("被控端服务未开启"))?;
         server.send_file_chunk(transfer_id, offset, eof, data).await
     }
 
@@ -408,7 +471,7 @@ impl Engine {
         Ok(views)
     }
 
-    /// 本机信息，用于界面上展示「可被连接」的地址提示。
+    /// 本机信息，用于界面上展示地址提示与默认主控端名称。
     pub fn local_info(&self) -> PeerView {
         let snapshot = self.snapshot();
         PeerView {
@@ -439,20 +502,27 @@ impl Engine {
     }
 
     /// 本机所有显示器的可读信息（会触发一次录屏权限检查）。
+    #[cfg(feature = "host")]
     pub async fn list_displays(&self) -> Result<Vec<capture::DisplayInfo>> {
         tokio::task::spawn_blocking(capture::list_displays)
             .await
-            .map_err(|err| anyhow!("枚举显示器任务失败：{err}"))?
+            .map_err(|err| anyhow::anyhow!("枚举显示器任务失败：{err}"))?
     }
 }
 
-/// 系统默认设备名：优先取环境变量，退化为登录用户名。
+/// 系统默认设备名：优先取环境变量，退化为登录用户名或平台默认名。
 pub fn system_name() -> String {
     std::env::var("NEARDESK_HOST_NAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .or_else(|_| std::env::var("HOSTNAME"))
         .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "NearDesk".to_string())
+        .unwrap_or_else(|_| {
+            if cfg!(target_os = "android") {
+                "Android".to_string()
+            } else {
+                "NearDesk".to_string()
+            }
+        })
 }
 
 /// 协议版本，前端握手要用同一个值。

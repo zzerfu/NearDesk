@@ -2,7 +2,10 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
     <title>NearDesk</title>
     <script>
       (() => {
@@ -12,6 +15,13 @@
             pref === "light" ||
             (pref !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);
           document.documentElement.dataset.theme = isLight ? "light" : "dark";
+          const isAndroid =
+            Boolean(window.__NEARDESK_ANDROID__) ||
+            /android/i.test(navigator.userAgent) ||
+            new URLSearchParams(window.location.search).get("android") === "1";
+          if (isAndroid) {
+            document.documentElement.classList.add("platform-android", "controller-only");
+          }
         } catch {}
       })();
     </script>
@@ -60,7 +70,8 @@
         <div class="titlebar-drag"></div>
 
         <div class="titlebar-right">
-          <span id="netBadge" class="badge">未启动</span>
+          <span id="netBadge" class="badge" data-host-only>未启动</span>
+          <span id="mobileRoleBadge" class="badge controller hidden" data-mobile-only>控制端</span>
           <button id="btnSettings" class="icon-btn" type="button" title="设置" aria-label="打开设置">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="10" cy="10" r="2.6"/>
@@ -84,7 +95,7 @@
 
       <main class="workbench" id="workbench">
         <aside class="rail">
-          <section class="rail-section">
+          <section id="hostSection" class="rail-section" data-host-only>
             <div class="section-head">
               <h2>本机被控</h2>
               <label class="switch" aria-label="开启或关闭本机被控服务">
@@ -157,7 +168,7 @@
             </div>
           </section>
 
-          <footer class="rail-foot">
+          <footer class="rail-foot" data-host-only>
             <span>全屏快捷键 <kbd>⌘</kbd>/<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F</kbd></span>
           </footer>
         </aside>
@@ -377,14 +388,36 @@
                       <circle cx="10" cy="10" r="2.6"/>
                       <path d="M16.2 12.1a1.3 1.3 0 0 0 .26 1.43l.05.05a1.58 1.58 0 1 1-2.23 2.23l-.05-.05a1.3 1.3 0 0 0-1.43-.26 1.3 1.3 0 0 0-.79 1.19v.14a1.58 1.58 0 1 1-3.16 0v-.07a1.3 1.3 0 0 0-.85-1.19 1.3 1.3 0 0 0-1.43.26l-.05.05a1.58 1.58 0 1 1-2.23-2.23l.05-.05a1.3 1.3 0 0 0 .26-1.43 1.3 1.3 0 0 0-1.19-.79h-.14a1.58 1.58 0 1 1 0-3.16h.07a1.3 1.3 0 0 0 1.19-.85 1.3 1.3 0 0 0-.26-1.43l-.05-.05a1.58 1.58 0 1 1 2.23-2.23l.05.05a1.3 1.3 0 0 0 1.43.26h.06a1.3 1.3 0 0 0 .79-1.19v-.14a1.58 1.58 0 1 1 3.16 0v.07a1.3 1.3 0 0 0 .79 1.19 1.3 1.3 0 0 0 1.43-.26l.05-.05a1.58 1.58 0 1 1 2.23 2.23l-.05.05a1.3 1.3 0 0 0-.26 1.43v.06a1.3 1.3 0 0 0 1.19.79h.14a1.58 1.58 0 1 1 0 3.16h-.07a1.3 1.3 0 0 0-1.19.79Z"/>
                     </svg>
-                    <h1>被控端设置</h1>
+                    <h1 id="settingsTitle">被控端设置</h1>
                   </div>
                 </div>
               </header>
 
               <div class="page-body">
                 <div class="page-content settings-content">
-                  <div class="settings-group">
+                  <div class="settings-group" data-mobile-only>
+                    <div class="group-label">触控与操控</div>
+                    <label class="field">
+                      <span class="field-label">触控模式</span>
+                      <select id="setTouchMode">
+                        <option value="trackpad">触控板模式（推荐：单指滑移光标，双指轻点右键）</option>
+                        <option value="direct">直接触控模式（点击即落点，长按右键）</option>
+                      </select>
+                    </label>
+                    <label class="slider-field">
+                      <div class="slider-top">
+                        <span>触控板指针灵敏度</span>
+                        <span id="valTouchSensitivity" class="slider-val">1.2×</span>
+                      </div>
+                      <input id="setTouchSensitivity" class="range-input" type="range" min="0.5" max="3.0" step="0.1" value="1.2" />
+                      <div class="slider-scale"><span>0.5×</span><span>3.0×</span></div>
+                    </label>
+                    <p class="mobile-gesture-tip">
+                      手势说明：双指滑动滚动页面 · 双指捏合缩放与平移画面 · 触控板双击按住可拖拽窗口 · 三指轻点呼出工具栏
+                    </p>
+                  </div>
+
+                  <div class="settings-group" data-host-only>
                     <div class="group-label">画质与传输</div>
                     <label class="field">
                       <span class="field-label">视频编码</span>
@@ -435,8 +468,8 @@
                   </div>
 
                   <div class="settings-group">
-                    <div class="group-label">网络与显示</div>
-                    <div class="grid-3">
+                    <div class="group-label" id="settingsNetGroupLabel">网络与显示</div>
+                    <div class="grid-3" data-host-only>
                       <label class="field">
                         <span class="field-label">共享显示器</span>
                         <select id="setDisplay"></select>
@@ -454,13 +487,13 @@
                       <span class="field-label">文件接收目录</span>
                       <div class="path-row">
                         <input id="setDownloadDir" type="text" placeholder="默认：下载/NearDesk" autocomplete="off" />
-                        <button id="btnOpenSettingsDir" class="btn mini" type="button">打开目录</button>
+                        <button id="btnOpenSettingsDir" class="btn mini" type="button" data-host-only>打开目录</button>
                       </div>
                     </label>
                   </div>
 
                   <div class="settings-group">
-                    <div class="group-label">控制选项</div>
+                    <div class="group-label" id="settingsControlGroupLabel">控制选项</div>
                     <label class="field">
                       <span class="field-label">外观主题</span>
                       <select id="setTheme">
@@ -469,7 +502,7 @@
                         <option value="dark">夜间模式</option>
                       </select>
                     </label>
-                    <div class="check-list">
+                    <div class="check-list" data-host-only>
                       <label class="check"><input id="setSwap" type="checkbox" /> 互换 ⌘ / Ctrl（mac 控制 Windows 时建议开启）</label>
                       <label class="check"><input id="setAllowInput" type="checkbox" /> 允许主控端操作本机键鼠</label>
                       <label class="check"><input id="setEnableAudio" type="checkbox" /> 共享系统声音到主控端</label>
@@ -483,7 +516,7 @@
                     </div>
                   </div>
 
-                  <div class="settings-group">
+                  <div class="settings-group" data-host-only>
                     <div class="group-label">被控端屏保</div>
                     <label class="check">
                       <input id="setScreensaverEnabled" type="checkbox" />
@@ -498,7 +531,7 @@
               </div>
 
               <footer class="page-foot">
-                <span class="aux-footer-hint">修改后保存立即生效，若被控服务运行中将自动应用</span>
+                <span id="settingsFooterHint" class="aux-footer-hint">修改后保存立即生效，若被控服务运行中将自动应用</span>
                 <div class="perm-footer-right">
                   <button id="btnSettingsCancel" class="btn mini ghost" type="button">取消</button>
                   <button id="btnSettingsSave" class="btn mini primary" type="submit">保存设置</button>
@@ -509,6 +542,11 @@
 
           <div id="viewer" class="workspace-view viewer hidden">
             <canvas id="screen" tabindex="0"></canvas>
+            <div id="virtualCursor" class="virtual-cursor hidden" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none">
+                <path d="M5 3.5L18.5 12.2L11.7 13.7L8.6 20L5 3.5Z" fill="#ffffff" stroke="#0b0e14" stroke-width="1.8" stroke-linejoin="round"/>
+              </svg>
+            </div>
             <div class="hud" id="hud">
               <span class="dot"></span>
               <span id="hudPeer" class="hud-peer">—</span>
@@ -523,6 +561,38 @@
               <span id="hudRelMouse" class="hud-badge hidden">游戏鼠标 · ⌘/Ctrl+Alt+G 退出</span>
             </div>
 
+            <div id="shortcutBar" class="shortcut-bar hidden" aria-label="快捷按键栏">
+              <div class="shortcut-row">
+                <button class="key-chip mod" type="button" data-mod-code="ControlLeft" data-mod-key="Control">Ctrl</button>
+                <button class="key-chip mod" type="button" data-mod-code="AltLeft" data-mod-key="Alt">Alt</button>
+                <button class="key-chip mod" type="button" data-mod-code="ShiftLeft" data-mod-key="Shift">Shift</button>
+                <button class="key-chip mod" type="button" data-mod-code="MetaLeft" data-mod-key="Meta">Win/⌘</button>
+                <span class="shortcut-sep"></span>
+                <button class="key-chip" type="button" data-key-code="Escape" data-key-val="Escape">Esc</button>
+                <button class="key-chip" type="button" data-key-code="Tab" data-key-val="Tab">Tab</button>
+                <button class="key-chip" type="button" data-key-code="Backspace" data-key-val="Backspace">⌫</button>
+                <button class="key-chip" type="button" data-key-code="Enter" data-key-val="Enter">↵</button>
+                <button class="key-chip" type="button" data-key-code="Delete" data-key-val="Delete">Del</button>
+                <span class="shortcut-sep"></span>
+                <button class="key-chip" type="button" data-key-code="ArrowLeft" data-key-val="ArrowLeft">←</button>
+                <button class="key-chip" type="button" data-key-code="ArrowUp" data-key-val="ArrowUp">↑</button>
+                <button class="key-chip" type="button" data-key-code="ArrowDown" data-key-val="ArrowDown">↓</button>
+                <button class="key-chip" type="button" data-key-code="ArrowRight" data-key-val="ArrowRight">→</button>
+                <span class="shortcut-sep"></span>
+                <button class="key-chip" type="button" data-combo="copy">复制</button>
+                <button class="key-chip" type="button" data-combo="paste">粘贴</button>
+                <button class="key-chip" type="button" data-combo="select_all">全选</button>
+                <button class="key-chip" type="button" data-combo="undo">撤销</button>
+                <button class="key-chip" type="button" data-combo="alt_tab">切窗口</button>
+                <button class="key-chip" type="button" data-combo="desktop">桌面</button>
+                <span class="shortcut-sep"></span>
+                <button class="key-chip" type="button" data-key-code="Home" data-key-val="Home">Home</button>
+                <button class="key-chip" type="button" data-key-code="End" data-key-val="End">End</button>
+                <button class="key-chip" type="button" data-key-code="F5" data-key-val="F5">F5</button>
+                <button class="key-chip" type="button" data-key-code="F11" data-key-val="F11">F11</button>
+              </div>
+            </div>
+
             <div id="textPopover" class="text-popover hidden">
               <input id="inputText" class="text-send" type="text" placeholder="输入文字，回车键入远端光标并同步到被控端" />
               <button id="btnSendText" class="player-btn send" type="button" title="发送文本" aria-label="发送文本">
@@ -535,13 +605,13 @@
             <div id="filePopover" class="file-popover hidden">
               <div class="file-popover-head">
                 <span>文件传输</span>
-                <button id="btnViewerOpenDir" class="mini-link" type="button">打开接收目录</button>
+                <button id="btnViewerOpenDir" class="mini-link" type="button" data-desktop-only>打开接收目录</button>
               </div>
               <div class="file-popover-actions">
                 <button id="btnViewerPickFiles" class="btn mini" type="button">选择文件</button>
-                <button id="btnViewerPickDir" class="btn mini" type="button">选择文件夹</button>
+                <button id="btnViewerPickDir" class="btn mini" type="button" data-desktop-only>选择文件夹</button>
               </div>
-              <div class="file-drop-hint">也可直接将文件或文件夹拖入画面窗口发送</div>
+              <div class="file-drop-hint" data-desktop-only>也可直接将文件或文件夹拖入画面窗口发送</div>
               <div id="viewerTransferList" class="transfer-list hidden"></div>
               <input id="inputViewerFiles" class="hidden" type="file" multiple />
               <input id="inputViewerDir" class="hidden" type="file" webkitdirectory multiple />
@@ -565,9 +635,35 @@
                       <path d="M14.2 8l3.6 4m0-4l-3.6 4"/>
                     </svg>
                   </button>
-                  <input id="audioVolume" class="hud-volume" type="range" min="0" max="100" step="1" value="100" title="远程音量" aria-label="远程音量" />
+                  <input id="audioVolume" class="hud-volume" type="range" min="0" max="100" step="1" value="100" title="远程音量" aria-label="远程音量" data-desktop-only />
                 </div>
                 <span class="player-sep"></span>
+                <button id="btnTouchMode" class="player-btn hidden" type="button" title="切换触控板 / 直接触控" aria-label="切换触控模式" data-mobile-only>
+                  <svg id="iconTouchTrackpad" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="3.5" width="15" height="13" rx="2.2"/>
+                    <path d="M2.5 12.2h15M10 12.2v4.3"/>
+                  </svg>
+                  <svg id="iconTouchDirect" class="hidden" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="10" cy="7.2" r="2.6"/>
+                    <path d="M10 9.8v6.2M7.2 13.5L10 16l2.8-2.5"/>
+                  </svg>
+                </button>
+                <button id="btnRightClick" class="player-btn hidden" type="button" title="发送鼠标右键" aria-label="发送鼠标右键" data-mobile-only>
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="5" y="2.5" width="10" height="15" rx="5"/>
+                    <path d="M10 2.5V9M5 9h10"/>
+                    <path d="M10 2.5h.5A4.5 4.5 0 0 1 15 7v2h-5V2.5Z" fill="currentColor" stroke="none" opacity="0.55"/>
+                  </svg>
+                </button>
+                <button id="btnShortcutBar" class="player-btn hidden" type="button" title="快捷按键栏 (Ctrl/Alt/Esc/方向键)" aria-label="快捷按键栏" data-mobile-only>
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="4" width="15" height="12" rx="2"/>
+                    <path d="M6 8.5h2m2 0h4M6 12h8"/>
+                  </svg>
+                </button>
+                <button id="btnResetZoom" class="player-pill-btn hidden" type="button" title="重置画面缩放" aria-label="重置画面缩放" data-mobile-only>
+                  1.0×
+                </button>
                 <button id="btnTextToggle" class="player-btn" type="button" title="发送文本到被控端" aria-label="发送文本到被控端">
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="2.5" y="4.5" width="15" height="11" rx="2"/>
@@ -587,11 +683,17 @@
                     <path d="M16 3.5v3.2h-3.2"/>
                   </svg>
                 </button>
-                <button id="btnRelMouse" class="player-btn" type="button" title="3D 游戏鼠标（相对移动，⌘/Ctrl+Alt+G 切换）" aria-label="3D 游戏鼠标">
+                <button id="btnRelMouse" class="player-btn" type="button" title="3D 游戏鼠标（相对移动，⌘/Ctrl+Alt+G 切换）" aria-label="3D 游戏鼠标" data-desktop-only>
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <circle cx="10" cy="10" r="5.5"/>
                     <path d="M10 2.5v3M10 14.5v3M2.5 10h3M14.5 10h3"/>
                     <circle cx="10" cy="10" r="1.2" fill="currentColor" stroke="none"/>
+                  </svg>
+                </button>
+                <button id="btnRotateScreen" class="player-btn hidden" type="button" title="切换横屏 / 自动旋转" aria-label="切换屏幕方向" data-mobile-only>
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="6.5" width="14" height="8.5" rx="1.8"/>
+                    <path d="M14.5 3.5l1.8 1.5-1.8 1.5M16 5h-4"/>
                   </svg>
                 </button>
                 <span class="player-sep"></span>
@@ -602,8 +704,8 @@
                   <option value="low">省流 30fps · 2.5Mbps</option>
                 </select>
                 <select id="viewerDisplay" class="player-select hidden" title="被控端显示器" aria-label="被控端显示器"></select>
-                <span class="player-sep"></span>
-                <button id="btnWindowFullscreen" class="player-btn" type="button" title="窗口全屏" aria-label="窗口全屏">
+                <span class="player-sep" data-desktop-only></span>
+                <button id="btnWindowFullscreen" class="player-btn" type="button" title="窗口全屏" aria-label="窗口全屏" data-desktop-only>
                   <svg id="iconWinFsEnter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="2.5" y="4" width="15" height="12" rx="2"/>
                     <path d="M7.5 4v12M11 8l-2 2 2 2"/>
@@ -613,7 +715,7 @@
                     <path d="M7.5 4v12M10 8l2 2-2 2"/>
                   </svg>
                 </button>
-                <button id="btnFullscreen" class="player-btn" type="button" title="全屏 (⌘/Ctrl+Alt+F)" aria-label="全屏">
+                <button id="btnFullscreen" class="player-btn" type="button" title="全屏 (⌘/Ctrl+Alt+F)" aria-label="全屏" data-desktop-only>
                   <svg id="iconFsEnter" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M3.5 7.5V4h3.5M16.5 7.5V4H13M3.5 12.5V16h3.5M16.5 12.5V16H13"/>
                   </svg>

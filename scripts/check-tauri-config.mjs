@@ -4,6 +4,13 @@ import { resolve } from "node:path";
 const root = resolve(import.meta.dirname, "..");
 const base = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.conf.json"), "utf8"));
 const mac = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.macos.conf.json"), "utf8"));
+const android = JSON.parse(readFileSync(resolve(root, "src-tauri/tauri.android.conf.json"), "utf8"));
+
+const minSdk = android.bundle?.android?.minSdkVersion;
+if (!Number.isInteger(minSdk) || minSdk < 24) {
+  console.error("tauri.android.conf.json 必须声明 bundle.android.minSdkVersion >= 24");
+  process.exit(1);
+}
 
 const baseWindow = base.app?.windows?.find((w) => w.label === "main");
 const macWindow = mac.app?.windows?.find((w) => w.label === "main");

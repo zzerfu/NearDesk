@@ -14,9 +14,12 @@ import {
   type PeerView,
   type Settings,
   type ThemePreference,
+  type TouchControlMode,
   broadcastTheme,
   defaultSettings,
+  detectInitialAndroid,
   disconnectHostClient,
+  getAndroidBridge,
   getAppInfo,
   getMacosPermissions,
   hostStatus,
@@ -30,6 +33,7 @@ import {
   onRelativeMouseState,
   onSessionEvent,
   openReceiveDir,
+  saveSettings,
   scanPeers,
   setRelativeMouseMode,
   startHost,
@@ -43,6 +47,7 @@ import {
 import { PcmAudioPlayer } from "./audio";
 import { createPermissionsPanel, type PermissionsPanelController } from "./permissions-panel";
 import { createSettingsPanel, type SettingsPanelController } from "./settings-panel";
+import { createTouchInputController, type TouchInputController } from "./touch-input";
 import { createTransfersPanel, type TransfersPanelController } from "./transfers-panel";
 import { bindReliableWindowDrag } from "./window-drag";
 import {
@@ -82,6 +87,7 @@ const dom = {
   btnWinMax: el<HTMLButtonElement>("btnWinMax"),
   btnWinClose: el<HTMLButtonElement>("btnWinClose"),
   netBadge: el<HTMLSpanElement>("netBadge"),
+  mobileRoleBadge: el<HTMLSpanElement>("mobileRoleBadge"),
   toggleHost: el<HTMLInputElement>("toggleHost"),
   hostState: el<HTMLParagraphElement>("hostState"),
   btnHostDisconnect: el<HTMLButtonElement>("btnHostDisconnect"),
@@ -109,6 +115,8 @@ const dom = {
   settingsView: el<HTMLElement>("settingsView"),
   viewer: el<HTMLDivElement>("viewer"),
   canvas: el<HTMLCanvasElement>("screen"),
+  virtualCursor: el<HTMLDivElement>("virtualCursor"),
+  shortcutBar: el<HTMLDivElement>("shortcutBar"),
   hudPeer: el<HTMLSpanElement>("hudPeer"),
   hudCodec: el<HTMLSpanElement>("hudCodec"),
   hudFps: el<HTMLSpanElement>("hudFps"),
@@ -127,6 +135,13 @@ const dom = {
   audioVolume: el<HTMLInputElement>("audioVolume"),
   btnKeyframe: el<HTMLButtonElement>("btnKeyframe"),
   btnRelMouse: el<HTMLButtonElement>("btnRelMouse"),
+  btnTouchMode: el<HTMLButtonElement>("btnTouchMode"),
+  iconTouchTrackpad: el<SVGSVGElement>("iconTouchTrackpad"),
+  iconTouchDirect: el<SVGSVGElement>("iconTouchDirect"),
+  btnRightClick: el<HTMLButtonElement>("btnRightClick"),
+  btnShortcutBar: el<HTMLButtonElement>("btnShortcutBar"),
+  btnResetZoom: el<HTMLButtonElement>("btnResetZoom"),
+  btnRotateScreen: el<HTMLButtonElement>("btnRotateScreen"),
   viewerQuality: el<HTMLSelectElement>("viewerQuality"),
   viewerDisplay: el<HTMLSelectElement>("viewerDisplay"),
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
@@ -190,6 +205,13 @@ const viewCleanupTimers = new Map<WorkspaceView, number>();
 let settingsPanel: SettingsPanelController | null = null;
 let transfersPanel: TransfersPanelController | null = null;
 let permissionsPanel: PermissionsPanelController | null = null;
+let touchInput: TouchInputController | null = null;
+let isAndroidMode = detectInitialAndroid();
+let remoteHostOs = "";
+let remoteSwapCmdCtrl = false;
+let landscapeLocked = false;
+let lastAndroidBackAt = 0;
+const stickyModifiers = new Map<string, string>();
 
 let viewerSender: FileSendQueue | null = null;
 let viewerSendBatches: TransferBatchItem[] = [];
@@ -231,6 +253,131 @@ const canvasLayout = {
 };
 
 /* ------------------------------------------------------------------ 工具 */
+
+function isControllerOnly(): boolean {
+  if (appInfo) {
+    return !appInfo.host_supported || appInfo.os === "android";
+  }
+  return isAndroidMode;
+}
+
+function activeTouchMode(): TouchControlMode {
+  return settings.touch_mode === "direct" ? "direct" : "trackpad";
+}
+
+function syncTouchModeUi(): void {
+  const mode = activeTouchMode();
+  const isDirect = mode === "direct";
+  dom.iconTouchTrackpad.classList.toggle("hidden", isDirect);
+  dom.iconTouchDirect.classList.toggle("hidden", !isDirect);
+  dom.btnTouchMode.classList.toggle("active", isDirect);
+  const label = isDirect
+    ? "当前：直接触控模式（点击切换为触控板模式）"
+    : "当前：触控板模式（点击切换为直接触控模式）";
+  dom.btnTouchMode.title = label;
+  dom.btnTouchMode.setAttribute("aria-label", label);
+  touchInput?.syncCursorVisual();
+}
+
+function syncZoomButton(scale: number): void {
+  const zoomed = scale > 1.04;
+  dom.btnResetZoom.classList.toggle("hidden", !zoomed);
+  if (zoomed) {
+    dom.btnResetZoom.textContent = `${scale.toFixed(1)}×`;
+  }
+}
+
+function releaseStickyModifiers(): void {
+  if (stickyModifiers.size === 0) return;
+  for (const [code, key] of stickyModifiers.entries()) {
+    stream?.sendInput({ kind: "key", code, key, down: false });
+  }
+  stickyModifiers.clear();
+  for (const btn of dom.shortcutBar.querySelectorAll<HTMLButtonElement>("[data-mod-code]")) {
+    btn.classList.remove("active");
+  }
+}
+
+function sendTapKey(code: string, key: string): void {
+  if (!stream) return;
+  stream.sendInput({ kind: "key", code, key, down: true });
+  stream.sendInput({ kind: "key", code, key, down: false });
+  if (stickyModifiers.size > 0) {
+    releaseStickyModifiers();
+  }
+}
+
+function sendShortcutCombo(combo: string): void {
+  if (!stream) return;
+  releaseStickyModifiers();
+  const useMacMeta = remoteHostOs === "macos";
+  const primaryCode = useMacMeta
+    ? remoteSwapCmdCtrl
+      ? "ControlLeft"
+      : "MetaLeft"
+    : remoteSwapCmdCtrl
+      ? "MetaLeft"
+      : "ControlLeft";
+  const primaryKey = primaryCode === "MetaLeft" ? "Meta" : "Control";
+
+  const pressCombo = (mods: Array<[string, string]>, code: string, key: string): void => {
+    for (const [mCode, mKey] of mods) {
+      stream?.sendInput({ kind: "key", code: mCode, key: mKey, down: true });
+    }
+    stream?.sendInput({ kind: "key", code, key, down: true });
+    stream?.sendInput({ kind: "key", code, key, down: false });
+    for (let i = mods.length - 1; i >= 0; i--) {
+      const [mCode, mKey] = mods[i];
+      stream?.sendInput({ kind: "key", code: mCode, key: mKey, down: false });
+    }
+  };
+
+  switch (combo) {
+    case "copy":
+      pressCombo([[primaryCode, primaryKey]], "KeyC", "c");
+      break;
+    case "paste":
+      pressCombo([[primaryCode, primaryKey]], "KeyV", "v");
+      break;
+    case "select_all":
+      pressCombo([[primaryCode, primaryKey]], "KeyA", "a");
+      break;
+    case "undo":
+      pressCombo([[primaryCode, primaryKey]], "KeyZ", "z");
+      break;
+    case "alt_tab":
+      if (useMacMeta) {
+        pressCombo([[primaryCode, primaryKey]], "Tab", "Tab");
+      } else {
+        pressCombo([["AltLeft", "Alt"]], "Tab", "Tab");
+      }
+      break;
+    case "desktop":
+      if (useMacMeta) {
+        pressCombo([["F11", "F11"]], "F11", "F11");
+      } else {
+        const winCode = remoteSwapCmdCtrl ? "ControlLeft" : "MetaLeft";
+        const winKey = winCode === "MetaLeft" ? "Meta" : "Control";
+        pressCombo([[winCode, winKey]], "KeyD", "d");
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+function applyPlatformModeUi(): void {
+  const controllerOnly = isControllerOnly();
+  isAndroidMode = isAndroidMode || (appInfo?.os ?? "") === "android";
+  document.documentElement.classList.toggle("platform-android", isAndroidMode);
+  document.documentElement.classList.toggle("controller-only", controllerOnly);
+  dom.mobileRoleBadge.classList.toggle("hidden", !controllerOnly);
+  dom.btnTouchMode.classList.toggle("hidden", !isAndroidMode);
+  dom.btnRightClick.classList.toggle("hidden", !isAndroidMode);
+  dom.btnShortcutBar.classList.toggle("hidden", !isAndroidMode);
+  dom.btnRotateScreen.classList.toggle("hidden", !isAndroidMode);
+  syncTouchModeUi();
+}
 
 function toast(message: string, kind: "info" | "error" = "info"): void {
   const node = document.createElement("div");
@@ -283,6 +430,11 @@ async function refreshMacPermissions(): Promise<void> {
 /* -------------------------------------------------------------- 渲染状态 */
 
 function renderHost(): void {
+  if (isControllerOnly()) {
+    dom.toggleHost.checked = false;
+    dom.toggleHost.disabled = true;
+    return;
+  }
   const running = snapshot?.running ?? false;
   dom.toggleHost.checked = running;
   dom.netBadge.textContent = running ? (snapshot?.connected ? "被控中" : "已开启") : "未启动";
@@ -332,7 +484,9 @@ function renderPeers(): void {
     const empty = document.createElement("div");
     empty.className = "empty";
     empty.textContent = isTauri
-      ? "没有发现设备。确认对方已开启被控，并与本机在同一局域网。"
+      ? isControllerOnly()
+        ? "没有发现可控制的电脑。确认对方已开启 NearDesk 被控服务，并与手机连接同一 Wi-Fi。"
+        : "没有发现设备。确认对方已开启被控，并与本机在同一局域网。"
       : "浏览器预览模式不支持 UDP 发现，可在左侧通过 IP 直连测试。";
     dom.peerList.appendChild(empty);
     return;
@@ -517,7 +671,8 @@ function renderViewerTransfers(): void {
 function hasOpenViewerPopover(): boolean {
   return (
     !dom.textPopover.classList.contains("hidden") ||
-    !dom.filePopover.classList.contains("hidden")
+    !dom.filePopover.classList.contains("hidden") ||
+    !dom.shortcutBar.classList.contains("hidden")
   );
 }
 
@@ -629,6 +784,9 @@ function switchWorkspaceView(next: WorkspaceView, animate = true): void {
     dom.btnTextToggle.classList.remove("active");
     dom.filePopover.classList.add("hidden");
     dom.btnFileToggle.classList.remove("active");
+    dom.shortcutBar.classList.add("hidden");
+    dom.btnShortcutBar.classList.remove("active");
+    releaseStickyModifiers();
   }
 
   const prevEl = getWorkspaceViewElement(prev);
@@ -799,6 +957,16 @@ function enterViewer(peerName: string): void {
   dom.btnTextToggle.classList.remove("active");
   dom.filePopover.classList.add("hidden");
   dom.btnFileToggle.classList.remove("active");
+  dom.shortcutBar.classList.add("hidden");
+  dom.btnShortcutBar.classList.remove("active");
+  releaseStickyModifiers();
+  touchInput?.reset();
+  syncZoomButton(1);
+  if (isAndroidMode) {
+    const bridge = getAndroidBridge();
+    bridge?.setKeepScreenOn?.(true);
+    bridge?.setImmersive?.(true);
+  }
   dom.dockFileActiveDot.classList.add("hidden");
   dom.viewerDropOverlay.classList.add("hidden");
   viewerDragDepth = 0;
@@ -878,6 +1046,21 @@ function leaveViewer(): void {
   dom.btnTextToggle.classList.remove("active");
   dom.filePopover.classList.add("hidden");
   dom.btnFileToggle.classList.remove("active");
+  dom.shortcutBar.classList.add("hidden");
+  dom.btnShortcutBar.classList.remove("active");
+  releaseStickyModifiers();
+  touchInput?.reset();
+  syncZoomButton(1);
+  remoteHostOs = "";
+  remoteSwapCmdCtrl = false;
+  if (isAndroidMode) {
+    landscapeLocked = false;
+    dom.btnRotateScreen.classList.remove("active");
+    const bridge = getAndroidBridge();
+    bridge?.setKeepScreenOn?.(false);
+    bridge?.setImmersive?.(false);
+    bridge?.setOrientation?.("auto");
+  }
   dom.dockFileActiveDot.classList.add("hidden");
   dom.viewerDropOverlay.classList.add("hidden");
   viewerDragDepth = 0;
@@ -963,6 +1146,8 @@ async function connectTo(addresses: string[], port: number, token: string, name:
       remote.bitrateKbps = info.bitrate_kbps ?? 0;
       remote.screenWidth = info.screen.width;
       remote.screenHeight = info.screen.height;
+      remoteHostOs = info.os;
+      remoteSwapCmdCtrl = info.swap_cmd_ctrl;
       audioAvailable = Boolean(info.audio);
       renderAudioControls();
       if (audioAvailable) {
@@ -1209,7 +1394,11 @@ async function connectTo(addresses: string[], port: number, token: string, name:
   stream = client;
 
   try {
-    await client.connect(`ws://${address}:${port}`, token, `NearDesk Viewer · ${appInfo?.hostname ?? ""}`);
+    const nativeAndroidName = getAndroidBridge()?.getDeviceName?.()?.trim();
+    const clientLabel = isAndroidMode
+      ? `NearDesk Android · ${nativeAndroidName || appInfo?.hostname || "Android"}`
+      : `NearDesk Viewer · ${appInfo?.hostname ?? ""}`;
+    await client.connect(`ws://${address}:${port}`, token, clientLabel);
     toast(`已连接到 ${name}`);
   } catch (error) {
     if (stream === client) {
@@ -1304,6 +1493,7 @@ function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: numb
       canvasLayout.cssWidth = dw / dpr;
       canvasLayout.cssHeight = dh / dpr;
       canvasLayout.dirty = false;
+      touchInput?.syncCursorVisual();
     }
 
     canvasCtx ??= canvas.getContext("2d", { alpha: false, desynchronized: true });
@@ -1843,9 +2033,19 @@ function bindInputHandlers(): void {
       closeTextPopover(true);
       return;
     }
+    if (event.key === "Backspace" && dom.inputText.value.length === 0 && stream) {
+      event.preventDefault();
+      event.stopPropagation();
+      sendTapKey("Backspace", "Backspace");
+      return;
+    }
     if (event.key !== "Enter") return;
     event.preventDefault();
     event.stopPropagation();
+    if (dom.inputText.value.length === 0 && stream) {
+      sendTapKey("Enter", "Enter");
+      return;
+    }
     sendCurrentText();
   });
 }
@@ -1945,6 +2145,12 @@ async function toggleFullscreen(): Promise<void> {
 
 function showWindowControls(osName: string): void {
   if (!isTauri) return;
+  if (osName === "android") {
+    document.documentElement.classList.remove("platform-macos");
+    dom.winControlsMac.classList.add("hidden");
+    dom.winControlsWin.classList.add("hidden");
+    return;
+  }
   const isMac = osName === "macos";
   document.documentElement.classList.toggle("platform-macos", isMac);
   dom.winControlsMac.classList.toggle("hidden", !isMac);
@@ -1954,6 +2160,10 @@ function showWindowControls(osName: string): void {
 function bindWindowControls(): void {
   if (!isTauri) return;
   document.documentElement.classList.add("is-tauri");
+  if (isAndroidMode) {
+    showWindowControls("android");
+    return;
+  }
   const initialOs = /mac/i.test(navigator.userAgent) ? "macos" : "windows";
   showWindowControls(initialOs);
 
@@ -2050,7 +2260,7 @@ function applyTheme(pref: ThemePreference, persistCache = true, emitBroadcast = 
       /* 忽略隐私模式等存储限制 */
     }
   }
-  if (isTauri) {
+  if (isTauri && !isAndroidMode) {
     void getCurrentWindow()
       .setTheme(pref === "system" ? null : pref)
       .catch(() => undefined);
@@ -2065,8 +2275,9 @@ async function applySavedSettings(next: Settings): Promise<void> {
   settings = { ...defaultSettings, ...next };
   previewThemePref = null;
   applyTheme(settings.theme, true, true);
+  syncTouchModeUi();
   renderHost();
-  if (wasRunning) {
+  if (wasRunning && !isControllerOnly()) {
     try {
       snapshot = await stopHost();
       snapshot = await startHost(toHostConfig(settings));
@@ -2087,8 +2298,144 @@ async function applySavedSettings(next: Settings): Promise<void> {
 /* -------------------------------------------------------------- 启动 */
 
 async function bootstrap(): Promise<void> {
+  applyPlatformModeUi();
   bindWindowControls();
   bindInputHandlers();
+
+  touchInput = createTouchInputController({
+    canvas: dom.canvas,
+    stage: dom.viewer,
+    cursorEl: dom.virtualCursor,
+    isActive: () => isViewerActive(),
+    getStream: () => stream,
+    getMode: () => activeTouchMode(),
+    getSensitivity: () => settings.touch_sensitivity ?? 1.2,
+    getCanvasLayout: () => canvasLayout,
+    onInteractionStart: () => {
+      audioPlayer?.resume();
+      if (!hasOpenViewerPopover()) {
+        playerDockHovered = false;
+        collapsePlayerBarNow();
+      }
+    },
+    onZoomChange: (scale) => syncZoomButton(scale),
+    onToggleToolbar: () => {
+      if (dom.playerDock.classList.contains("is-expanded")) {
+        collapsePlayerBarNow();
+      } else {
+        expandPlayerBar();
+      }
+    },
+  });
+
+  dom.btnTouchMode.addEventListener("click", () => {
+    const nextMode: TouchControlMode = activeTouchMode() === "trackpad" ? "direct" : "trackpad";
+    settings = { ...settings, touch_mode: nextMode };
+    syncTouchModeUi();
+    void saveSettings(settings).catch(() => undefined);
+    toast(nextMode === "trackpad" ? "已切换为触控板模式" : "已切换为直接触控模式");
+  });
+
+  dom.btnRightClick.addEventListener("click", () => {
+    touchInput?.sendRightClick();
+  });
+
+  dom.btnResetZoom.addEventListener("click", () => {
+    touchInput?.resetZoom();
+  });
+
+  dom.btnRotateScreen.addEventListener("click", () => {
+    landscapeLocked = !landscapeLocked;
+    dom.btnRotateScreen.classList.toggle("active", landscapeLocked);
+    const bridge = getAndroidBridge();
+    if (bridge?.setOrientation) {
+      bridge.setOrientation(landscapeLocked ? "landscape" : "auto");
+      toast(landscapeLocked ? "已锁定横屏" : "已恢复自动旋转");
+    } else {
+      toast("请在 Android 设备上使用屏幕方向锁定");
+    }
+  });
+
+  dom.btnShortcutBar.addEventListener("click", () => {
+    const hidden = dom.shortcutBar.classList.toggle("hidden");
+    dom.btnShortcutBar.classList.toggle("active", !hidden);
+    if (!hidden) {
+      dom.textPopover.classList.add("hidden");
+      dom.btnTextToggle.classList.remove("active");
+      dom.filePopover.classList.add("hidden");
+      dom.btnFileToggle.classList.remove("active");
+      expandPlayerBar();
+    } else {
+      releaseStickyModifiers();
+      schedulePlayerBarCollapse();
+    }
+  });
+
+  dom.shortcutBar.addEventListener("click", (event) => {
+    const target = (event.target as HTMLElement | null)?.closest("button") as HTMLButtonElement | null;
+    if (!target || !stream) return;
+
+    const modCode = target.dataset.modCode;
+    const modKey = target.dataset.modKey;
+    if (modCode && modKey) {
+      if (stickyModifiers.has(modCode)) {
+        stickyModifiers.delete(modCode);
+        target.classList.remove("active");
+        stream.sendInput({ kind: "key", code: modCode, key: modKey, down: false });
+      } else {
+        stickyModifiers.set(modCode, modKey);
+        target.classList.add("active");
+        stream.sendInput({ kind: "key", code: modCode, key: modKey, down: true });
+      }
+      return;
+    }
+
+    const keyCode = target.dataset.keyCode;
+    const keyVal = target.dataset.keyVal;
+    if (keyCode && keyVal) {
+      sendTapKey(keyCode, keyVal);
+      return;
+    }
+
+    const combo = target.dataset.combo;
+    if (combo) {
+      sendShortcutCombo(combo);
+    }
+  });
+
+  const handleAndroidBack = (): boolean => {
+    if (hasOpenViewerPopover()) {
+      dom.textPopover.classList.add("hidden");
+      dom.btnTextToggle.classList.remove("active");
+      dom.filePopover.classList.add("hidden");
+      dom.btnFileToggle.classList.remove("active");
+      dom.shortcutBar.classList.add("hidden");
+      dom.btnShortcutBar.classList.remove("active");
+      releaseStickyModifiers();
+      schedulePlayerBarCollapse();
+      return true;
+    }
+    if (activeWorkspaceView !== "welcome" && activeWorkspaceView !== "viewer") {
+      switchWorkspaceView(baseWorkspaceView(), true);
+      return true;
+    }
+    if (isViewingSession && stream) {
+      const now = Date.now();
+      if (now - lastAndroidBackAt < 2000) {
+        lastAndroidBackAt = 0;
+        disconnect();
+      } else {
+        lastAndroidBackAt = now;
+        toast("再按一次返回键断开连接");
+      }
+      return true;
+    }
+    return false;
+  };
+  window.__NEARDESK_HANDLE_BACK__ = handleAndroidBack;
+  window.addEventListener("neardesk-android-back", () => {
+    handleAndroidBack();
+  });
 
   dom.btnScan.addEventListener("click", () => void refreshPeers());
   dom.btnConnect.addEventListener("click", () => {
@@ -2105,7 +2452,11 @@ async function bootstrap(): Promise<void> {
     expandPlayerBar();
   });
   dom.playerDockHandle.addEventListener("click", () => {
-    expandPlayerBar();
+    if (isAndroidMode && dom.playerDock.classList.contains("is-expanded")) {
+      collapsePlayerBarNow();
+    } else {
+      expandPlayerBar();
+    }
   });
   dom.playerDock.addEventListener("mouseenter", () => {
     if (activeButtons !== 0) return;
@@ -2179,6 +2530,9 @@ async function bootstrap(): Promise<void> {
       stream?.releaseModifiers();
       dom.filePopover.classList.add("hidden");
       dom.btnFileToggle.classList.remove("active");
+      dom.shortcutBar.classList.add("hidden");
+      dom.btnShortcutBar.classList.remove("active");
+      releaseStickyModifiers();
       expandPlayerBar();
       dom.inputText.focus();
     } else {
@@ -2194,6 +2548,9 @@ async function bootstrap(): Promise<void> {
     if (!hidden) {
       dom.textPopover.classList.add("hidden");
       dom.btnTextToggle.classList.remove("active");
+      dom.shortcutBar.classList.add("hidden");
+      dom.btnShortcutBar.classList.remove("active");
+      releaseStickyModifiers();
       expandPlayerBar();
     } else {
       schedulePlayerBarCollapse();
@@ -2396,6 +2753,7 @@ async function bootstrap(): Promise<void> {
     const [info, loaded] = await Promise.all([getAppInfo(), loadSettings()]);
     appInfo = info;
     settings = loaded;
+    applyPlatformModeUi();
     showWindowControls(info.os);
     applyTheme(settings.theme, true);
   } catch (error) {
@@ -2403,7 +2761,7 @@ async function bootstrap(): Promise<void> {
     applyTheme(settings.theme, false);
   }
 
-  if (isTauri) {
+  if (isTauri && !isAndroidMode) {
     if (settings.theme === "system") {
       void getCurrentWindow()
         .theme()
@@ -2425,7 +2783,7 @@ async function bootstrap(): Promise<void> {
       .catch(() => undefined);
   }
 
-  snapshot = await hostStatus().catch(() => null);
+  snapshot = isControllerOnly() ? null : await hostStatus().catch(() => null);
   renderHost();
   renderPeers();
 
@@ -2436,7 +2794,8 @@ async function bootstrap(): Promise<void> {
     /* 忽略：占位符不是关键信息 */
   }
 
-  await onSessionEvent((event) => {
+  if (!isControllerOnly()) {
+    await onSessionEvent((event) => {
     switch (event.type) {
       case "stats": {
         if (snapshot) snapshot.stats = event.stats;
@@ -2552,9 +2911,12 @@ async function bootstrap(): Promise<void> {
       default:
         break;
     }
-  });
+    });
+  }
 
-  if (settings.auto_start_host && isTauri) {
+  if (isControllerOnly() && isTauri) {
+    void refreshPeers();
+  } else if (settings.auto_start_host && isTauri && !isControllerOnly()) {
     dom.toggleHost.checked = true;
     void toggleHost(true);
   }
@@ -2566,7 +2928,13 @@ async function refreshPeers(): Promise<void> {
   try {
     peers = await scanPeers(1200);
     renderPeers();
-    if (peers.length === 0) toast("没有发现设备，可尝试在左侧通过 IP 直连");
+    if (peers.length === 0) {
+      toast(
+        isControllerOnly()
+          ? "没有发现设备，可确认对方已开启被控或在上方输入 IP 直连"
+          : "没有发现设备，可尝试在左侧通过 IP 直连",
+      );
+    }
   } catch (error) {
     toast(error instanceof Error ? error.message : String(error), "error");
   } finally {

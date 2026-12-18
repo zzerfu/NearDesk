@@ -12,6 +12,44 @@ export const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
 
 export type VideoCodecPreference = "auto" | "h264" | "jpeg";
 export type ThemePreference = "system" | "light" | "dark";
+export type TouchControlMode = "trackpad" | "direct";
+
+export interface AndroidNativeBridge {
+  getDeviceName?: () => string;
+  setKeepScreenOn?: (enabled: boolean) => void;
+  setImmersive?: (enabled: boolean) => void;
+  setOrientation?: (mode: "auto" | "landscape" | "portrait") => void;
+}
+
+declare global {
+  interface Window {
+    __NEARDESK_ANDROID__?: AndroidNativeBridge;
+    __NEARDESK_HANDLE_BACK__?: () => boolean;
+  }
+}
+
+export function getAndroidBridge(): AndroidNativeBridge | null {
+  if (typeof window === "undefined") return null;
+  return window.__NEARDESK_ANDROID__ ?? null;
+}
+
+export function isAndroidPreviewParam(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return new URLSearchParams(window.location.search).get("android") === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function detectInitialAndroid(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    Boolean(window.__NEARDESK_ANDROID__) ||
+    isAndroidPreviewParam() ||
+    /android/i.test(navigator.userAgent)
+  );
+}
 
 export interface ScreenInfo {
   width: number;
@@ -36,6 +74,7 @@ export interface AppInfo {
   arch: string;
   version: string;
   protocol_version: number;
+  host_supported: boolean;
   local_ips: string[];
   hostname: string;
   hw_encoder: string | null;
@@ -119,6 +158,8 @@ export interface Settings {
   theme: ThemePreference;
   screensaver_enabled: boolean;
   screensaver_timeout_secs: number;
+  touch_mode: TouchControlMode;
+  touch_sensitivity: number;
 }
 
 export interface HostConfig {
@@ -180,6 +221,8 @@ export const defaultSettings: Settings = {
   theme: "system",
   screensaver_enabled: false,
   screensaver_timeout_secs: 180,
+  touch_mode: "trackpad",
+  touch_sensitivity: 1.2,
 };
 
 const SETTINGS_KEY = "neardesk.settings";
@@ -220,17 +263,19 @@ const mockHost: HostSnapshot = {
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (isTauri) return invoke<AppInfo>("get_app_info");
+  const androidPreview = isAndroidPreviewParam();
   return {
     name: "NearDesk",
-    os: "web",
-    arch: "browser",
-    version: "0.1.0",
+    os: androidPreview ? "android" : "web",
+    arch: androidPreview ? "aarch64" : "browser",
+    version: "0.2.0",
     protocol_version: protocolVersion,
+    host_supported: !androidPreview,
     local_ips: ["127.0.0.1"],
-    hostname: "浏览器预览",
+    hostname: androidPreview ? "Android 预览" : "浏览器预览",
     hw_encoder: null,
-    screen_capture_granted: true,
-    accessibility_granted: true,
+    screen_capture_granted: !androidPreview,
+    accessibility_granted: !androidPreview,
     input_service: {
       supported: false,
       installed: false,

@@ -33,3 +33,21 @@ jobs:
       - run: npm ci
       - run: npx vite build
       - run: cargo test --workspace
+      - run: cargo check -p neardesk-core --no-default-features
+      - run: cargo check -p neardesk-net --no-default-features
+
+  rust-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: swatinem/rust-cache@v2
+      - run: npm ci
+      - run: npx vite build
+      - run: cargo check -p neardesk-app --lib --target aarch64-linux-android

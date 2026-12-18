@@ -1,6 +1,6 @@
 //! 本地设置持久化：写到系统标准的应用配置目录，退出后仍然生效。
 
-use neardesk_core::codec::VideoCodecPreference;
+use neardesk_core::protocol::VideoCodecPreference;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tauri::{AppHandle, Manager};
@@ -42,6 +42,10 @@ pub struct Settings {
     pub screensaver_enabled: bool,
     /// 被控端自动屏保等待时间（秒）。
     pub screensaver_timeout_secs: u32,
+    /// 移动端触控模式（`"trackpad"` 触控板模式 / `"direct"` 直接触控模式）。
+    pub touch_mode: String,
+    /// 移动端触控板灵敏度倍率（0.5 ~ 3.0）。
+    pub touch_sensitivity: f32,
 }
 
 impl Default for Settings {
@@ -65,6 +69,8 @@ impl Default for Settings {
             theme: ThemePreference::System,
             screensaver_enabled: false,
             screensaver_timeout_secs: 180,
+            touch_mode: "trackpad".to_string(),
+            touch_sensitivity: 1.2,
         }
     }
 }

@@ -5,6 +5,19 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["host"]
+# 被控端（Host）服务能力；Android 等纯控制端关闭此特性以避免引入桌面采集/编码/输入依赖。
+host = [
+    "dep:tokio-tungstenite",
+    "dep:futures-util",
+    "dep:sha2",
+    "dep:getrandom",
+    "dep:neardesk-capture",
+    "dep:neardesk-codec",
+    "dep:neardesk-input",
+]
+
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
@@ -12,16 +25,16 @@ tracing.workspace = true
 bincode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio-tungstenite.workspace = true
-futures-util.workspace = true
 if-addrs.workspace = true
 socket2.workspace = true
-sha2.workspace = true
-getrandom.workspace = true
 neardesk-protocol.workspace = true
-neardesk-capture.workspace = true
-neardesk-codec.workspace = true
-neardesk-input.workspace = true
+tokio-tungstenite = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+neardesk-capture = { workspace = true, optional = true }
+neardesk-codec = { workspace = true, optional = true }
+neardesk-input = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock"] }

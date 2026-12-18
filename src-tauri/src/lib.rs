@@ -1,24 +1,33 @@
-//! NearDesk 桌面宿主。
+//! NearDesk 应用宿主（Windows / macOS 桌面双向端 + Android 纯控制端）。
 //!
 //! 这里只做三件事：托管 [`Engine`]、把会话事件转发给前端、暴露一组 `invoke` 命令。
-//! 真正的远程控制逻辑（握手、推流、注入）都在 `neardesk-*` crates 里。
+//! 真正的远程控制逻辑（握手、推流、注入）都在 `neardesk-*` crates 里；
+//! Android 平台仅保留局域网设备发现与文件接收能力，不编译也不启动任何被控端服务。
 
 mod commands;
+#[cfg(not(target_os = "android"))]
 mod macos_helper;
+#[cfg(not(target_os = "android"))]
 mod screensaver;
 mod settings;
 
+#[cfg(not(target_os = "android"))]
 use neardesk_core::net::SessionEvent;
 use neardesk_core::{default_download_dir, Engine, FileReceiver};
+#[cfg(not(target_os = "android"))]
 use screensaver::ScreensaverController;
+#[cfg(not(target_os = "android"))]
 use settings::Settings;
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager};
+#[cfg(not(target_os = "android"))]
+use tauri::Emitter;
+use tauri::Manager;
 
 /// Tauri 托管的全局状态。
 pub struct AppState {
     pub engine: Arc<Engine>,
     pub viewer_receiver: Mutex<FileReceiver>,
+    #[cfg(not(target_os = "android"))]
     pub screensaver: Arc<ScreensaverController>,
 }
 
@@ -118,31 +127,36 @@ pub fn run() {
 
     let engine = tauri::async_runtime::block_on(Engine::new(neardesk_core::system_name()));
     let engine = Arc::new(engine);
+    #[cfg(not(target_os = "android"))]
     let screensaver = ScreensaverController::new(false, 180);
 
-    tauri::Builder::default()
-        .manage(AppState {
-            engine: engine.clone(),
-            viewer_receiver: Mutex::new(FileReceiver::new(default_download_dir())),
-            screensaver: screensaver.clone(),
-        })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                match event {
-                    tauri::WindowEvent::Focused(false) => {
-                        macos_helper::release_relative_mouse_mode(window.app_handle());
-                    }
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
-                        let app = window.app_handle();
-                        neardesk_core::capture::restore_host_audio_if_muted();
-                        macos_helper::release_relative_mouse_mode(app);
-                        app.state::<AppState>().screensaver.on_host_stopped(app);
-                        macos_helper::close_aux_windows(app);
-                    }
-                    _ => {}
+    let builder = tauri::Builder::default().manage(AppState {
+        engine: engine.clone(),
+        viewer_receiver: Mutex::new(FileReceiver::new(default_download_dir())),
+        #[cfg(not(target_os = "android"))]
+        screensaver: screensaver.clone(),
+    });
+
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.on_window_event(|window, event| {
+        if window.label() == "main" {
+            match event {
+                tauri::WindowEvent::Focused(false) => {
+                    macos_helper::release_relative_mouse_mode(window.app_handle());
                 }
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                    let app = window.app_handle();
+                    neardesk_core::capture::restore_host_audio_if_muted();
+                    macos_helper::release_relative_mouse_mode(app);
+                    app.state::<AppState>().screensaver.on_host_stopped(app);
+                    macos_helper::close_aux_windows(app);
+                }
+                _ => {}
             }
-        })
+        }
+    });
+
+    builder
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             {
@@ -153,37 +167,44 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 apply_windows_rounded_corners(&window);
             }
-            if let Ok(downloads) = app.path().download_dir() {
-                if let Ok(mut rx) = app.state::<AppState>().viewer_receiver.lock() {
-                    rx.set_root(downloads.join("NearDesk"));
-                }
+            let receive_root = commands::default_receive_dir(app.handle());
+            if let Ok(mut rx) = app.state::<AppState>().viewer_receiver.lock() {
+                rx.set_root(receive_root);
             }
-            let saved = Settings::load(app.handle());
-            screensaver.update_config(
-                app.handle(),
-                saved.screensaver_enabled,
-                saved.screensaver_timeout_secs,
-            );
-            screensaver.start_watchdog(app.handle().clone());
 
-            let handle = app.handle().clone();
-            let engine = engine.clone();
-            let screensaver_ev = screensaver.clone();
-            // 会话事件泵：把 Rust 侧的连接 / 统计 / 错误推给前端，并驱动被控端屏保状态。
-            tauri::async_runtime::spawn(async move {
-                while let Some(event) = engine.next_event().await {
-                    match &event {
-                        SessionEvent::ClientConnected { .. } => {
-                            screensaver_ev.on_client_connected();
+            #[cfg(not(target_os = "android"))]
+            {
+                let saved = Settings::load(app.handle());
+                screensaver.update_config(
+                    app.handle(),
+                    saved.screensaver_enabled,
+                    saved.screensaver_timeout_secs,
+                );
+                screensaver.start_watchdog(app.handle().clone());
+
+                let handle = app.handle().clone();
+                let engine = engine.clone();
+                let screensaver_ev = screensaver.clone();
+                // 会话事件泵：把 Rust 侧的连接 / 统计 / 错误推给前端，并驱动被控端屏保状态。
+                tauri::async_runtime::spawn(async move {
+                    while let Some(event) = engine.next_event().await {
+                        match &event {
+                            SessionEvent::ClientConnected { .. } => {
+                                screensaver_ev.on_client_connected();
+                            }
+                            SessionEvent::ClientDisconnected { .. } => {
+                                screensaver_ev.on_client_disconnected(&handle);
+                            }
+                            _ => {}
                         }
-                        SessionEvent::ClientDisconnected { .. } => {
-                            screensaver_ev.on_client_disconnected(&handle);
-                        }
-                        _ => {}
+                        let _ = handle.emit("neardesk-session", &event);
                     }
-                    let _ = handle.emit("neardesk-session", &event);
-                }
-            });
+                });
+            }
+
+            #[cfg(target_os = "android")]
+            let _ = &engine;
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -4,6 +4,7 @@ import {
   type InputServiceStatus,
   type Settings,
   type ThemePreference,
+  type TouchControlMode,
   type VideoCodecPreference,
   getInputServiceStatus,
   installInputService,
@@ -70,6 +71,13 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     winServiceSetting: el<HTMLLabelElement>("winServiceSetting"),
     winServiceLabel: el<HTMLSpanElement>("winServiceLabel"),
     setWinService: el<HTMLInputElement>("setWinService"),
+    setTouchMode: el<HTMLSelectElement>("setTouchMode"),
+    setTouchSensitivity: el<HTMLInputElement>("setTouchSensitivity"),
+    valTouchSensitivity: el<HTMLSpanElement>("valTouchSensitivity"),
+    settingsTitle: el<HTMLHeadingElement>("settingsTitle"),
+    settingsNetGroupLabel: el<HTMLDivElement>("settingsNetGroupLabel"),
+    settingsControlGroupLabel: el<HTMLDivElement>("settingsControlGroupLabel"),
+    settingsFooterHint: el<HTMLSpanElement>("settingsFooterHint"),
   };
 
   let displays: DisplayDto[] = [];
@@ -102,6 +110,22 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     syncSlider(dom.setFps, dom.valFps, (v) => `${v} fps`);
     syncSlider(dom.setWidth, dom.valWidth, (v) => `${v} px`);
     syncSlider(dom.setQuality, dom.valQuality, (v) => `${v}%`);
+    syncSlider(dom.setTouchSensitivity, dom.valTouchSensitivity, (v) => `${v.toFixed(1)}×`);
+  }
+
+  function parseTouchMode(raw: string): TouchControlMode {
+    return raw === "direct" ? "direct" : "trackpad";
+  }
+
+  function syncControllerOnlyLabels(): void {
+    const info = options.getAppInfo();
+    const controllerOnly = info ? !info.host_supported || info.os === "android" : false;
+    dom.settingsTitle.textContent = controllerOnly ? "控制端设置" : "被控端设置";
+    dom.settingsNetGroupLabel.textContent = controllerOnly ? "文件接收" : "网络与显示";
+    dom.settingsControlGroupLabel.textContent = controllerOnly ? "外观偏好" : "控制选项";
+    dom.settingsFooterHint.textContent = controllerOnly
+      ? "修改后保存立即生效"
+      : "修改后保存立即生效，若被控服务运行中将自动应用";
   }
 
   function renderWinServiceSetting(): void {
@@ -190,7 +214,13 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     dom.setFps.value = String(clampNumber(String(loaded.fps), 60, 15, 60));
     dom.setWidth.value = String(clampNumber(String(loaded.max_width), 2560, 640, 3840));
     dom.setQuality.value = String(clampNumber(String(loaded.jpeg_quality), 78, 30, 95));
+    dom.setTouchMode.value = parseTouchMode(loaded.touch_mode);
+    const sens = Number.isFinite(loaded.touch_sensitivity)
+      ? Math.min(3, Math.max(0.5, loaded.touch_sensitivity))
+      : 1.2;
+    dom.setTouchSensitivity.value = sens.toFixed(1);
     syncAllSliders();
+    syncControllerOnlyLabels();
 
     dom.setPort.value = String(loaded.port);
     dom.setToken.value = loaded.token;
@@ -241,9 +271,11 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     renderDisplayOptions(current.display_id);
 
     try {
+      const info = options.getAppInfo();
+      const hostSupported = info ? info.host_supported && info.os !== "android" : true;
       const [loaded, displayList] = await Promise.all([
         loadSettings().catch(() => current),
-        listDisplays().catch(() => displays),
+        hostSupported ? listDisplays().catch(() => displays) : Promise.resolve<DisplayDto[]>([]),
       ]);
       if (token !== enterToken) return;
       displays = displayList;
@@ -298,6 +330,12 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
         5,
         3600,
       ),
+      touch_mode: parseTouchMode(dom.setTouchMode.value),
+      touch_sensitivity: (() => {
+        const parsed = Number(dom.setTouchSensitivity.value);
+        if (!Number.isFinite(parsed)) return savedSettings.touch_sensitivity ?? 1.2;
+        return Math.round(Math.min(3, Math.max(0.5, parsed)) * 10) / 10;
+      })(),
     };
 
     try {
@@ -337,6 +375,9 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
   );
   dom.setQuality.addEventListener("input", () =>
     syncSlider(dom.setQuality, dom.valQuality, (v) => `${v}%`),
+  );
+  dom.setTouchSensitivity.addEventListener("input", () =>
+    syncSlider(dom.setTouchSensitivity, dom.valTouchSensitivity, (v) => `${v.toFixed(1)}×`),
   );
   dom.setScreensaverEnabled.addEventListener("change", syncScreensaverFields);
   dom.setWinService.addEventListener("change", () => {

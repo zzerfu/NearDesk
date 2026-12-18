@@ -16,21 +16,8 @@ use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use neardesk_capture::{expected_frame_bytes, PixelFormat, RawFrame};
+pub use neardesk_protocol::VideoCodecPreference;
 use neardesk_protocol::VideoFormat;
-use serde::{Deserialize, Serialize};
-
-/// 编码策略偏好。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VideoCodecPreference {
-    /// 自动协商：主控端支持 H.264 且本机硬件编码可用时走 H.264，否则回落 JPEG。
-    #[default]
-    Auto,
-    /// 优先使用 H.264（若两端协商失败仍会安全回落 JPEG）。
-    H264,
-    /// 强制使用软件 JPEG。
-    Jpeg,
-}
 
 /// 编码参数。
 #[derive(Debug, Clone)]

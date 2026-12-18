@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-if (process.platform !== "win32") {
+if (
+  process.platform !== "win32" ||
+  process.env.TAURI_ENV_PLATFORM === "android" ||
+  process.env.TAURI_ENV_TARGET_TRIPLE?.includes("android")
+) {
   process.exit(0);
 }
 

@@ -323,13 +323,23 @@ export class H264WebCodecsDecoder {
       optimizeForLatency: true,
       hardwareAcceleration: "prefer-hardware",
     };
+    const fallbackConfig: VideoDecoderConfig = {
+      codec,
+      description,
+      optimizeForLatency: true,
+      hardwareAcceleration: "no-preference",
+    };
     try {
       decoder.configure({
         ...baseConfig,
         colorSpace: STREAM_COLOR_SPACE,
       });
     } catch {
-      decoder.configure(baseConfig);
+      try {
+        decoder.configure(baseConfig);
+      } catch {
+        decoder.configure(fallbackConfig);
+      }
     }
 
     this.decoder = decoder;

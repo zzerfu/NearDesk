@@ -132,6 +132,19 @@ impl From<serde_json::Error> for ProtocolError {
     }
 }
 
+/// 视频编码策略偏好（前后端设置与被控端配置共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecPreference {
+    /// 自动协商：主控端支持 H.264 且本机硬件编码可用时走 H.264，否则回落 JPEG。
+    #[default]
+    Auto,
+    /// 优先使用 H.264（若两端协商失败仍会安全回落 JPEG）。
+    H264,
+    /// 强制使用软件 JPEG。
+    Jpeg,
+}
+
 /// 视频编码格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -242,7 +255,7 @@ impl Default for ScreenInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub name: String,
-    /// `"macos"` / `"windows"` / `"linux"`。
+    /// `"macos"` / `"windows"` / `"linux"` / `"android"`。
     pub os: String,
     pub version: String,
     pub control_port: u16,

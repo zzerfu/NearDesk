@@ -10,8 +10,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// 非 Windows 不需要该边车；NEARDESK_FORCE_FETCH=1 可强制拉取用于验证链路。
-if (process.platform !== "win32" && !process.env.NEARDESK_FORCE_FETCH) {
+// 非 Windows 或构建 Android 目标时不需要该边车；NEARDESK_FORCE_FETCH=1 可强制拉取用于验证链路。
+if (
+  (process.platform !== "win32" ||
+    process.env.TAURI_ENV_PLATFORM === "android" ||
+    process.env.TAURI_ENV_TARGET_TRIPLE?.includes("android")) &&
+  !process.env.NEARDESK_FORCE_FETCH
+) {
   process.exit(0);
 }
 

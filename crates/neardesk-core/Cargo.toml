@@ -5,6 +5,16 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["host"]
+# 被控端（Host）编排能力；Android 控制端关闭此特性，仅保留局域网发现与文件接收能力。
+host = [
+    "dep:neardesk-capture",
+    "dep:neardesk-codec",
+    "dep:neardesk-input",
+    "neardesk-net/host",
+]
+
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
@@ -12,10 +22,10 @@ tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 neardesk-protocol.workspace = true
-neardesk-capture.workspace = true
-neardesk-codec.workspace = true
-neardesk-input.workspace = true
-neardesk-net.workspace = true
+neardesk-net = { workspace = true, default-features = false }
+neardesk-capture = { workspace = true, optional = true }
+neardesk-codec = { workspace = true, optional = true }
+neardesk-input = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Registry"] }

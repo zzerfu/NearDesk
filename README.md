@@ -1,14 +1,14 @@
 # NearDesk
 
-低延迟、跨平台、零云端中转的局域网双向远程控制工具（Windows ↔ macOS），基于 **Rust + Tauri v2 + WebCodecs** 构建。
+低延迟、跨平台、零云端中转的局域网远程控制工具（Windows ↔ macOS 双向互控，Android 控制端），基于 **Rust + Tauri v2 + WebCodecs** 构建。
 
 ## 核心特性
 
 - **100% 局域网直连**：无第三方中转服务器，数据不出内网。
-- **对称架构**：同一套应用既可作为被控端（Host），也可作为主控端（Viewer）。
+- **桌面双向 + 安卓控制端**：Windows / macOS 既可作为被控端（Host）也可作为主控端（Viewer）；Android 专为控制端设计（不包含被控功能）。
 - **局域网自动发现**：基于 UDP 广播发现同网段在线设备，免手动查 IP。
-- **低延迟管线**：支持硬件编码（VideoToolbox / AMF / NVENC / QSV）与前端 WebCodecs 硬件解码。
-- **跨平台输入适配**：归一化坐标消除 DPI / Retina 缩放偏移，支持 `Cmd` / `Ctrl` 修饰键智能映射。
+- **低延迟管线**：支持硬件编码（VideoToolbox / AMF / NVENC / QSV）与前端 WebCodecs 硬件解码（不支持时自动回落 JPEG）。
+- **跨平台输入适配**：归一化坐标消除 DPI / Retina 缩放偏移，支持 `Cmd` / `Ctrl` 修饰键智能映射，Android 端提供触控板模式、直接触控模式、双指缩放/滚轮与快捷按键栏。
 
 ## 性能统计说明
 
@@ -32,11 +32,12 @@ NearDesk/
 │   ├── neardesk-service/           # Windows SYSTEM 输入服务（Session 0 调度 + Session N 注入代理）
 │   ├── neardesk-net/               # 局域网发现、TCP 控制通道、本地 WS 推流
 │   └── neardesk-core/              # Host / Viewer 会话编排核心
-├── src-tauri/                      # Tauri v2 桌面宿主与平台权限清单
+├── src-tauri/                      # Tauri v2 宿主（桌面端 + Android 控制端）与平台配置
 │   └── platform/
+│       ├── android/                # MainActivity 桥接与局域网网络安全配置
 │       ├── macos/                  # Info.plist & entitlements.plist
 │       └── windows/                # PerMonitorV2 DPI app.manifest
-└── src/                            # 前端界面与 WebCodecs 渲染引擎
+└── src/                            # 前端界面、WebCodecs 渲染与移动端触控引擎
 ```
 
 ## 快速开始
@@ -54,11 +55,31 @@ cargo check --workspace --exclude neardesk-app
 # 2. 安装前端依赖（初始化前端模板后）
 npm install
 
-# 3. 启动 Tauri 开发模式
+# 3. 启动 Tauri 桌面开发模式
 npm run tauri dev
 ```
 
+### Android 控制端构建（仅主控，不含被控）
+
+前置环境：JDK 17+、Android SDK（API 34+）、Android NDK，以及 Rust Android 目标：
+
+```bash
+# 1. 安装 Rust Android ARM64 编译目标
+rustup target add aarch64-linux-android
+
+# 2. 初始化 Android 工程并应用 NearDesk 定制配置（权限、明文局域网 ws://、MulticastLock、屏幕常亮/沉浸式桥接）
+npm run android:init
+
+# 3. 连接真机调试或打包 APK
+npm run android:dev
+npm run android:build
+```
+
+> 也可以直接在桌面浏览器访问 `npm run dev` 后打开 `http://localhost:5173/?android=1` 预览 Android 控制端界面，或运行 GitHub Actions 中的 `Build Android APK` 工作流直接产出可安装的 APK。
+
 ## 平台权限说明
+
+- **Android（控制端）**：仅申请网络与 Wi-Fi 局域网发现权限（`INTERNET` / `ACCESS_WIFI_STATE` / `CHANGE_WIFI_MULTICAST_STATE`），不需要录屏或无障碍权限；支持触控板模式（单指滑移光标、轻点左键、双击按住拖拽、双指轻点右键、双指滚轮/捏合缩放、三指呼出工具栏）与直接触控模式，并提供 `Ctrl`/`Alt`/`Shift`/`Win`/`Esc`/方向键/常用组合键快捷条与全屏横竖屏切换。
 
 - **macOS**：运行被控端（Host）时，需在「系统设置 → 隐私与安全性」中授予应用 **录屏与系统录音** 及 **辅助功能** 权限。
 - **Windows**：

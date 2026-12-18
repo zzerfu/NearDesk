@@ -56,7 +56,128 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'NearDesk v__VERSION__'
-          releaseBody: 'NearDesk 局域网双向远程控制安装包（Windows / macOS）。'
+          releaseBody: 'NearDesk 局域网远程控制安装包（Windows / macOS 双向 + Android 控制端）。'
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  build-android-release:
+    needs: build-release
+    if: always() && (needs.build-release.result == 'success' || needs.build-release.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        run: |
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d "$SDK_DIR/ndk/"* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018"
+            NDK_DIR="$SDK_DIR/ndk/27.2.12479018"
+          fi
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable + Android ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize & build Android APK
+        run: |
+          npx tauri android init --ci --skip-targets-install
+          node scripts/setup-android.mjs
+          npx tauri android build --apk --target aarch64
+
+      - name: Sign & upload Android APK to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          BUILD_TOOLS="$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APK_IN="$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n 1)"
+          if [ -z "$APK_IN" ]; then
+            echo "未找到生成的 APK 文件"
+            exit 1
+          fi
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="v${VERSION}"
+          APK_ALIGNED="aligned.apk"
+          APK_OUT="NearDesk-v${VERSION}-android-arm64.apk"
+
+          "$ZIPALIGN" -f -p 4 "$APK_IN" "$APK_ALIGNED"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > release.keystore
+            "$APKSIGNER" sign \
+              --ks release.keystore \
+              --ks-pass "pass:${ANDROID_KEYSTORE_PASSWORD}" \
+              --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+              --key-pass "pass:${ANDROID_KEY_PASSWORD}" \
+              --out "$APK_OUT" \
+              "$APK_ALIGNED"
+          else
+            keytool -genkeypair -v -keystore adhoc.keystore \
+              -alias neardesk -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass neardesk -keypass neardesk \
+              -dname "CN=NearDesk, OU=Mobile, O=NearDesk, L=LAN, ST=LAN, C=CN"
+            "$APKSIGNER" sign \
+              --ks adhoc.keystore \
+              --ks-pass pass:neardesk \
+              --ks-key-alias neardesk \
+              --key-pass pass:neardesk \
+              --out "$APK_OUT" \
+              "$APK_ALIGNED"
+          fi
+          rm -f "$APK_ALIGNED" release.keystore adhoc.keystore
+
+          # 通过 REST API 定位草稿或已发布的 Release，避免 gh release upload 对草稿按 tag 查找失败。
+          RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" --jq "map(select(.tag_name == \"${TAG}\"))[0].id // empty")"
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
+              -X POST \
+              -f tag_name="${TAG}" \
+              -f name="NearDesk ${TAG}" \
+              -f body="NearDesk 局域网远程控制安装包（Windows / macOS 双向 + Android 控制端）。" \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')"
+          fi
+          EXISTING_ASSET_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq "map(select(.name == \"${APK_OUT}\"))[0].id // empty")"
+          if [ -n "$EXISTING_ASSET_ID" ]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${EXISTING_ASSET_ID}"
+          fi
+          curl -fsSL \
+            -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            --data-binary "@${APK_OUT}" \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${APK_OUT}" >/dev/null
+          echo "已上传 ${APK_OUT} 至 Release ${TAG} (id=${RELEASE_ID})"

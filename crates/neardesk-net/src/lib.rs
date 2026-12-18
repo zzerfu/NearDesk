@@ -1,6 +1,7 @@
 //! 局域网层：设备发现 + 控制/视频会话。
 
 mod discovery;
+#[cfg(feature = "host")]
 mod session;
 mod transfer;
 
@@ -8,6 +9,7 @@ pub use discovery::{
     scan_peers, scan_peers_excluding, spawn_responder, usable_physical_nics, DiscoveredPeer,
     DiscoveryResponder, NicSubnet,
 };
+#[cfg(feature = "host")]
 pub use session::{
     advertise, default_audio_source_factory, default_source_factory, AudioSourceFactory,
     HostServer, SessionEvent, SessionOptions, SourceFactory, StreamStats,
