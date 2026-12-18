@@ -27,3 +27,9 @@ Desktop.ini
 !.vscode/extensions.json
 .idea/
 *.swp
+
+# Signing keys (never commit private keys or keystores)
+.neardesk-signing/
+*.p12
+*.keystore
+*.jks
