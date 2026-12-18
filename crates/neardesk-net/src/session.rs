@@ -1278,13 +1278,12 @@ async fn reader_loop(
                                         }
                                     }
                                 }
-                            } else if let Some(guard) = slot.take() {
-                                let _ =
-                                    tokio::task::spawn_blocking(move || drop(guard)).await;
                             } else {
-                                let _ = tokio::task::spawn_blocking(
-                                    neardesk_capture::unmute_host_audio,
-                                )
+                                let guard = slot.take();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    drop(guard);
+                                    let _ = neardesk_capture::unmute_host_audio();
+                                })
                                 .await;
                             }
                         }

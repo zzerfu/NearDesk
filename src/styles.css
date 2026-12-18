@@ -3122,11 +3122,17 @@ html.platform-android .hud-kbps {
 
 html.platform-android .player-dock {
   max-width: calc(100% - 12px);
-  padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
 }
 
 html.platform-android .player-dock-handle {
   padding: 8px 22px calc(7px + env(safe-area-inset-bottom, 0px));
+}
+
+html.platform-android .player-dock.is-expanded .player-dock-handle {
+  opacity: 0.9;
+  pointer-events: auto;
+  transform: translateX(-50%);
 }
 
 html.platform-android .player-bar {
@@ -3146,9 +3152,10 @@ html.platform-android .player-btn {
 }
 
 html.platform-android .audio-popover,
+html.platform-android .shortcut-bar,
 html.platform-android .text-popover,
 html.platform-android .file-popover {
-  bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(86px + env(safe-area-inset-bottom, 0px));
 }
 
 /* Android 触摸屏抑制粘滞 :hover 与按钮残留焦点框，避免菜单关闭后按钮仍停留在被点击样式 */
@@ -3233,6 +3240,208 @@ html.platform-android .peer:hover {
   border-color: var(--line);
   transform: none;
   box-shadow: var(--inner-highlight), var(--shadow-card);
+}
+
+/* Android 自定义下拉列表（修复 WebView 原生 select 二次点击先关后开闪烁） */
+.nd-native-select-hidden {
+  display: none !important;
+}
+
+.nd-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+}
+
+.nd-select-trigger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.nd-select-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nd-select-chevron {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  opacity: 0.72;
+  transition: transform 0.16s ease;
+}
+
+.nd-select-trigger.is-open .nd-select-chevron {
+  transform: rotate(180deg);
+}
+
+.nd-select-trigger.is-form {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.nd-select-trigger.is-form.is-open {
+  border-color: var(--accent);
+  background: var(--input-focus-bg);
+}
+
+.nd-select-trigger.is-player {
+  height: 28px;
+  max-width: 132px;
+  padding: 0 8px 0 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-pill);
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #eceef2;
+  font-size: 11px;
+  flex: none;
+}
+
+.nd-select-trigger.is-player .nd-select-chevron {
+  width: 12px;
+  height: 12px;
+  color: #aab2c0;
+}
+
+.nd-select-trigger.is-player.is-open {
+  background-color: rgba(59, 130, 246, 0.25);
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #fff;
+}
+
+.nd-select-menu {
+  position: fixed;
+  z-index: 60;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-popover);
+  backdrop-filter: blur(16px);
+  display: grid;
+  gap: 3px;
+}
+
+.nd-select-menu.is-form {
+  background: var(--popover-bg);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+}
+
+.nd-select-menu.is-player {
+  background: rgba(16, 18, 22, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #f1f5f9;
+}
+
+.nd-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+
+.nd-select-menu.is-player .nd-select-option {
+  min-height: 36px;
+  font-size: 12.5px;
+}
+
+.nd-select-option-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.nd-select-check {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  color: var(--accent);
+  opacity: 0;
+}
+
+.nd-select-menu.is-player .nd-select-check {
+  color: #60a5fa;
+}
+
+.nd-select-option.is-selected {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  font-weight: 500;
+}
+
+.nd-select-menu.is-player .nd-select-option.is-selected {
+  background: rgba(59, 130, 246, 0.24);
+  border-color: rgba(96, 165, 250, 0.55);
+  color: #fff;
+}
+
+.nd-select-option.is-selected .nd-select-check {
+  opacity: 1;
+}
+
+.nd-select-option:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+html.platform-android .nd-select-trigger.is-form:focus,
+html.platform-android .nd-select-trigger.is-form:focus-visible {
+  border-color: var(--line-strong);
+}
+
+html.platform-android .nd-select-trigger.is-form.is-open:focus,
+html.platform-android .nd-select-trigger.is-form.is-open:focus-visible {
+  border-color: var(--accent);
+}
+
+html.platform-android .nd-select-trigger.is-player:focus,
+html.platform-android .nd-select-trigger.is-player:focus-visible {
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+html.platform-android .nd-select-trigger.is-player.is-open:focus,
+html.platform-android .nd-select-trigger.is-player.is-open:focus-visible {
+  border-color: rgba(96, 165, 250, 0.55);
+}
+
+html.platform-android .nd-select-option:focus,
+html.platform-android .nd-select-option:focus-visible {
+  border-color: transparent;
+}
+
+html.platform-android .nd-select-option.is-selected:focus,
+html.platform-android .nd-select-option.is-selected:focus-visible {
+  border-color: var(--accent-border);
+}
+
+html.platform-android .nd-select-menu.is-player .nd-select-option.is-selected:focus,
+html.platform-android .nd-select-menu.is-player .nd-select-option.is-selected:focus-visible {
+  border-color: rgba(96, 165, 250, 0.55);
 }
 
 html.platform-android .page-foot {

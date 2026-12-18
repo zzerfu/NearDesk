@@ -5,6 +5,12 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: '所有平台打包上传完成后自动发布为正式版（取消草稿状态）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -115,6 +121,8 @@ jobs:
       - name: Sign & upload Android APK to Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_RELEASE: ${{ github.event_name == 'push' || inputs.publish == true }}
+          DESKTOP_RESULT: ${{ needs.build-release.result }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -181,3 +189,15 @@ jobs:
             --data-binary "@${APK_OUT}" \
             "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${APK_OUT}" >/dev/null
           echo "已上传 ${APK_OUT} 至 Release ${TAG} (id=${RELEASE_ID})"
+
+          if [ "${PUBLISH_RELEASE}" = "true" ]; then
+            if [ "${DESKTOP_RESULT}" != "success" ]; then
+              echo "桌面端构建未全部成功（result=${DESKTOP_RESULT}），保持草稿状态不发布正式版"
+              exit 1
+            fi
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+              -F draft=false \
+              -F prerelease=false \
+              -f target_commitish="${GITHUB_SHA}" >/dev/null
+            echo "已发布正式版 Release ${TAG} (id=${RELEASE_ID})"
+          fi

@@ -388,12 +388,18 @@ struct AudioObjectPropertyAddress {
 }
 
 const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+const K_AUDIO_HARDWARE_PROPERTY_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
 const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"dOut");
+const K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE: u32 = u32::from_be_bytes(*b"sOut");
+const K_AUDIO_DEVICE_PROPERTY_STREAMS: u32 = u32::from_be_bytes(*b"stm#");
+const K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE: u32 = u32::from_be_bytes(*b"tran");
 const K_AUDIO_DEVICE_PROPERTY_MUTE: u32 = u32::from_be_bytes(*b"mute");
 const K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR: u32 = u32::from_be_bytes(*b"volm");
 const K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
 const K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: u32 = u32::from_be_bytes(*b"outp");
 const K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: u32 = 0;
+const K_AUDIO_DEVICE_TRANSPORT_TYPE_BUILT_IN: u32 = u32::from_be_bytes(*b"bltn");
+const K_AUDIO_DEVICE_TRANSPORT_TYPE_VIRTUAL: u32 = u32::from_be_bytes(*b"virt");
 
 #[link(name = "CoreAudio", kind = "framework")]
 unsafe extern "C" {
@@ -405,6 +411,13 @@ unsafe extern "C" {
         object_id: u32,
         address: *const AudioObjectPropertyAddress,
         out_is_settable: *mut u8,
+    ) -> i32;
+    fn AudioObjectGetPropertyDataSize(
+        object_id: u32,
+        address: *const AudioObjectPropertyAddress,
+        qualifier_data_size: u32,
+        qualifier_data: *const std::ffi::c_void,
+        out_data_size: *mut u32,
     ) -> i32;
     fn AudioObjectGetPropertyData(
         object_id: u32,
@@ -424,9 +437,21 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-enum SavedMacAudioRestore {
+enum DeviceMuteRestore {
     Mute { device_id: u32, elements: Vec<(u32, u32)> },
     Volume { device_id: u32, elements: Vec<(u32, f32)> },
+}
+
+enum SavedMacAudioRestore {
+    Direct(DeviceMuteRestore),
+    /// 默认输出设备（如 HDMI / DisplayPort 外接显示器）不支持硬件静音或音量控制时，
+    /// 临时将系统默认输出切换至已静音的其他输出设备（优先内建扬声器），恢复时切回原设备并还原状态。
+    SwitchedDevice {
+        original_default: u32,
+        original_system_default: Option<u32>,
+        target_device: u32,
+        target_restore: Option<DeviceMuteRestore>,
+    },
     AppleScript,
 }
 
@@ -438,9 +463,9 @@ enum MuteAttempt<T> {
 
 static SAVED_HOST_MUTE: Mutex<Option<SavedMacAudioRestore>> = Mutex::new(None);
 
-fn default_output_device() -> Result<u32> {
+fn get_system_device(selector: u32) -> Result<u32> {
     let addr = AudioObjectPropertyAddress {
-        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+        m_selector: selector,
         m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
         m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
     };
@@ -457,9 +482,111 @@ fn default_output_device() -> Result<u32> {
         )
     };
     if status != 0 || device_id == 0 {
-        return Err(anyhow!("获取 macOS 默认音频输出设备失败（status={status}）"));
+        return Err(anyhow!("获取 macOS 系统音频设备失败（status={status}）"));
     }
     Ok(device_id)
+}
+
+fn set_system_device(selector: u32, device_id: u32) -> Result<()> {
+    let addr = AudioObjectPropertyAddress {
+        m_selector: selector,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let status = unsafe {
+        AudioObjectSetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            0,
+            std::ptr::null(),
+            std::mem::size_of::<u32>() as u32,
+            (&device_id as *const u32).cast(),
+        )
+    };
+    if status != 0 {
+        return Err(anyhow!("切换 macOS 系统音频设备失败（status={status}）"));
+    }
+    Ok(())
+}
+
+fn default_output_device() -> Result<u32> {
+    get_system_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE)
+}
+
+fn list_audio_devices() -> Vec<u32> {
+    let addr = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_HARDWARE_PROPERTY_DEVICES,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut size: u32 = 0;
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+        )
+    };
+    if status != 0 || size < std::mem::size_of::<u32>() as u32 {
+        return Vec::new();
+    }
+    let count = (size as usize) / std::mem::size_of::<u32>();
+    let mut devices = vec![0u32; count];
+    let get_status = unsafe {
+        AudioObjectGetPropertyData(
+            K_AUDIO_OBJECT_SYSTEM_OBJECT,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            devices.as_mut_ptr().cast(),
+        )
+    };
+    if get_status != 0 {
+        return Vec::new();
+    }
+    devices.truncate((size as usize) / std::mem::size_of::<u32>());
+    devices
+}
+
+fn device_has_output_streams(device_id: u32) -> bool {
+    let addr = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_DEVICE_PROPERTY_STREAMS,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut size: u32 = 0;
+    let status = unsafe {
+        AudioObjectGetPropertyDataSize(device_id, &addr, 0, std::ptr::null(), &mut size)
+    };
+    status == 0 && size >= std::mem::size_of::<u32>() as u32
+}
+
+fn device_transport_type(device_id: u32) -> u32 {
+    let addr = AudioObjectPropertyAddress {
+        m_selector: K_AUDIO_DEVICE_PROPERTY_TRANSPORT_TYPE,
+        m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        m_element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+    let mut transport: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            device_id,
+            &addr,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&mut transport as *mut u32).cast(),
+        )
+    };
+    if status == 0 {
+        transport
+    } else {
+        0
+    }
 }
 
 fn is_property_settable(device_id: u32, addr: &AudioObjectPropertyAddress) -> bool {
@@ -469,6 +596,25 @@ fn is_property_settable(device_id: u32, addr: &AudioObjectPropertyAddress) -> bo
     let mut settable: u8 = 0;
     let status = unsafe { AudioObjectIsPropertySettable(device_id, addr, &mut settable) };
     status == 0 && settable != 0
+}
+
+fn device_supports_mute_or_volume(device_id: u32) -> bool {
+    for selector in [
+        K_AUDIO_DEVICE_PROPERTY_MUTE,
+        K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+    ] {
+        for element in [K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN, 1u32, 2u32] {
+            let addr = AudioObjectPropertyAddress {
+                m_selector: selector,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                m_element: element,
+            };
+            if is_property_settable(device_id, &addr) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn try_mute_via_property(device_id: u32, elements: &[u32]) -> MuteAttempt<(u32, u32)> {
@@ -595,23 +741,207 @@ fn try_mute_via_volume(device_id: u32, elements: &[u32]) -> MuteAttempt<(u32, f3
     }
 }
 
+enum DirectMuteOutcome {
+    Muted(DeviceMuteRestore),
+    AlreadyMuted,
+    Unavailable,
+}
+
+fn try_mute_device_directly(device_id: u32) -> DirectMuteOutcome {
+    // 优先使用 CoreAudio 输出设备静音属性（ScreenCaptureKit 仍在混音上游采集完整系统音频）。
+    for elements in [
+        &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN][..],
+        &[1u32, 2u32][..],
+    ] {
+        match try_mute_via_property(device_id, elements) {
+            MuteAttempt::Muted(changed) => {
+                return DirectMuteOutcome::Muted(DeviceMuteRestore::Mute {
+                    device_id,
+                    elements: changed,
+                });
+            }
+            MuteAttempt::AlreadyMuted => return DirectMuteOutcome::AlreadyMuted,
+            MuteAttempt::Unavailable => {}
+        }
+    }
+
+    // 某些声卡不支持 Mute 属性但支持音量标量，回退为暂将输出音量归零并记住原音量。
+    for elements in [
+        &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN][..],
+        &[1u32, 2u32][..],
+    ] {
+        match try_mute_via_volume(device_id, elements) {
+            MuteAttempt::Muted(changed) => {
+                return DirectMuteOutcome::Muted(DeviceMuteRestore::Volume {
+                    device_id,
+                    elements: changed,
+                });
+            }
+            MuteAttempt::AlreadyMuted => return DirectMuteOutcome::AlreadyMuted,
+            MuteAttempt::Unavailable => {}
+        }
+    }
+
+    DirectMuteOutcome::Unavailable
+}
+
+fn restore_device_mute(restore: DeviceMuteRestore) {
+    match restore {
+        DeviceMuteRestore::Mute {
+            device_id,
+            elements,
+        } => {
+            for (element, prev) in elements {
+                let addr = AudioObjectPropertyAddress {
+                    m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                    m_element: element,
+                };
+                unsafe {
+                    let _ = AudioObjectSetPropertyData(
+                        device_id,
+                        &addr,
+                        0,
+                        std::ptr::null(),
+                        std::mem::size_of::<u32>() as u32,
+                        (&prev as *const u32).cast(),
+                    );
+                }
+            }
+        }
+        DeviceMuteRestore::Volume {
+            device_id,
+            elements,
+        } => {
+            for (element, prev) in elements {
+                let addr = AudioObjectPropertyAddress {
+                    m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
+                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                    m_element: element,
+                };
+                unsafe {
+                    let _ = AudioObjectSetPropertyData(
+                        device_id,
+                        &addr,
+                        0,
+                        std::ptr::null(),
+                        std::mem::size_of::<f32>() as u32,
+                        (&prev as *const f32).cast(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn try_mute_via_fallback_output_device(original_default: u32) -> Result<SavedMacAudioRestore> {
+    let mut candidates: Vec<(u8, u32)> = list_audio_devices()
+        .into_iter()
+        .filter(|&id| {
+            id != original_default
+                && device_has_output_streams(id)
+                && device_supports_mute_or_volume(id)
+        })
+        .map(|id| {
+            let priority = match device_transport_type(id) {
+                // 优先选择内建扬声器（硬件时钟稳定，不会导致浏览器/播放器卡顿），其次虚拟设备，再其次其他设备。
+                K_AUDIO_DEVICE_TRANSPORT_TYPE_BUILT_IN => 0,
+                K_AUDIO_DEVICE_TRANSPORT_TYPE_VIRTUAL => 1,
+                _ => 2,
+            };
+            (priority, id)
+        })
+        .collect();
+    candidates.sort_by_key(|&(priority, id)| (priority, id));
+
+    let original_system_default =
+        get_system_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE)
+            .ok()
+            .filter(|&id| id == original_default);
+
+    for (_, target_device) in candidates {
+        let target_restore = match try_mute_device_directly(target_device) {
+            DirectMuteOutcome::Muted(r) => Some(r),
+            DirectMuteOutcome::AlreadyMuted => None,
+            DirectMuteOutcome::Unavailable => continue,
+        };
+
+        if set_system_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE, target_device).is_err()
+        {
+            if let Some(r) = target_restore {
+                restore_device_mute(r);
+            }
+            continue;
+        }
+
+        if original_system_default.is_some() {
+            let _ = set_system_device(
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE,
+                target_device,
+            );
+        }
+
+        if default_output_device().ok() == Some(target_device) {
+            return Ok(SavedMacAudioRestore::SwitchedDevice {
+                original_default,
+                original_system_default,
+                target_device,
+                target_restore,
+            });
+        }
+
+        // 切换未生效时立即回滚目标设备状态，避免留下副作用。
+        let _ = set_system_device(
+            K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+            original_default,
+        );
+        if let Some(sys_dev) = original_system_default {
+            let _ = set_system_device(
+                K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE,
+                sys_dev,
+            );
+        }
+        if let Some(r) = target_restore {
+            restore_device_mute(r);
+        }
+    }
+
+    Err(anyhow!(
+        "当前默认输出设备不支持硬件静音，且未找到可用的备用静音输出设备"
+    ))
+}
+
 fn try_mute_via_osascript() -> Result<bool> {
     let check = std::process::Command::new("osascript")
         .args(["-e", "output muted of (get volume settings)"])
         .output()?;
     if check.status.success() {
-        let stdout = String::from_utf8_lossy(&check.stdout);
-        if stdout.trim().eq_ignore_ascii_case("true") {
+        let stdout = String::from_utf8_lossy(&check.stdout).trim().to_string();
+        if stdout.eq_ignore_ascii_case("true") {
             return Ok(false);
+        }
+        if stdout.eq_ignore_ascii_case("missing value") {
+            return Err(anyhow!("当前输出设备不支持系统音量静音"));
         }
     }
     let status = std::process::Command::new("osascript")
         .args(["-e", "set volume with output muted"])
         .status()?;
-    if status.success() {
+    if !status.success() {
+        return Err(anyhow!("osascript 静音失败（status={status}）"));
+    }
+    // 二次校验是否真正静音，避免在 HDMI / DisplayPort 显示器上 osascript 静默返回成功但无效果。
+    let verify = std::process::Command::new("osascript")
+        .args(["-e", "output muted of (get volume settings)"])
+        .output()?;
+    if verify.status.success()
+        && String::from_utf8_lossy(&verify.stdout)
+            .trim()
+            .eq_ignore_ascii_case("true")
+    {
         Ok(true)
     } else {
-        Err(anyhow!("osascript 静音失败（status={status}）"))
+        Err(anyhow!("当前输出设备不支持 osascript 静音"))
     }
 }
 
@@ -652,49 +982,35 @@ pub(crate) fn mute_host_output() -> Result<()> {
         return Ok(());
     }
 
-    if let Ok(device_id) = default_output_device() {
-        // 优先使用 CoreAudio 输出设备静音属性（ScreenCaptureKit 仍在混音上游采集完整系统音频）。
-        for elements in [
-            &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN][..],
-            &[1u32, 2u32][..],
-        ] {
-            match try_mute_via_property(device_id, elements) {
-                MuteAttempt::Muted(changed) => {
-                    *guard = Some(SavedMacAudioRestore::Mute {
-                        device_id,
-                        elements: changed,
-                    });
-                    return Ok(());
-                }
-                MuteAttempt::AlreadyMuted => return Ok(()),
-                MuteAttempt::Unavailable => {}
+    let orig_device = default_output_device().ok();
+    if let Some(device_id) = orig_device {
+        match try_mute_device_directly(device_id) {
+            DirectMuteOutcome::Muted(restore) => {
+                *guard = Some(SavedMacAudioRestore::Direct(restore));
+                return Ok(());
             }
-        }
-
-        // 某些外接声卡 / DisplayPort 音频不支持 Mute 属性，回退为暂将输出音量归零并记住原音量。
-        for elements in [
-            &[K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN][..],
-            &[1u32, 2u32][..],
-        ] {
-            match try_mute_via_volume(device_id, elements) {
-                MuteAttempt::Muted(changed) => {
-                    *guard = Some(SavedMacAudioRestore::Volume {
-                        device_id,
-                        elements: changed,
-                    });
-                    return Ok(());
-                }
-                MuteAttempt::AlreadyMuted => return Ok(()),
-                MuteAttempt::Unavailable => {}
-            }
+            DirectMuteOutcome::AlreadyMuted => return Ok(()),
+            DirectMuteOutcome::Unavailable => {}
         }
     }
 
-    // 兜底：通过 macOS 系统音频控制接口静音（覆盖部分虚拟声卡 / 蓝牙 / HDMI 场景）。
-    if try_mute_via_osascript()? {
-        *guard = Some(SavedMacAudioRestore::AppleScript);
+    // 若默认设备不支持直接 CoreAudio 静音，先尝试经二次校验的 osascript（覆盖部分蓝牙/虚拟声卡）。
+    if let Ok(changed) = try_mute_via_osascript() {
+        if changed {
+            *guard = Some(SavedMacAudioRestore::AppleScript);
+        }
+        return Ok(());
     }
-    Ok(())
+
+    // HDMI / DisplayPort 外接显示器等无硬件音量/静音控制的设备：
+    // 先将备用输出设备静音，再临时切换系统默认输出至该静音设备（断开或取消静音时自动切回）。
+    if let Some(device_id) = orig_device {
+        let switched = try_mute_via_fallback_output_device(device_id)?;
+        *guard = Some(switched);
+        return Ok(());
+    }
+
+    Err(anyhow!("无法静音 macOS 本机音频输出"))
 }
 
 pub(crate) fn unmute_host_output() -> Result<()> {
@@ -718,48 +1034,34 @@ pub(crate) fn restore_host_output() {
     };
 
     match saved {
-        SavedMacAudioRestore::Mute {
-            device_id,
-            elements,
+        SavedMacAudioRestore::Direct(restore) => {
+            restore_device_mute(restore);
+        }
+        SavedMacAudioRestore::SwitchedDevice {
+            original_default,
+            original_system_default,
+            target_device,
+            target_restore,
         } => {
-            for (element, prev) in elements {
-                let addr = AudioObjectPropertyAddress {
-                    m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
-                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
-                    m_element: element,
-                };
-                unsafe {
-                    let _ = AudioObjectSetPropertyData(
-                        device_id,
-                        &addr,
-                        0,
-                        std::ptr::null(),
-                        std::mem::size_of::<u32>() as u32,
-                        (&prev as *const u32).cast(),
+            // 必须先将默认输出切回原设备，再恢复临时设备的静音状态，避免恢复瞬间从内建扬声器漏音。
+            if default_output_device().ok() == Some(target_device) {
+                let _ = set_system_device(
+                    K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                    original_default,
+                );
+            }
+            if let Some(sys_dev) = original_system_default {
+                if get_system_device(K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE).ok()
+                    == Some(target_device)
+                {
+                    let _ = set_system_device(
+                        K_AUDIO_HARDWARE_PROPERTY_DEFAULT_SYSTEM_OUTPUT_DEVICE,
+                        sys_dev,
                     );
                 }
             }
-        }
-        SavedMacAudioRestore::Volume {
-            device_id,
-            elements,
-        } => {
-            for (element, prev) in elements {
-                let addr = AudioObjectPropertyAddress {
-                    m_selector: K_AUDIO_DEVICE_PROPERTY_VOLUME_SCALAR,
-                    m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
-                    m_element: element,
-                };
-                unsafe {
-                    let _ = AudioObjectSetPropertyData(
-                        device_id,
-                        &addr,
-                        0,
-                        std::ptr::null(),
-                        std::mem::size_of::<f32>() as u32,
-                        (&prev as *const f32).cast(),
-                    );
-                }
+            if let Some(restore) = target_restore {
+                restore_device_mute(restore);
             }
         }
         SavedMacAudioRestore::AppleScript => {
@@ -767,5 +1069,51 @@ pub(crate) fn restore_host_output() {
                 .args(["-e", "set volume without output muted"])
                 .status();
         }
+    }
+}
+
+#[cfg(test)]
+mod macos_mute_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "modifies live macOS audio output briefly"]
+    fn live_mute_and_restore_roundtrip() {
+        let before = default_output_device().expect("default output device");
+        mute_host_output().expect("mute_host_output should succeed");
+        let during = default_output_device().expect("default output device during mute");
+        // 无论原设备是否支持硬件静音，此时生效中的默认输出设备必须已被静音或归零。
+        let mut is_muted = false;
+        for element in [K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN, 1, 2] {
+            let addr = AudioObjectPropertyAddress {
+                m_selector: K_AUDIO_DEVICE_PROPERTY_MUTE,
+                m_scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT,
+                m_element: element,
+            };
+            if is_property_settable(during, &addr) {
+                let mut val: u32 = 0;
+                let mut sz = std::mem::size_of::<u32>() as u32;
+                let st = unsafe {
+                    AudioObjectGetPropertyData(
+                        during,
+                        &addr,
+                        0,
+                        std::ptr::null(),
+                        &mut sz,
+                        (&mut val as *mut u32).cast(),
+                    )
+                };
+                if st == 0 && val != 0 {
+                    is_muted = true;
+                }
+            }
+        }
+        println!("before={before}, during={during}, during_muted={is_muted}");
+        assert!(is_muted, "静音后当前生效输出设备应处于静音状态");
+
+        restore_host_output();
+        let after = default_output_device().expect("default output device after restore");
+        println!("after={after}");
+        assert_eq!(after, before, "恢复后应切回原始默认输出设备");
     }
 }

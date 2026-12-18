@@ -45,6 +45,7 @@ import {
   viewerFileReset,
 } from "./api";
 import { PcmAudioPlayer } from "./audio";
+import { createMobileSelectController, type MobileSelectController } from "./mobile-select";
 import { createPermissionsPanel, type PermissionsPanelController } from "./permissions-panel";
 import { createSettingsPanel, type SettingsPanelController } from "./settings-panel";
 import { createTouchInputController, type TouchInputController } from "./touch-input";
@@ -143,7 +144,6 @@ const dom = {
   btnShortcutBar: el<HTMLButtonElement>("btnShortcutBar"),
   btnResetZoom: el<HTMLButtonElement>("btnResetZoom"),
   btnRotateScreen: el<HTMLButtonElement>("btnRotateScreen"),
-  btnCollapseDock: el<HTMLButtonElement>("btnCollapseDock"),
   viewerQuality: el<HTMLSelectElement>("viewerQuality"),
   viewerDisplay: el<HTMLSelectElement>("viewerDisplay"),
   btnTextToggle: el<HTMLButtonElement>("btnTextToggle"),
@@ -212,6 +212,7 @@ let settingsPanel: SettingsPanelController | null = null;
 let transfersPanel: TransfersPanelController | null = null;
 let permissionsPanel: PermissionsPanelController | null = null;
 let touchInput: TouchInputController | null = null;
+let mobileSelects: MobileSelectController | null = null;
 let isAndroidMode = detectInitialAndroid();
 let remoteHostOs = "";
 let remoteSwapCmdCtrl = false;
@@ -372,6 +373,33 @@ function sendShortcutCombo(combo: string): void {
   }
 }
 
+function ensureMobileSelects(): void {
+  if (!isAndroidMode) return;
+  if (!mobileSelects) {
+    mobileSelects = createMobileSelectController({
+      onBeforeOpen: (variant) => {
+        if (variant === "player") {
+          closeAllViewerPopovers(false);
+          expandPlayerBar();
+        }
+      },
+      shouldDeferOutsideClose: (target, variant) =>
+        variant === "player" && target === dom.canvas,
+    });
+  }
+  const setTouchMode = document.getElementById("setTouchMode");
+  if (setTouchMode instanceof HTMLSelectElement) {
+    mobileSelects.attach({ select: setTouchMode, variant: "form" });
+  }
+  const setTheme = document.getElementById("setTheme");
+  if (setTheme instanceof HTMLSelectElement) {
+    mobileSelects.attach({ select: setTheme, variant: "form" });
+  }
+  mobileSelects.attach({ select: dom.viewerQuality, variant: "player" });
+  mobileSelects.attach({ select: dom.viewerDisplay, variant: "player" });
+  mobileSelects.syncAll();
+}
+
 function applyPlatformModeUi(): void {
   const controllerOnly = isControllerOnly();
   isAndroidMode = isAndroidMode || (appInfo?.os ?? "") === "android";
@@ -382,7 +410,7 @@ function applyPlatformModeUi(): void {
   dom.btnRightClick.classList.toggle("hidden", !isAndroidMode);
   dom.btnShortcutBar.classList.toggle("hidden", !isAndroidMode);
   dom.btnRotateScreen.classList.toggle("hidden", !isAndroidMode);
-  dom.btnCollapseDock.classList.toggle("hidden", !isAndroidMode);
+  ensureMobileSelects();
   syncTouchModeUi();
 }
 
@@ -689,11 +717,13 @@ function hasOpenViewerPopover(): boolean {
     !dom.audioPopover.classList.contains("hidden") ||
     !dom.textPopover.classList.contains("hidden") ||
     !dom.filePopover.classList.contains("hidden") ||
-    !dom.shortcutBar.classList.contains("hidden")
+    !dom.shortcutBar.classList.contains("hidden") ||
+    Boolean(mobileSelects?.isOpenVariant("player"))
   );
 }
 
 function closeAllViewerPopovers(focusCanvas = false): void {
+  mobileSelects?.close();
   dom.audioPopover.classList.add("hidden");
   dom.btnAudio.classList.remove("active");
   dom.textPopover.classList.add("hidden");
@@ -757,6 +787,9 @@ function cancelPlayerBarCollapse(): void {
 function setPlayerBarExpanded(expanded: boolean): void {
   dom.playerDock.classList.toggle("is-expanded", expanded);
   dom.playerDockHandle.setAttribute("aria-expanded", String(expanded));
+  const handleLabel = expanded ? "收起工具栏" : "展开工具栏";
+  dom.playerDockHandle.title = handleLabel;
+  dom.playerDockHandle.setAttribute("aria-label", handleLabel);
   if (!expanded && isAndroidMode) {
     const active = document.activeElement;
     if (active instanceof HTMLElement && dom.playerDock.contains(active)) {
@@ -847,6 +880,7 @@ function updateNavActiveStates(): void {
 function switchWorkspaceView(next: WorkspaceView, animate = true): void {
   const prev = activeWorkspaceView;
   if (next === prev) return;
+  mobileSelects?.close();
 
   if (prev === "settings") {
     settingsPanel?.onLeave();
@@ -2495,13 +2529,6 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  dom.btnCollapseDock.addEventListener("click", () => {
-    closeAllViewerPopovers(false);
-    playerDockHovered = false;
-    collapsePlayerBarNow();
-    blurOnTouch(dom.btnCollapseDock);
-  });
-
   dom.btnShortcutBar.addEventListener("click", () => {
     toggleViewerPopover("shortcut");
   });
@@ -2542,6 +2569,10 @@ async function bootstrap(): Promise<void> {
   });
 
   const handleAndroidBack = (): boolean => {
+    if (mobileSelects?.isOpen()) {
+      mobileSelects.close();
+      return true;
+    }
     if (hasOpenViewerPopover()) {
       closeAllViewerPopovers(false);
       return true;
@@ -2591,7 +2622,13 @@ async function bootstrap(): Promise<void> {
     expandPlayerBar();
   });
   dom.playerDockHandle.addEventListener("click", () => {
-    expandPlayerBar();
+    if (isAndroidMode && dom.playerDock.classList.contains("is-expanded")) {
+      closeAllViewerPopovers(false);
+      playerDockHovered = false;
+      collapsePlayerBarNow();
+    } else {
+      expandPlayerBar();
+    }
     blurOnTouch(dom.playerDockHandle);
   });
   dom.playerDock.addEventListener("mouseenter", () => {
