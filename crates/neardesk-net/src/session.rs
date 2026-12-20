@@ -1549,6 +1549,54 @@ impl HighResTimerGuard {
     }
 }
 
+/// Windows 远控会话期间阻止系统因空闲进入 S3 睡眠或自动息屏，会话结束时自动恢复原有电源策略。
+/// 必须在同一条专用 OS 线程（`neardesk-capture`）上获取与释放，符合 `SetThreadExecutionState` 的线程作用域要求。
+#[cfg(windows)]
+struct KeepAwakeGuard(bool);
+
+#[cfg(windows)]
+impl KeepAwakeGuard {
+    fn acquire() -> Self {
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        let prev = unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
+        Self(prev != 0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for KeepAwakeGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            unsafe {
+                let _ = SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct KeepAwakeGuard;
+
+#[cfg(not(windows))]
+impl KeepAwakeGuard {
+    fn acquire() -> Self {
+        Self
+    }
+}
+
 fn dispatch_encoded_frame(
     packet: EncodedFrame,
     video_tx: &mpsc::Sender<Message>,
@@ -1702,6 +1750,7 @@ fn spawn_capture(
         .name("neardesk-capture".into())
         .spawn(move || {
             let _timer_guard = HighResTimerGuard::acquire();
+            let _keep_awake_guard = KeepAwakeGuard::acquire();
             let mut exit_guard = CaptureExitGuard {
                 tx: Some(capture_done_tx),
                 reason: "画面采集已停止".to_string(),

@@ -1700,7 +1700,102 @@ let relMoveScheduled = false;
 let activeButtons = 0;
 let wheelAccX = 0;
 let wheelAccY = 0;
-const remoteKeysDown = new Set<string>();
+interface HeldRemoteKey {
+  code: string;
+  key: string;
+  withMeta: boolean;
+  synthesized?: boolean;
+}
+const remoteKeysDown = new Map<string, HeldRemoteKey>();
+let leftDragStartX = 0;
+let leftDragStartY = 0;
+let leftDragMoved = false;
+let lastMouseSelectionEndAt = 0;
+
+function isModifierCode(code: string): boolean {
+  return (
+    code === "MetaLeft" ||
+    code === "MetaRight" ||
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "ShiftLeft" ||
+    code === "ShiftRight"
+  );
+}
+
+function releaseMetaHeldKeys(): void {
+  if (!stream) return;
+  for (const [id, held] of Array.from(remoteKeysDown.entries())) {
+    if (!isModifierCode(held.code) && held.withMeta) {
+      remoteKeysDown.delete(id);
+      stream.sendInput({ kind: "key", code: held.code, key: held.key, down: false });
+    }
+  }
+}
+
+function releaseSynthesizedModifiers(event?: {
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+}): void {
+  if (!stream) return;
+  const stillHeld = (code: string): boolean => {
+    if (!event) return false;
+    if (code === "MetaLeft" || code === "MetaRight") return event.metaKey;
+    if (code === "ControlLeft" || code === "ControlRight") return event.ctrlKey;
+    if (code === "AltLeft" || code === "AltRight") return event.altKey;
+    if (code === "ShiftLeft" || code === "ShiftRight") return event.shiftKey;
+    return false;
+  };
+  for (const [id, held] of Array.from(remoteKeysDown.entries())) {
+    if (held.synthesized && isModifierCode(held.code) && !stillHeld(held.code)) {
+      remoteKeysDown.delete(id);
+      stream.sendInput({ kind: "key", code: held.code, key: held.key, down: false });
+    }
+  }
+}
+
+function syncRemoteModifiersBeforeKeyDown(event: KeyboardEvent): void {
+  if (!stream) return;
+  const syncPair = (
+    pressed: boolean,
+    leftCode: string,
+    rightCode: string,
+    keyName: string,
+    isMetaPair = false,
+  ): void => {
+    const hasLeft = remoteKeysDown.has(leftCode);
+    const hasRight = remoteKeysDown.has(rightCode);
+    if (pressed && !hasLeft && !hasRight) {
+      remoteKeysDown.set(leftCode, {
+        code: leftCode,
+        key: keyName,
+        withMeta: false,
+        synthesized: true,
+      });
+      stream?.sendInput({ kind: "key", code: leftCode, key: keyName, down: true });
+    } else if (!pressed) {
+      if (isMetaPair && (hasLeft || hasRight)) {
+        releaseMetaHeldKeys();
+      }
+      if (hasLeft) {
+        remoteKeysDown.delete(leftCode);
+        stream?.sendInput({ kind: "key", code: leftCode, key: keyName, down: false });
+      }
+      if (hasRight) {
+        remoteKeysDown.delete(rightCode);
+        stream?.sendInput({ kind: "key", code: rightCode, key: keyName, down: false });
+      }
+    }
+  };
+  syncPair(event.metaKey, "MetaLeft", "MetaRight", "Meta", true);
+  syncPair(event.ctrlKey, "ControlLeft", "ControlRight", "Control");
+  syncPair(event.altKey, "AltLeft", "AltRight", "Alt");
+  syncPair(event.shiftKey, "ShiftLeft", "ShiftRight", "Shift");
+}
 let inputTextComposing = false;
 let lastInputTextCompositionEndAt = 0;
 
@@ -1963,6 +2058,11 @@ function bindInputHandlers(): void {
       return;
     }
     if (activeButtons === 0) return;
+    if ((activeButtons & 1) !== 0 && !leftDragMoved) {
+      if (Math.hypot(event.clientX - leftDragStartX, event.clientY - leftDragStartY) >= 4) {
+        leftDragMoved = true;
+      }
+    }
     enqueueMouseMove(event);
   });
 
@@ -2021,10 +2121,16 @@ function bindInputHandlers(): void {
       pendingAutoLockOnClick = false;
       void lockRelativePointer(true);
     }
+    releaseSynthesizedModifiers(event);
     // 3D 游戏相对鼠标模式下不补发绝对坐标，避免开火/右键瞄准时视角瞬间跳变。
     if (!relativeMouseActive) {
       // 点击前先立即同步鼠标坐标，防止 rAF 节流导致点在上一帧位置。
       sendExactPosition(event);
+    }
+    if (event.button === 0) {
+      leftDragStartX = event.clientX;
+      leftDragStartY = event.clientY;
+      leftDragMoved = false;
     }
     activeButtons |= 1 << event.button;
     const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
@@ -2037,6 +2143,12 @@ function bindInputHandlers(): void {
     if (!stream) return;
     if ((activeButtons & (1 << event.button)) === 0) return;
     activeButtons &= ~(1 << event.button);
+    if (event.button === 0) {
+      if (leftDragMoved || event.detail >= 2) {
+        lastMouseSelectionEndAt = performance.now();
+      }
+      leftDragMoved = false;
+    }
     if (!relativeMouseActive) {
       sendExactPosition(event);
     }
@@ -2051,6 +2163,7 @@ function bindInputHandlers(): void {
     (event) => {
       if (!stream) return;
       event.preventDefault();
+      releaseSynthesizedModifiers(event);
       // 兼容像素 / 行 / 页三种滚动单位，并用小数累加器保留触控板微幅滑动。
       const unitScale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
       wheelAccY += (-event.deltaY * unitScale) / 40;
@@ -2116,7 +2229,39 @@ function bindInputHandlers(): void {
       }
       if (event.key === "F5" || event.key === "F12") return;
 
-      remoteKeysDown.add(event.code || event.key);
+      const keyId = event.code || event.key;
+      // 拦截 macOS 划词翻译/取词工具（如 PopClip / Easydict / Bob / 欧路词典等）在鼠标拖拽
+      // 或双击结束瞬间向 NearDesk 注入的合成 Cmd+C（无 Meta keydown、仅带 metaKey 标志的 KeyC），
+      // 避免每次拖动窗口、桌面图标或文件时向远端 Windows 触发输入法误输 c 或误发 Ctrl+C 覆盖剪贴板。
+      // 用户手动按 Cmd+C 时必先触发物理 Meta keydown（已在 remoteKeysDown 中），不受影响。
+      if (
+        !isAndroidMode &&
+        event.code === "KeyC" &&
+        event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !remoteKeysDown.has("MetaLeft") &&
+        !remoteKeysDown.has("MetaRight") &&
+        performance.now() - lastMouseSelectionEndAt < 600
+      ) {
+        event.preventDefault();
+        return;
+      }
+      // 若组合键（如 Cmd+C）已随 Cmd 松开而被清理，丢弃后续孤立的 repeat 键入，避免误向远端输入法发残留字母。
+      if (event.repeat && !remoteKeysDown.has(keyId)) {
+        event.preventDefault();
+        return;
+      }
+      if (!isModifierCode(event.code)) {
+        // 防止 Cmd+Tab 切回窗口等场景下修饰键已在聚焦前按下、远端未收到修饰键按下导致误发裸字母。
+        syncRemoteModifiersBeforeKeyDown(event);
+      }
+      remoteKeysDown.set(keyId, {
+        code: event.code,
+        key: event.key,
+        withMeta: event.metaKey,
+      });
       stream.sendInput({ kind: "key", code: event.code, key: event.key, down: true });
       event.preventDefault();
     },
@@ -2128,9 +2273,41 @@ function bindInputHandlers(): void {
     (event) => {
       if (!stream || !isViewerActive()) return;
       const keyId = event.code || event.key;
-      if (!remoteKeysDown.has(keyId)) return;
-      remoteKeysDown.delete(keyId);
-      stream.sendInput({ kind: "key", code: event.code, key: event.key, down: false });
+      // macOS WKWebView 在按住 Cmd（Meta）期间会吞掉字母键的 keyup（如 Cmd+C）；
+      // 松开 Cmd 时必须先补发所有在 Meta 期间按下的普通键抬起，再释放 Cmd，避免远端卡键或漏入输入法。
+      if (event.code === "MetaLeft" || event.code === "MetaRight") {
+        releaseMetaHeldKeys();
+      }
+      if (remoteKeysDown.has(keyId)) {
+        remoteKeysDown.delete(keyId);
+        stream.sendInput({ kind: "key", code: event.code, key: event.key, down: false });
+        // 若此前因合成组合键补发了修饰键（无物理修饰键 keyup），普通键抬起后立即清理，防止远端 Ctrl/Alt 卡住。
+        if (!isModifierCode(event.code)) {
+          releaseSynthesizedModifiers();
+        }
+        return;
+      }
+      // 兼容聚焦前按住右侧修饰键、syncRemoteModifiersBeforeKeyDown 补发左侧修饰键后的对称释放。
+      const fallbackPairs: Array<[string, string, boolean]> = [
+        ["MetaRight", "MetaLeft", event.metaKey],
+        ["MetaLeft", "MetaRight", event.metaKey],
+        ["ControlRight", "ControlLeft", event.ctrlKey],
+        ["ControlLeft", "ControlRight", event.ctrlKey],
+        ["AltRight", "AltLeft", event.altKey],
+        ["AltLeft", "AltRight", event.altKey],
+        ["ShiftRight", "ShiftLeft", event.shiftKey],
+        ["ShiftLeft", "ShiftRight", event.shiftKey],
+      ];
+      for (const [releasedCode, peerCode, stillPressed] of fallbackPairs) {
+        if (event.code === releasedCode && !stillPressed) {
+          const peer = remoteKeysDown.get(peerCode);
+          if (peer) {
+            remoteKeysDown.delete(peerCode);
+            stream.sendInput({ kind: "key", code: peer.code, key: peer.key, down: false });
+          }
+          break;
+        }
+      }
     },
     { capture: true },
   );

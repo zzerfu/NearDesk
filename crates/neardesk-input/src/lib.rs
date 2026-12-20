@@ -125,8 +125,20 @@ impl InputInjector {
     }
 
     /// 释放所有当前仍处于按下状态的按键与鼠标按钮，防止窗口失焦或断连时卡键。
+    ///
+    /// 先释放普通键、再释放修饰键（Ctrl / Shift / Alt / Meta），避免在 Windows 上
+    /// 先松开 Ctrl 导致尚未抬起的字母键（如 C）在无修饰状态下落入中文输入法。
     pub fn release_all(&mut self) {
+        let mut normal_keys = Vec::new();
+        let mut modifier_keys = Vec::new();
         for key in self.held_keys.drain() {
+            if is_modifier_key(key) {
+                modifier_keys.push(key);
+            } else {
+                normal_keys.push(key);
+            }
+        }
+        for key in normal_keys.into_iter().chain(modifier_keys) {
             let _ = self.enigo.key(key, Direction::Release);
         }
         let buttons = [
@@ -388,7 +400,76 @@ fn map_physical_char(code: &str) -> Option<Key> {
         return Some(Key::Other(vk));
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // Windows 上直接映射标准虚拟键码（VK_*），避免 enigo::Key::Unicode 依赖前台窗口
+        // 键盘布局调用 VkKeyScanExW 失败后回退成 KEYEVENTF_UNICODE（会无视 Ctrl 并在按下/抬起
+        // 两次注入字符，导致 Mac 控 Win 按 Cmd+C 等快捷键时触发中文输入法输入残留字母）。
+        let vk: u32 = match code {
+            "KeyA" => 0x41,
+            "KeyB" => 0x42,
+            "KeyC" => 0x43,
+            "KeyD" => 0x44,
+            "KeyE" => 0x45,
+            "KeyF" => 0x46,
+            "KeyG" => 0x47,
+            "KeyH" => 0x48,
+            "KeyI" => 0x49,
+            "KeyJ" => 0x4A,
+            "KeyK" => 0x4B,
+            "KeyL" => 0x4C,
+            "KeyM" => 0x4D,
+            "KeyN" => 0x4E,
+            "KeyO" => 0x4F,
+            "KeyP" => 0x50,
+            "KeyQ" => 0x51,
+            "KeyR" => 0x52,
+            "KeyS" => 0x53,
+            "KeyT" => 0x54,
+            "KeyU" => 0x55,
+            "KeyV" => 0x56,
+            "KeyW" => 0x57,
+            "KeyX" => 0x58,
+            "KeyY" => 0x59,
+            "KeyZ" => 0x5A,
+            "Digit0" => 0x30,
+            "Digit1" => 0x31,
+            "Digit2" => 0x32,
+            "Digit3" => 0x33,
+            "Digit4" => 0x34,
+            "Digit5" => 0x35,
+            "Digit6" => 0x36,
+            "Digit7" => 0x37,
+            "Digit8" => 0x38,
+            "Digit9" => 0x39,
+            "Numpad0" => return Some(Key::Numpad0),
+            "Numpad1" => return Some(Key::Numpad1),
+            "Numpad2" => return Some(Key::Numpad2),
+            "Numpad3" => return Some(Key::Numpad3),
+            "Numpad4" => return Some(Key::Numpad4),
+            "Numpad5" => return Some(Key::Numpad5),
+            "Numpad6" => return Some(Key::Numpad6),
+            "Numpad7" => return Some(Key::Numpad7),
+            "Numpad8" => return Some(Key::Numpad8),
+            "Numpad9" => return Some(Key::Numpad9),
+            "Minus" => 0xBD,         // VK_OEM_MINUS
+            "Equal" => 0xBB,         // VK_OEM_PLUS
+            "BracketLeft" => 0xDB,   // VK_OEM_4
+            "BracketRight" => 0xDD,  // VK_OEM_6
+            "Backslash" => 0xDC,     // VK_OEM_5
+            "Semicolon" => 0xBA,     // VK_OEM_1
+            "Quote" => 0xDE,         // VK_OEM_7
+            "Comma" => 0xBC,         // VK_OEM_COMMA
+            "Period" => 0xBE,        // VK_OEM_PERIOD
+            "Slash" => 0xBF,         // VK_OEM_2
+            "Backquote" => 0xC0,     // VK_OEM_3
+            "IntlBackslash" => 0xE2, // VK_OEM_102
+            _ => return None,
+        };
+        return Some(Key::Other(vk));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let ch = match code {
             "KeyA" => 'a',
@@ -446,6 +527,10 @@ fn map_physical_char(code: &str) -> Option<Key> {
         };
         Some(Key::Unicode(ch))
     }
+}
+
+fn is_modifier_key(key: Key) -> bool {
+    matches!(key, Key::Control | Key::Shift | Key::Alt | Key::Meta)
 }
 
 fn map_fallback_char(key: &str) -> Option<Key> {
@@ -1135,7 +1220,12 @@ mod tests {
             assert_eq!(map_key("KeyC", "ç", true), Some(Key::Other(0x08)));
             assert_eq!(map_key("Digit1", "!", true), Some(Key::Other(0x12)));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(map_key("KeyC", "ç", true), Some(Key::Other(0x43)));
+            assert_eq!(map_key("Digit1", "!", true), Some(Key::Other(0x31)));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             assert_eq!(map_key("KeyC", "ç", true), Some(Key::Unicode('c')));
             assert_eq!(map_key("Digit1", "!", true), Some(Key::Unicode('1')));
