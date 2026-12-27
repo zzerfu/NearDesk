@@ -5,6 +5,8 @@ use anyhow::{Context, Result};
 /// macOS LaunchAgent 标识与 Windows 启动项名称。
 pub const LAUNCH_AGENT_LABEL: &str = "com.zzerfu.neardesk";
 pub const WIN_RUN_VALUE_NAME: &str = "NearDesk";
+/// Windows 开机自启时附加的命令行标记，用于识别自启场景并延迟初始化图形与网络模块。
+pub const AUTOSTART_ARG: &str = "--autostart";
 
 /// 早期版本使用过的 bundle identifier 派生的 LaunchAgent 标识，升级后需要清理，
 /// 否则旧 plist 仍会在开机时拉起应用。
@@ -45,6 +47,32 @@ pub fn set_enabled(enabled: bool) -> Result<()> {
     {
         let _ = enabled;
         Ok(())
+    }
+}
+
+/// 若当前已启用开机自启，则校验并按最新格式同步启动项（自动修复旧版本写入的 `\\?\` 路径并补齐 `--autostart`）。
+pub fn sync_if_enabled() -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows_impl::sync_if_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+/// 去除 Windows `Path::canonicalize()` 附加的 `\\?\` / `\\?\UNC\` 扩展路径前缀。
+///
+/// 将 `\\?\C:\Program Files\...` 直接写入注册表 `Run` 项或传给 WebView2 / Shell 组件
+/// 可能导致路径解析异常或应用自启失败。
+pub fn strip_windows_verbatim_prefix(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
     }
 }
 
@@ -90,16 +118,26 @@ pub fn render_launch_agent_plist(label: &str, exe_path: &str) -> String {
     )
 }
 
-/// 生成写入 Windows 注册表 `Run` 值的命令行（带双引号包裹路径以兼容空格）。
+/// 生成写入 Windows 注册表 `Run` 值的命令行：
+/// 去除 `\\?\` 扩展前缀、用双引号包裹路径以兼容空格，并附带 `--autostart` 标记。
 pub fn format_windows_run_command(exe_path: &str) -> String {
     let trimmed = exe_path.trim().trim_matches('"');
-    format!("\"{trimmed}\"")
+    let clean = strip_windows_verbatim_prefix(trimmed);
+    format!("\"{clean}\" {AUTOSTART_ARG}")
 }
 
 fn current_exe_string() -> Result<String> {
     let exe = std::env::current_exe().context("无法获取当前可执行文件路径")?;
     let resolved = exe.canonicalize().unwrap_or(exe);
-    Ok(resolved.to_string_lossy().into_owned())
+    let text = resolved.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        Ok(strip_windows_verbatim_prefix(&text))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(text)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -227,13 +265,11 @@ mod windows_impl {
         Ok(RegKey(hkey))
     }
 
-    pub fn is_enabled() -> bool {
-        let Ok(key) = open_run_key(KEY_READ) else {
-            return false;
-        };
+    fn read_run_command() -> Option<String> {
+        let key = open_run_key(KEY_READ).ok()?;
         let value_name = to_wide(WIN_RUN_VALUE_NAME);
         let mut value_type: REG_VALUE_TYPE = 0;
-        let mut data_len: u32 = 0;
+        let mut byte_len: u32 = 0;
         let status = unsafe {
             RegQueryValueExW(
                 key.0,
@@ -241,10 +277,56 @@ mod windows_impl {
                 null(),
                 &mut value_type,
                 null_mut(),
-                &mut data_len,
+                &mut byte_len,
             )
         };
-        status == ERROR_SUCCESS && value_type == REG_SZ && data_len > 2
+        if status != ERROR_SUCCESS || value_type != REG_SZ || byte_len < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let mut actual_len = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                value_name.as_ptr(),
+                null(),
+                &mut value_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if status != ERROR_SUCCESS || value_type != REG_SZ {
+            return None;
+        }
+        let u16_len = ((actual_len as usize) / 2).min(buf.len());
+        let slice = &buf[..u16_len];
+        let trimmed = match slice.iter().position(|&c| c == 0) {
+            Some(nul) => &slice[..nul],
+            None => slice,
+        };
+        let value = String::from_utf16_lossy(trimmed);
+        (!value.trim().is_empty()).then_some(value)
+    }
+
+    pub fn is_enabled() -> bool {
+        read_run_command().is_some()
+    }
+
+    pub fn sync_if_enabled() -> Result<()> {
+        let Some(existing) = read_run_command() else {
+            return Ok(());
+        };
+        let exe = current_exe_string()?;
+        let expected = format_windows_run_command(&exe);
+        if existing != expected {
+            set_enabled(true)?;
+            tracing::info!(
+                old = %existing,
+                new = %expected,
+                "已自动更新 Windows 开机自启注册表项"
+            );
+        }
+        Ok(())
     }
 
     pub fn set_enabled(enabled: bool) -> Result<()> {
@@ -308,14 +390,30 @@ mod tests {
     }
 
     #[test]
-    fn formats_windows_run_command_with_quotes() {
+    fn strips_windows_verbatim_prefixes() {
         assert_eq!(
-            format_windows_run_command(r"C:\Program Files\NearDesk\NearDesk.exe"),
-            r#""C:\Program Files\NearDesk\NearDesk.exe""#
+            strip_windows_verbatim_prefix(r"\\?\C:\Program Files\NearDesk\NearDesk.exe"),
+            r"C:\Program Files\NearDesk\NearDesk.exe"
         );
         assert_eq!(
-            format_windows_run_command(r#"  "D:\NearDesk.exe"  "#),
-            r#""D:\NearDesk.exe""#
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\NearDesk.exe"),
+            r"\\server\share\NearDesk.exe"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\NearDesk\NearDesk.exe"),
+            r"C:\NearDesk\NearDesk.exe"
+        );
+    }
+
+    #[test]
+    fn formats_windows_run_command_with_quotes_and_autostart_arg() {
+        assert_eq!(
+            format_windows_run_command(r"C:\Program Files\NearDesk\NearDesk.exe"),
+            r#""C:\Program Files\NearDesk\NearDesk.exe" --autostart"#
+        );
+        assert_eq!(
+            format_windows_run_command(r#"  "\\?\D:\NearDesk.exe"  "#),
+            r#""D:\NearDesk.exe" --autostart"#
         );
     }
 }

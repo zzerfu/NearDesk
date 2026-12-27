@@ -2,7 +2,7 @@
 //!
 //! 通过零编译期 C 依赖的 FFmpeg 管道接入各平台原生 GPU 编码器：
 //! - **macOS**：`h264_videotoolbox`（Apple Silicon / Intel 硬件加速）→ `libx264`
-//! - **Windows**：`h264_amf`（AMD GPU）→ `h264_nvenc`（NVIDIA GPU）→ `h264_qsv`（Intel）→ `h264_mf`（硬件 MFT）
+//! - **Windows**：`h264_nvenc`（NVIDIA GPU）→ `h264_amf`（AMD GPU）→ `h264_qsv`（Intel）→ `h264_mf`（硬件 MFT）
 //!   → `h264_mf`（软件 MFT，兜底老驱动/虚拟机/云主机）→ `libx264`
 //!
 //! 编码输出使用 `-f flv -flush_packets 1` 经 [`FlvTagReader`] 零前瞻拆帧并转换为标准 Annex-B，
@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -119,13 +119,18 @@ impl H264Backend {
                 "-forced-idr".into(),
                 "1".into(),
             ],
+            // FFmpeg `h264_qsv` 没有 `-rc` 参数（传入会直接报 Unrecognized option 'rc' 导致探测必败）；
+            // 当公共参数同时设置 `-b:v == -maxrate` 且关闭 `-look_ahead 0` 时，
+            // `qsvenc.c::select_rc_mode` 会自动启用 `MFX_RATECONTROL_CBR`。
             H264Backend::Qsv => vec![
                 "-preset".into(),
                 "fast".into(),
                 "-async_depth".into(),
                 "1".into(),
-                "-rc".into(),
-                "cbr".into(),
+                "-look_ahead".into(),
+                "0".into(),
+                "-forced_idr".into(),
+                "1".into(),
                 "-profile:v".into(),
                 "high".into(),
             ],
@@ -164,13 +169,38 @@ pub struct ResolvedH264Backend {
     pub backend: H264Backend,
 }
 
-static PROBED_BACKEND: OnceLock<Option<ResolvedH264Backend>> = OnceLock::new();
+static PROBED_BACKEND: Mutex<Option<ResolvedH264Backend>> = Mutex::new(None);
+static PROBE_LOCK: Mutex<()> = Mutex::new(());
 
-/// 按当前平台优先级探测可用的 H.264 编码后端（结果进程内缓存）。
-pub fn probe_best_backend() -> Option<ResolvedH264Backend> {
+/// 单个 H.264 编码后端探测超时上限，防止显卡驱动重置或挂起时拖死探测线程。
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// 探测使用的最小分辨率：320x240 为 16 像素对齐的标准分辨率，避免 AMD VCN / QSV 拒绝或异常对待极小表面（如 128x128）。
+const PROBE_WIDTH: u32 = 320;
+const PROBE_HEIGHT: u32 = 240;
+
+/// 读取进程内已缓存的 H.264 编码后端（纯内存读取，不拉起任何子进程或 GPU 驱动）。
+pub fn cached_backend() -> Option<ResolvedH264Backend> {
     PROBED_BACKEND
-        .get_or_init(probe_best_backend_uncached)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
         .clone()
+}
+
+/// 按当前平台优先级探测可用的 H.264 编码后端。
+///
+/// 仅缓存成功的探测结果：若某次探测因显卡驱动重置/锁屏等瞬态故障失败，不会把进程永久锁死在 JPEG，
+/// 下次有主控端连入时会自动重新探测。
+pub fn probe_best_backend() -> Option<ResolvedH264Backend> {
+    if let Some(cached) = cached_backend() {
+        return Some(cached);
+    }
+    let _probe_guard = PROBE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(cached) = cached_backend() {
+        return Some(cached);
+    }
+    let resolved = probe_best_backend_uncached()?;
+    *PROBED_BACKEND.lock().unwrap_or_else(|p| p.into_inner()) = Some(resolved.clone());
+    Some(resolved)
 }
 
 /// 返回平台候选编码器优先级表。
@@ -181,9 +211,11 @@ pub fn platform_candidates() -> &'static [H264Backend] {
     }
     #[cfg(target_os = "windows")]
     {
+        // NVENC 排在 AMF 之前：避免在「AMD 锐龙核显 + NVIDIA 独显」双显卡机器上优先唤醒闲置的 AMD 核显；
+        // 纯 AMD / 纯 Intel 机器因无 nvEncodeAPI64.dll 会在数毫秒内跳过 NVENC，不触碰任何驱动。
         &[
-            H264Backend::Amf,
             H264Backend::Nvenc,
+            H264Backend::Amf,
             H264Backend::Qsv,
             H264Backend::MediaFoundation,
             // 硬件 MFT 不存在时的兜底：软件 MFT 帧率有限，但比回退 JPEG 好得多。
@@ -197,12 +229,26 @@ pub fn platform_candidates() -> &'static [H264Backend] {
     }
 }
 
-/// 定位本机 FFmpeg 可执行文件：
+fn find_in_path(binary_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(binary_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 仅通过文件系统检查定位本机 FFmpeg 可执行文件（不拉起子进程，不触碰 GPU）：
 /// 1. 环境变量 `NEARDESK_FFMPEG`
 /// 2. 应用同级目录 / macOS `.app/Contents/Resources` 内置侧车文件
 /// 3. macOS Homebrew 常见安装路径（避免从 Finder 启动丢失 Shell PATH）
 /// 4. 系统 `PATH` 中的 `ffmpeg`
-pub fn find_ffmpeg_binary() -> Option<PathBuf> {
+pub fn find_ffmpeg_binary_fast() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("NEARDESK_FFMPEG") {
         let path = PathBuf::from(explicit);
         if path.is_file() {
@@ -242,6 +288,26 @@ pub fn find_ffmpeg_binary() -> Option<PathBuf> {
         }
     }
 
+    find_in_path(binary_name)
+}
+
+/// 快速判断本机是否已安装或内置 FFmpeg（纯文件系统检查，零子进程开销）。
+pub fn has_ffmpeg_binary_fast() -> bool {
+    find_ffmpeg_binary_fast().is_some()
+}
+
+/// 定位本机 FFmpeg 可执行文件（先走零子进程快速路径，未命中时再兜底尝试调用 `ffmpeg -version`）。
+pub fn find_ffmpeg_binary() -> Option<PathBuf> {
+    if let Some(path) = find_ffmpeg_binary_fast() {
+        return Some(path);
+    }
+
+    let binary_name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
     // 检查系统 PATH 中是否可执行 ffmpeg。
     let mut cmd = base_command(Path::new(binary_name));
     cmd.arg("-version")
@@ -275,11 +341,18 @@ fn probe_best_backend_uncached() -> Option<ResolvedH264Backend> {
     None
 }
 
-/// 用一帧极小的 128x128 NV12/YUV420P 画面验证真实硬件驱动与编码参数是否能正常工作。
+/// 用一帧标准 320x240 NV12/YUV420P 画面验证真实硬件驱动与编码参数是否能正常工作，
+/// 并施加严格超时保护，防止显卡驱动异常或 TDR 期间子进程永久挂起。
 fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
-    let width = 128u32;
-    let height = 128u32;
-    let mut cmd = build_ffmpeg_command(ffmpeg_path, backend, width, height, 30, 2000, Some(1));
+    let mut cmd = build_ffmpeg_command(
+        ffmpeg_path,
+        backend,
+        PROBE_WIDTH,
+        PROBE_HEIGHT,
+        30,
+        2000,
+        Some(1),
+    );
     let Ok(mut child) = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -289,20 +362,74 @@ fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
         return false;
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let frame = vec![0x80u8; ((width * height * 3) / 2) as usize];
-        let _ = stdin.write_all(&frame);
-    }
+    // 将 stdin/stdout/stderr 全部放到后台线程读写，避免 Windows 管道缓冲区写满或子进程挂起导致死锁。
+    let stdin_thread = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let frame = vec![0x80u8; ((PROBE_WIDTH * PROBE_HEIGHT * 3) / 2) as usize];
+            let _ = stdin.write_all(&frame);
+            let _ = stdin.flush();
+        })
+    });
+    let stdout_thread = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_thread = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        })
+    });
 
-    let Ok(output) = child.wait_with_output() else {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        backend = backend.label(),
+                        timeout_secs = PROBE_TIMEOUT.as_secs(),
+                        "H.264 编码后端探测超时，已强制终止子进程"
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let Some(status) = status else {
         return false;
     };
-    let ok = output.status.success() && output.stdout.starts_with(b"FLV");
+
+    if let Some(handle) = stdin_thread {
+        let _ = handle.join();
+    }
+    let stdout = stdout_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
+    let ok = status.success() && stdout.starts_with(b"FLV");
     if !ok {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_text = String::from_utf8_lossy(&stderr);
         tracing::debug!(
             backend = backend.label(),
-            stderr = stderr.trim(),
+            stderr = stderr_text.trim(),
             "H.264 编码后端探测未通过"
         );
     }
@@ -934,15 +1061,31 @@ mod tests {
     }
 
     #[test]
-    fn nvenc_and_qsv_use_cbr_to_honor_target_bitrate() {
-        for backend in [H264Backend::Nvenc, H264Backend::Qsv] {
-            let args = backend.low_latency_args(60);
-            let rc = args
-                .windows(2)
-                .find(|pair| pair[0] == "-rc")
-                .map(|pair| pair[1].as_str());
-            assert_eq!(rc, Some("cbr"), "{} 应使用 CBR", backend.ffmpeg_name());
-        }
+    fn nvenc_uses_cbr_and_qsv_uses_valid_cbr_compatible_flags() {
+        let nvenc_args = H264Backend::Nvenc.low_latency_args(60);
+        let nvenc_rc = nvenc_args
+            .windows(2)
+            .find(|pair| pair[0] == "-rc")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(nvenc_rc, Some("cbr"), "h264_nvenc 应使用 CBR");
+
+        // FFmpeg `h264_qsv` 不支持 `-rc` 选项，传 `-rc` 会触发 Unrecognized option 错误；
+        // 其 CBR 模式由 `-b:v == -maxrate` 配合 `-look_ahead 0` 自动激活。
+        let qsv_args = H264Backend::Qsv.low_latency_args(60);
+        assert!(
+            !qsv_args.iter().any(|a| a == "-rc"),
+            "h264_qsv 不能传 FFmpeg 不存在的 -rc 选项：{qsv_args:?}"
+        );
+        let look_ahead = qsv_args
+            .windows(2)
+            .find(|pair| pair[0] == "-look_ahead")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(look_ahead, Some("0"));
+        let forced_idr = qsv_args
+            .windows(2)
+            .find(|pair| pair[0] == "-forced_idr")
+            .map(|pair| pair[1].as_str());
+        assert_eq!(forced_idr, Some("1"));
     }
 
     #[test]
@@ -1033,5 +1176,13 @@ mod tests {
         );
         let gop_pos = scaled_args.iter().position(|a| a == "-g").expect("-g");
         assert_eq!(scaled_args.get(gop_pos + 1).map(String::as_str), Some("60"));
+    }
+
+    #[test]
+    fn probe_dimensions_are_hardware_safe_macroblock_aligned() {
+        assert!(PROBE_WIDTH >= 320 && PROBE_HEIGHT >= 240);
+        assert_eq!(PROBE_WIDTH % 16, 0);
+        assert_eq!(PROBE_HEIGHT % 16, 0);
+        assert!(PROBE_TIMEOUT >= Duration::from_secs(3));
     }
 }

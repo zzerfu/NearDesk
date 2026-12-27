@@ -3146,6 +3146,17 @@ async function bootstrap(): Promise<void> {
         renderHost();
         break;
       }
+      case "stream_started": {
+        if (snapshot) {
+          snapshot.stats.screen_width = event.width;
+          snapshot.stats.screen_height = event.height;
+        }
+        if (appInfo && event.encoder && event.encoder !== "jpeg") {
+          appInfo.hw_encoder = event.encoder;
+        }
+        renderHost();
+        break;
+      }
       case "client_connected": {
         if (snapshot) {
           snapshot.connected = true;

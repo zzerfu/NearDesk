@@ -50,6 +50,8 @@ export function encoderLabel(encoder: string | null | undefined, format?: string
       return "H.264 (MediaFoundation)";
     case "libx264":
       return "H.264 (x264)";
+    case "h264_auto":
+      return "H.264（连接时自动检测）";
     case "jpeg":
       return "JPEG";
     default:

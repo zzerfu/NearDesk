@@ -320,6 +320,10 @@ pub fn downscale_to_rgb(
 }
 
 /// 返回本机探测到的 H.264 编码后端名（用于前端状态展示）。
+///
+/// 注意：应用启动阶段会立刻调用本函数，因此这里**绝不**拉起 FFmpeg 探测 GPU 编码器，
+/// 避免开机自启时并发初始化 AMD AMF / D3D11 编码上下文与 WebView2 触发显卡驱动 TDR 崩溃；
+/// 真实编码器探测推迟到首次有主控端连接、调用 [`select_encoder`] 时执行。
 pub fn detected_h264_backend_name() -> Option<&'static str> {
     #[cfg(all(feature = "hw-encode", target_os = "macos"))]
     if videotoolbox::VideoToolboxEncoder::is_available() {
@@ -327,7 +331,13 @@ pub fn detected_h264_backend_name() -> Option<&'static str> {
     }
     #[cfg(feature = "hw-encode")]
     {
-        h264::probe_best_backend().map(|r| r.backend.ffmpeg_name())
+        if let Some(resolved) = h264::cached_backend() {
+            return Some(resolved.backend.ffmpeg_name());
+        }
+        if h264::has_ffmpeg_binary_fast() {
+            return Some("h264_auto");
+        }
+        None
     }
     #[cfg(not(feature = "hw-encode"))]
     {

@@ -102,6 +102,102 @@ fn build_macos_menu<R: tauri::Runtime>(
         .build()
 }
 
+#[cfg(any(windows, test))]
+const WEBVIEW2_MPO_SAFE_FLAG: &str = "--disable-direct-composition-video-overlays";
+
+/// 合并 WebView2 附加启动参数：在不覆盖用户自定义参数的前提下禁用 DirectComposition
+/// 视频硬件叠加层（MPO），避免 AMD / NVIDIA / Intel 显卡在高刷 HDR 显示器上触发
+/// 驱动 0x117 TDR 或闪烁，同时保留 GPU 渲染与 WebCodecs H.264 硬解能力。
+#[cfg(any(windows, test))]
+fn merge_webview2_browser_args(existing: Option<&str>) -> String {
+    let trimmed = existing.unwrap_or("").trim();
+    if trimmed.is_empty() {
+        return WEBVIEW2_MPO_SAFE_FLAG.to_string();
+    }
+    if trimmed
+        .split_whitespace()
+        .any(|arg| arg == WEBVIEW2_MPO_SAFE_FLAG)
+    {
+        return trimmed.to_string();
+    }
+    format!("{trimmed} {WEBVIEW2_MPO_SAFE_FLAG}")
+}
+
+/// 判断当前进程是否由 Windows 开机自启触发：
+/// 命中 `--autostart` 参数，或命中旧版本写入注册表的 `\\?\` 扩展路径形式 `argv[0]`。
+#[cfg(any(windows, test))]
+fn is_windows_autostart_launch<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    let argv0_is_legacy_verbatim = iter
+        .next()
+        .is_some_and(|arg0| arg0.as_ref().starts_with(r"\\?\"));
+    let has_autostart_flag = iter.any(|arg| arg.as_ref() == neardesk_core::autostart::AUTOSTART_ARG);
+    has_autostart_flag || argv0_is_legacy_verbatim
+}
+
+/// 计算 Windows 开机自启时创建 WebView2 前需要等待的缓冲毫秒数。
+///
+/// AMD 显卡驱动（`amdkmdag.sys` / `atieclxx.exe`）与高刷 HDR 显示器在开机或登录后
+/// 约 20~35 秒内处于冷初始化阶段，此时立刻拉起 WebView2 D3D11/DirectComposition
+/// 极易触发 `0x117 VIDEO_TDR_TIMEOUT_DETECTED` 导致驱动重置与软件启动失败。
+#[cfg(any(windows, test))]
+fn compute_windows_autostart_delay_ms(uptime_ms: u64) -> u64 {
+    const TARGET_BOOT_UPTIME_MS: u64 = 35_000;
+    const MIN_DELAY_MS: u64 = 15_000;
+    const MAX_DELAY_MS: u64 = 25_000;
+    TARGET_BOOT_UPTIME_MS
+        .saturating_sub(uptime_ms)
+        .clamp(MIN_DELAY_MS, MAX_DELAY_MS)
+}
+
+#[cfg(windows)]
+fn windows_uptime_ms() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    unsafe { GetTickCount64() }
+}
+
+/// Windows 启动前环境加固（在创建任何后台线程与 WebView2 之前同步执行）：
+/// 1. 将工作目录归一化到可执行文件所在目录（避免开机自启继承 `System32` 工作目录）；
+/// 2. 自动修复旧版本写入注册表的 `\\?\` 启动路径并补齐 `--autostart`；
+/// 3. 配置 WebView2 禁用 DirectComposition 视频叠加层（MPO），规避 AMD 驱动 0x117 TDR；
+/// 4. 若为开机自启，等待显卡驱动、显示器链路与网卡初始化稳定后再创建 WebView2。
+#[cfg(windows)]
+fn prepare_windows_startup() {
+    if let Ok(exe) = std::env::current_exe() {
+        let clean = neardesk_core::autostart::strip_windows_verbatim_prefix(&exe.to_string_lossy());
+        if let Some(dir) = std::path::Path::new(&clean).parent() {
+            let _ = std::env::set_current_dir(dir);
+        }
+    }
+
+    if let Err(err) = neardesk_core::autostart::sync_if_enabled() {
+        tracing::warn!(error = %err, "同步 Windows 开机自启注册表项失败");
+    }
+
+    let existing_args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").ok();
+    let merged_args = merge_webview2_browser_args(existing_args.as_deref());
+    std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
+
+    let args: Vec<String> = std::env::args().collect();
+    if is_windows_autostart_launch(&args) {
+        let uptime_ms = windows_uptime_ms();
+        let delay_ms = compute_windows_autostart_delay_ms(uptime_ms);
+        tracing::info!(
+            uptime_ms,
+            delay_ms,
+            "检测到 Windows 开机自启，等待显卡驱动与系统桌面稳定后再初始化界面"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn apply_windows_rounded_corners(window: &tauri::WebviewWindow) {
     use windows_sys::Win32::Graphics::Dwm::{
@@ -124,6 +220,8 @@ pub(crate) fn apply_windows_rounded_corners(window: &tauri::WebviewWindow) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
+    #[cfg(windows)]
+    prepare_windows_startup();
 
     let engine = tauri::async_runtime::block_on(Engine::new(neardesk_core::system_name()));
     let engine = Arc::new(engine);
@@ -243,4 +341,53 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("NearDesk 启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_webview2_mpo_safe_flag_without_duplication() {
+        assert_eq!(
+            merge_webview2_browser_args(None),
+            "--disable-direct-composition-video-overlays"
+        );
+        assert_eq!(
+            merge_webview2_browser_args(Some("  ")),
+            "--disable-direct-composition-video-overlays"
+        );
+        assert_eq!(
+            merge_webview2_browser_args(Some("--remote-debugging-port=9222")),
+            "--remote-debugging-port=9222 --disable-direct-composition-video-overlays"
+        );
+        assert_eq!(
+            merge_webview2_browser_args(Some(
+                "--disable-direct-composition-video-overlays --lang=zh-CN"
+            )),
+            "--disable-direct-composition-video-overlays --lang=zh-CN"
+        );
+    }
+
+    #[test]
+    fn detects_windows_autostart_launch_from_flag_or_legacy_verbatim_path() {
+        assert!(is_windows_autostart_launch([
+            r"C:\Program Files\NearDesk\NearDesk.exe",
+            "--autostart",
+        ]));
+        assert!(is_windows_autostart_launch([
+            r"\\?\C:\Program Files\NearDesk\NearDesk.exe",
+        ]));
+        assert!(!is_windows_autostart_launch([
+            r"C:\Program Files\NearDesk\NearDesk.exe",
+        ]));
+    }
+
+    #[test]
+    fn computes_bounded_windows_autostart_settle_delay() {
+        assert_eq!(compute_windows_autostart_delay_ms(5_000), 25_000);
+        assert_eq!(compute_windows_autostart_delay_ms(15_000), 20_000);
+        assert_eq!(compute_windows_autostart_delay_ms(25_000), 15_000);
+        assert_eq!(compute_windows_autostart_delay_ms(120_000), 15_000);
+    }
 }
