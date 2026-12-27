@@ -58,7 +58,11 @@ jobs:
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
         run: |
           if [ -z "$MACOS_SIGNING_CERT_BASE64" ]; then
-            echo "未配置 MACOS_SIGNING_CERT_BASE64，回退使用 ad-hoc 签名 (-)"
+            if [ -n "$MACOS_SIGNING_IDENTITY" ] || [ -n "$MACOS_SIGNING_CERT_PASSWORD" ]; then
+              echo "::error::已配置 MACOS_SIGNING_IDENTITY/PASSWORD，但 MACOS_SIGNING_CERT_BASE64 为空，拒绝静默回退 ad-hoc 签名"
+              exit 1
+            fi
+            echo "未配置 macOS 签名证书 Secret，回退使用 ad-hoc 签名 (-)"
             echo "APPLE_SIGNING_IDENTITY=-" >> "$GITHUB_ENV"
             exit 0
           fi
@@ -68,7 +72,11 @@ jobs:
           KEYCHAIN_PATH="$RUNNER_TEMP/neardesk-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 20)"
 
-          echo "$MACOS_SIGNING_CERT_BASE64" | base64 --decode > "$CERT_P12"
+          printf '%s' "$MACOS_SIGNING_CERT_BASE64" | tr -d '[:space:]' | base64 --decode > "$CERT_P12"
+          if [ ! -s "$CERT_P12" ]; then
+            echo "::error::MACOS_SIGNING_CERT_BASE64 解码结果为空"
+            exit 1
+          fi
 
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -91,18 +99,26 @@ jobs:
           done < <(security list-keychains -d user)
           security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
 
-          # 自签名证书需在 runner 侧标记为代码签名信任，codesign 才会识别为有效签名身份
-          if openssl pkcs12 -in "$CERT_P12" -passin env:MACOS_SIGNING_CERT_PASSWORD -clcerts -nokeys -out "$CERT_CER" 2>/dev/null \
-            || openssl pkcs12 -legacy -in "$CERT_P12" -passin env:MACOS_SIGNING_CERT_PASSWORD -clcerts -nokeys -out "$CERT_CER" 2>/dev/null; then
+          # 自签名证书需在 runner 侧标记为代码签名信任，codesign 才会识别为有效签名身份；
+          # 优先用原生 security find-certificate 导出 PEM，避开 LibreSSL/OpenSSL 3 的 PKCS#12 算法差异。
+          security find-certificate -a -p "$KEYCHAIN_PATH" > "$CERT_CER" || true
+          if [ ! -s "$CERT_CER" ]; then
+            openssl pkcs12 -in "$CERT_P12" -passin env:MACOS_SIGNING_CERT_PASSWORD -clcerts -nokeys -out "$CERT_CER" 2>/dev/null \
+              || openssl pkcs12 -legacy -in "$CERT_P12" -passin env:MACOS_SIGNING_CERT_PASSWORD -clcerts -nokeys -out "$CERT_CER" 2>/dev/null \
+              || true
+          fi
+          if [ -s "$CERT_CER" ]; then
             sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$CERT_CER"
           fi
 
+          VALID_IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
+          echo "$VALID_IDENTITIES"
           IDENTITY="$MACOS_SIGNING_IDENTITY"
           if [ -z "$IDENTITY" ]; then
-            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk '/1\)/{print $2; exit}')"
+            IDENTITY="$(printf '%s\n' "$VALID_IDENTITIES" | awk '/1\)/{print $2; exit}')"
           fi
-          if [ -z "$IDENTITY" ]; then
-            echo "导入的 macOS 证书中未找到有效的代码签名身份，请检查证书用途是否包含 Code Signing"
+          if [ -z "$IDENTITY" ] || ! printf '%s\n' "$VALID_IDENTITIES" | grep -Fq "$IDENTITY"; then
+            echo "::error::临时钥匙串中未找到有效的代码签名身份（期望：$IDENTITY），请检查证书密码、用途及信任配置"
             security find-identity -p codesigning "$KEYCHAIN_PATH"
             exit 1
           fi
