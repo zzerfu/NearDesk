@@ -95,6 +95,100 @@ unsafe impl Send for SendOutputDuplication {}
 unsafe impl Send for SendDevice {}
 unsafe impl Send for SendContext {}
 
+/// 提升 DXGI 采集线程的 Windows CPU 调度优先级并注册 MMCSS `Capture` 类别，
+/// 避免前台 3D 游戏占用调度配额导致后台 DXGI 采集线程饥饿掉帧。
+struct CaptureThreadPriorityGuard {
+    prev_priority: Option<i32>,
+    avrt_handle: *mut std::ffi::c_void,
+    avrt_revert: Option<unsafe extern "system" fn(*mut std::ffi::c_void) -> i32>,
+}
+
+impl CaptureThreadPriorityGuard {
+    fn acquire() -> Self {
+        use std::ffi::c_void;
+
+        const THREAD_PRIORITY_HIGHEST: i32 = 2;
+        const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn GetThreadPriority(h_thread: *mut c_void) -> i32;
+            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+            fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+        }
+
+        let prev_priority = unsafe {
+            let thread = GetCurrentThread();
+            let prev = GetThreadPriority(thread);
+            if prev != THREAD_PRIORITY_ERROR_RETURN
+                && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST) != 0
+            {
+                Some(prev)
+            } else {
+                None
+            }
+        };
+
+        // 动态加载 avrt.dll 注册 MMCSS "Capture" 实时多媒体任务；若精简系统无此 DLL 则静默跳过。
+        let mut avrt_handle: *mut c_void = std::ptr::null_mut();
+        let mut avrt_revert: Option<unsafe extern "system" fn(*mut c_void) -> i32> = None;
+        unsafe {
+            let module = LoadLibraryA(b"avrt.dll\0".as_ptr());
+            if !module.is_null() {
+                let set_sym = GetProcAddress(module, b"AvSetMmThreadCharacteristicsW\0".as_ptr());
+                let rev_sym = GetProcAddress(module, b"AvRevertMmThreadCharacteristics\0".as_ptr());
+                if !set_sym.is_null() && !rev_sym.is_null() {
+                    let set_fn: unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void =
+                        std::mem::transmute(set_sym);
+                    let rev_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
+                        std::mem::transmute(rev_sym);
+                    let task_name: Vec<u16> = "Capture\0".encode_utf16().collect();
+                    let mut task_index = 0u32;
+                    let handle = set_fn(task_name.as_ptr(), &mut task_index);
+                    if !handle.is_null() {
+                        avrt_handle = handle;
+                        avrt_revert = Some(rev_fn);
+                    }
+                }
+            }
+        }
+
+        Self {
+            prev_priority,
+            avrt_handle,
+            avrt_revert,
+        }
+    }
+}
+
+impl Drop for CaptureThreadPriorityGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+        }
+
+        if !self.avrt_handle.is_null() {
+            if let Some(revert) = self.avrt_revert {
+                unsafe {
+                    let _ = revert(self.avrt_handle);
+                }
+            }
+            self.avrt_handle = std::ptr::null_mut();
+        }
+        if let Some(prev) = self.prev_priority {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), prev);
+            }
+        }
+    }
+}
+
 fn create_d3d_device_for_adapter(
     adapter: &IDXGIAdapter1,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -314,6 +408,13 @@ impl DxgiRecorder {
         let (adapter, output, device_name) = find_matching_adapter_and_output(info)?;
         let (d3d_device, d3d_context) = create_d3d_device_for_adapter(&adapter)?;
         let dxgi_device: IDXGIDevice = d3d_device.cast().context("转换 IDXGIDevice 失败")?;
+        // 提升 WDDM GPU 调度优先级，防止前台 3D 游戏渲染队列挤占采集 Copy/VideoProcessor 命令导致掉帧。
+        for gpu_priority in [7i32, 5, 2] {
+            if unsafe { dxgi_device.SetGPUThreadPriority(gpu_priority) }.is_ok() {
+                tracing::debug!(gpu_priority, "DXGI GPU 队列优先级已提升");
+                break;
+            }
+        }
         let duplication = duplicate_output_hdr_aware(&output, &dxgi_device)?;
         tracing::info!(
             display_id = info.id,
@@ -1259,16 +1360,17 @@ fn ensure_pipeline(
         }
     };
 
-    // 双缓冲（ring_capacity = 2）即可实现 GPU 读回与下帧采集异步重叠，同时把在途延迟上限压在 1 帧内。
+    // 三缓冲（ring_capacity = 3）：在 3D 游戏高 GPU 负载波动期间避免退化为同步阻塞 Map；
+    // drain_ready_readbacks 始终从最新帧倒序回收，稳态下依然保持 0~1 帧极低延迟。
     let (actual_w, actual_h, staging_format, ring_capacity) = match &mode {
         GpuReadbackMode::VideoProcessor(vp) => {
-            (out_w, out_h, pixel_format_to_dxgi(vp.out_format), 2)
+            (out_w, out_h, pixel_format_to_dxgi(vp.out_format), 3)
         }
         GpuReadbackMode::HdrVideoProcessor { vp, .. } => {
-            (out_w, out_h, pixel_format_to_dxgi(vp.out_format), 2)
+            (out_w, out_h, pixel_format_to_dxgi(vp.out_format), 3)
         }
         GpuReadbackMode::HdrBgraStaging { .. } => {
-            (src_w, src_h, DXGI_FORMAT_B8G8R8A8_UNORM, 2)
+            (src_w, src_h, DXGI_FORMAT_B8G8R8A8_UNORM, 3)
         }
         GpuReadbackMode::DirectStaging { is_hdr_fp16 } => (
             src_w,
@@ -1278,7 +1380,7 @@ fn ensure_pipeline(
             } else {
                 DXGI_FORMAT_B8G8R8A8_UNORM
             },
-            2,
+            3,
         ),
     };
 
@@ -1530,10 +1632,12 @@ fn capture_loop(
     mailbox: Arc<(Mutex<DxgiMailbox>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
 ) {
+    let _priority_guard = CaptureThreadPriorityGuard::acquire();
     let device = dev.0;
     let context = ctx.0;
     let duplication = dup.0;
     let mut pipeline_state: Option<PipelineState> = None;
+    let mut direct_staging_downgraded_at: Option<Instant> = None;
     let mut next_due: Option<Instant> = None;
     let mut cpu_bufs: Vec<Vec<u8>> = Vec::new();
     let mut sdr_white_scale = query_sdr_white_scale(&device_name);
@@ -1575,9 +1679,6 @@ fn capture_loop(
         let acquire_res =
             unsafe { duplication.AcquireNextFrame(acquire_timeout_ms, &mut frame_info, &mut resource) };
         if let Err(err) = acquire_res {
-            unsafe {
-                let _ = duplication.ReleaseFrame();
-            }
             if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
                 continue;
             }
@@ -1634,6 +1735,15 @@ fn capture_loop(
         {
             sdr_white_scale = query_sdr_white_scale(&device_name);
             last_sdr_white_refresh = Instant::now();
+        }
+
+        // 若此前因游戏切换分辨率/全屏等瞬态故障退化到 DirectStaging（66MB 4K FP16 读回），
+        // 5 秒后自动尝试重建 GPU VideoProcessor 管线以恢复高帧率。
+        if direct_staging_downgraded_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
+        {
+            pipeline_state = None;
+            direct_staging_downgraded_at = None;
         }
 
         match ensure_pipeline(
@@ -1697,16 +1807,17 @@ fn capture_loop(
                 .finish_gpu_readback(&context, &staging_tex, inv_sdr_white);
         if !gpu_ok {
             state.ring.free_slots.push(slot);
-            // 若驱动运行时 VideoProcessorBlt / Tonemap 失败，重构为 DirectStaging 保持推流不断。
+            // 若驱动运行时 VideoProcessorBlt / Tonemap 失败，重构为 DirectStaging 保持推流不断，并稍后自动重试升级。
             match build_direct_staging_state(&device, src_w, src_h, src_format) {
                 Ok(fallback) => {
                     tracing::warn!(
                         src_w,
                         src_h,
-                        "DXGI GPU 缩放/色调映射失败，回退 DirectStaging"
+                        "DXGI GPU 缩放/色调映射失败，暂时回退 DirectStaging"
                     );
                     cpu_bufs.clear();
                     pipeline_state = Some(fallback);
+                    direct_staging_downgraded_at = Some(Instant::now());
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "DXGI 回退 DirectStaging 失败，重启采集流");

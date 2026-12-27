@@ -374,6 +374,48 @@ pub fn release_relative_mouse_mode(app: &AppHandle) {
     }
 }
 
+/// 判断外部进程通过 `CGEventPost` 注入的合成事件是否属于划词软件触发的 `Cmd+C` / `c` 干扰。
+///
+/// - 物理键盘输入（含虚拟 HID 驱动）的 `source_pid == 0`，永远放行；
+/// - 仅拦截外部进程（`source_pid != 0 && source_pid != self_pid`）注入的 `kVK_ANSI_C`（8）
+///   及伴随的 `Command` 修饰键变更（54 / 55），避免鼠标拖动或长按时向远端 Windows 误输 `c`，
+///   同时不影响剪贴板工具的 `Cmd+V`（keyCode 9）粘贴。
+#[cfg(any(target_os = "macos", test))]
+fn is_external_synthetic_copy_event(
+    source_pid: i64,
+    self_pid: i64,
+    is_flags_changed: bool,
+    key_code: u16,
+) -> bool {
+    const K_VK_ANSI_C: u16 = 8;
+    const K_VK_RIGHT_COMMAND: u16 = 54;
+    const K_VK_COMMAND: u16 = 55;
+
+    if source_pid == 0 || source_pid == self_pid {
+        return false;
+    }
+    if is_flags_changed {
+        key_code == K_VK_COMMAND || key_code == K_VK_RIGHT_COMMAND
+    } else {
+        key_code == K_VK_ANSI_C
+    }
+}
+
+/// 开启或关闭 macOS 远程控制画面的「外部进程合成 `Cmd+C` 拦截守卫」。
+///
+/// 在 AppKit 事件分发最前端检查 `kCGEventSourceUnixProcessID`，仅在远控画布处于焦点时启用，
+/// 从根本上消除 PopClip / Easydict / Bob / 欧路词典等在鼠标拖动、长按或延迟取词时注入的 `Cmd+C`。
+pub fn set_synthetic_copy_guard(app: &AppHandle, enabled: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        macos_impl::set_synthetic_copy_guard_macos(app, enabled);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, enabled);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn clamp_to_monitor_logical(
     app: &AppHandle,
@@ -518,13 +560,84 @@ mod macos_impl {
         fn CGDisplayShowCursor(display: u32) -> i32;
         fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
         fn CGWarpMouseCursorPosition(new_cursor_position: RawCGPoint) -> i32;
+        fn CGEventGetIntegerValueField(event: *mut std::ffi::c_void, field: u32) -> i64;
     }
+
+    const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
 
     thread_local! {
         static DRAG_SOURCE_KEEPALIVE: RefCell<Option<Retained<AppDragSource>>> = const { RefCell::new(None) };
         static RELATIVE_MOUSE_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
         static RELATIVE_MOUSE_ACTIVE: Cell<bool> = const { Cell::new(false) };
         static RELATIVE_CURSOR_HIDDEN: Cell<bool> = const { Cell::new(false) };
+        static SYNTHETIC_COPY_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+        static SYNTHETIC_COPY_GUARD_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn cleanup_synthetic_copy_guard_on_main() {
+        SYNTHETIC_COPY_GUARD_ACTIVE.set(false);
+        SYNTHETIC_COPY_MONITOR.with(|slot| {
+            if let Some(monitor) = slot.borrow_mut().take() {
+                unsafe {
+                    NSEvent::removeMonitor(&monitor);
+                }
+            }
+        });
+    }
+
+    pub fn set_synthetic_copy_guard_macos(app: &AppHandle, enabled: bool) {
+        let _ = app.run_on_main_thread(move || {
+            if !enabled {
+                cleanup_synthetic_copy_guard_on_main();
+                return;
+            }
+            if SYNTHETIC_COPY_GUARD_ACTIVE.get() {
+                return;
+            }
+            let self_pid = i64::from(std::process::id());
+            let block = RcBlock::new(move |event_ptr: NonNull<NSEvent>| -> *mut NSEvent {
+                if !SYNTHETIC_COPY_GUARD_ACTIVE.get() {
+                    return event_ptr.as_ptr();
+                }
+                let event = unsafe { event_ptr.as_ref() };
+                let cg_event: *mut std::ffi::c_void = unsafe { msg_send![event, CGEvent] };
+                if cg_event.is_null() {
+                    return event_ptr.as_ptr();
+                }
+                let source_pid = unsafe {
+                    CGEventGetIntegerValueField(cg_event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID)
+                };
+                let ty = event.r#type();
+                let is_flags_changed = ty == NSEventType::FlagsChanged;
+                let key_code = event.keyCode();
+                if super::is_external_synthetic_copy_event(
+                    source_pid,
+                    self_pid,
+                    is_flags_changed,
+                    key_code,
+                ) {
+                    tracing::debug!(
+                        source_pid,
+                        key_code,
+                        is_flags_changed,
+                        "已拦截 macOS 外部进程注入的合成 Cmd+C / KeyC 事件"
+                    );
+                    return std::ptr::null_mut();
+                }
+                event_ptr.as_ptr()
+            });
+
+            let mask =
+                NSEventMask::KeyDown | NSEventMask::KeyUp | NSEventMask::FlagsChanged;
+            let monitor =
+                unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
+            if let Some(monitor) = monitor {
+                SYNTHETIC_COPY_MONITOR.with(|slot| {
+                    *slot.borrow_mut() = Some(monitor);
+                });
+                SYNTHETIC_COPY_GUARD_ACTIVE.set(true);
+            }
+        });
     }
 
     fn cleanup_relative_mouse_on_main(app: Option<&AppHandle>) {
@@ -901,5 +1014,33 @@ mod macos_impl {
         }
 
         best.map(|(_, rect)| rect)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_only_external_process_synthetic_copy_events() {
+        let self_pid = 1234;
+        let popclip_pid = 5678;
+
+        // 物理键盘（source_pid == 0）的任何按键（含 c 与 Command）都必须放行
+        assert!(!is_external_synthetic_copy_event(0, self_pid, false, 8));
+        assert!(!is_external_synthetic_copy_event(0, self_pid, true, 55));
+        assert!(!is_external_synthetic_copy_event(0, self_pid, true, 54));
+
+        // 本进程自身事件放行
+        assert!(!is_external_synthetic_copy_event(self_pid, self_pid, false, 8));
+
+        // 外部进程注入的 KeyC（8）及伴随 Command（54/55）修饰键变更必须拦截
+        assert!(is_external_synthetic_copy_event(popclip_pid, self_pid, false, 8));
+        assert!(is_external_synthetic_copy_event(popclip_pid, self_pid, true, 55));
+        assert!(is_external_synthetic_copy_event(popclip_pid, self_pid, true, 54));
+
+        // 外部剪贴板工具注入的 Cmd+V（keyCode 9）及其他普通键保持放行
+        assert!(!is_external_synthetic_copy_event(popclip_pid, self_pid, false, 9));
+        assert!(!is_external_synthetic_copy_event(popclip_pid, self_pid, true, 56));
     }
 }

@@ -36,6 +36,7 @@ import {
   saveSettings,
   scanPeers,
   setRelativeMouseMode,
+  setSyntheticCopyGuard,
   startHost,
   stopHost,
   toHostConfig,
@@ -775,6 +776,7 @@ function toggleViewerPopover(kind: ViewerPopoverKind): void {
       }
     }
   }
+  syncSyntheticCopyGuard();
 }
 
 function cancelPlayerBarCollapse(): void {
@@ -1092,6 +1094,7 @@ function enterViewer(peerName: string): void {
   remoteKeysDown.clear();
   renderAudioControls();
   dom.canvas.focus();
+  syncSyntheticCopyGuard();
 }
 
 const AUDIO_ROUTE_LABELS: Record<AudioRouteMode, string> = {
@@ -1212,6 +1215,7 @@ function leaveViewer(): void {
   if (activeWorkspaceView === "viewer") {
     switchWorkspaceView("welcome", true);
   }
+  syncSyntheticCopyGuard();
   hideOverlay();
   canvasLayout.srcW = 0;
   canvasLayout.srcH = 0;
@@ -1710,7 +1714,47 @@ const remoteKeysDown = new Map<string, HeldRemoteKey>();
 let leftDragStartX = 0;
 let leftDragStartY = 0;
 let leftDragMoved = false;
+let leftMouseDownAt = 0;
 let lastMouseSelectionEndAt = 0;
+let synthesizedMetaReleaseTimer: number | null = null;
+let lastSyntheticCopyGuardSent: boolean | null = null;
+
+function syncSyntheticCopyGuard(): void {
+  if (!isTauri || isAndroidMode) return;
+  const shouldGuard = Boolean(
+    isMacHostApp() &&
+      stream &&
+      isViewerActive() &&
+      !isTextPopoverOpen() &&
+      document.hasFocus() &&
+      !document.hidden,
+  );
+  if (lastSyntheticCopyGuardSent === shouldGuard) return;
+  lastSyntheticCopyGuardSent = shouldGuard;
+  void setSyntheticCopyGuard(shouldGuard).catch(() => undefined);
+}
+
+function clearSynthesizedMetaReleaseTimer(): void {
+  if (synthesizedMetaReleaseTimer !== null) {
+    window.clearTimeout(synthesizedMetaReleaseTimer);
+    synthesizedMetaReleaseTimer = null;
+  }
+}
+
+function scheduleSynthesizedMetaRelease(): void {
+  clearSynthesizedMetaReleaseTimer();
+  synthesizedMetaReleaseTimer = window.setTimeout(() => {
+    synthesizedMetaReleaseTimer = null;
+    if (!stream) return;
+    const hasSynthMeta =
+      Boolean(remoteKeysDown.get("MetaLeft")?.synthesized) ||
+      Boolean(remoteKeysDown.get("MetaRight")?.synthesized);
+    if (hasSynthMeta) {
+      releaseMetaHeldKeys();
+      releaseSynthesizedModifiers();
+    }
+  }, 90);
+}
 
 function isModifierCode(code: string): boolean {
   return (
@@ -1742,6 +1786,7 @@ function releaseSynthesizedModifiers(event?: {
   shiftKey: boolean;
 }): void {
   if (!stream) return;
+  clearSynthesizedMetaReleaseTimer();
   const stillHeld = (code: string): boolean => {
     if (!event) return false;
     if (code === "MetaLeft" || code === "MetaRight") return event.metaKey;
@@ -1750,6 +1795,14 @@ function releaseSynthesizedModifiers(event?: {
     if (code === "ShiftLeft" || code === "ShiftRight") return event.shiftKey;
     return false;
   };
+  // 释放合成 Meta（如 Ctrl）前务必先释放所有 withMeta 的普通键，
+  // 否则 macOS WKWebView 吞掉字母 keyup 后若先抬起 Ctrl，Windows 端残留按下的字母会直接触发连发输入（如误输 c）。
+  const releasingSynthMeta =
+    (Boolean(remoteKeysDown.get("MetaLeft")?.synthesized) && !stillHeld("MetaLeft")) ||
+    (Boolean(remoteKeysDown.get("MetaRight")?.synthesized) && !stillHeld("MetaRight"));
+  if (releasingSynthMeta) {
+    releaseMetaHeldKeys();
+  }
   for (const [id, held] of Array.from(remoteKeysDown.entries())) {
     if (held.synthesized && isModifierCode(held.code) && !stillHeld(held.code)) {
       remoteKeysDown.delete(id);
@@ -1990,6 +2043,7 @@ function closeTextPopover(focusCanvas = true): void {
       dom.canvas.focus();
     }
   }
+  syncSyntheticCopyGuard();
 }
 
 function isEditableOrLocalUiNode(node: EventTarget | null): boolean {
@@ -2131,6 +2185,7 @@ function bindInputHandlers(): void {
       leftDragStartX = event.clientX;
       leftDragStartY = event.clientY;
       leftDragMoved = false;
+      leftMouseDownAt = performance.now();
     }
     activeButtons |= 1 << event.button;
     const button = event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
@@ -2144,10 +2199,12 @@ function bindInputHandlers(): void {
     if ((activeButtons & (1 << event.button)) === 0) return;
     activeButtons &= ~(1 << event.button);
     if (event.button === 0) {
-      if (leftDragMoved || event.detail >= 2) {
+      const heldLongPress = leftMouseDownAt > 0 && performance.now() - leftMouseDownAt >= 180;
+      if (leftDragMoved || event.detail >= 2 || heldLongPress) {
         lastMouseSelectionEndAt = performance.now();
       }
       leftDragMoved = false;
+      leftMouseDownAt = 0;
     }
     if (!relativeMouseActive) {
       sendExactPosition(event);
@@ -2230,10 +2287,10 @@ function bindInputHandlers(): void {
       if (event.key === "F5" || event.key === "F12") return;
 
       const keyId = event.code || event.key;
-      // 拦截 macOS 划词翻译/取词工具（如 PopClip / Easydict / Bob / 欧路词典等）在鼠标拖拽
-      // 或双击结束瞬间向 NearDesk 注入的合成 Cmd+C（无 Meta keydown、仅带 metaKey 标志的 KeyC），
-      // 避免每次拖动窗口、桌面图标或文件时向远端 Windows 触发输入法误输 c 或误发 Ctrl+C 覆盖剪贴板。
-      // 用户手动按 Cmd+C 时必先触发物理 Meta keydown（已在 remoteKeysDown 中），不受影响。
+      // 兜底拦截（原生 macOS 守卫已在 AppKit 层按 source_pid 拦截，此处再加一层前端防护）：
+      // 拦截左键按住拖动/长按期间或松开后 1.5s 内无物理 Meta keydown 的合成 Cmd+C。
+      const mouseDraggingOrRecentlySelected =
+        (activeButtons & 1) !== 0 || performance.now() - lastMouseSelectionEndAt < 1500;
       if (
         !isAndroidMode &&
         event.code === "KeyC" &&
@@ -2243,7 +2300,7 @@ function bindInputHandlers(): void {
         !event.shiftKey &&
         !remoteKeysDown.has("MetaLeft") &&
         !remoteKeysDown.has("MetaRight") &&
-        performance.now() - lastMouseSelectionEndAt < 600
+        mouseDraggingOrRecentlySelected
       ) {
         event.preventDefault();
         return;
@@ -2263,6 +2320,16 @@ function bindInputHandlers(): void {
         withMeta: event.metaKey,
       });
       stream.sendInput({ kind: "key", code: event.code, key: event.key, down: true });
+      if (
+        !isModifierCode(event.code) &&
+        event.metaKey &&
+        (remoteKeysDown.get("MetaLeft")?.synthesized ||
+          remoteKeysDown.get("MetaRight")?.synthesized)
+      ) {
+        // 合成 Meta 组合键（如剪贴板工具 Cmd+V）无物理 Meta keyup 且 WKWebView 会吞字母 keyup，
+        // 定时先放字母再放 Meta 兜底，避免远端按键残留。
+        scheduleSynthesizedMetaRelease();
+      }
       event.preventDefault();
     },
     { capture: true },
@@ -2314,8 +2381,11 @@ function bindInputHandlers(): void {
 
   // 窗口失焦（如 Cmd+Tab / Alt+Tab 切走）时释放远端修饰键与鼠标按钮，防止卡键。
   window.addEventListener("blur", () => {
+    clearSynthesizedMetaReleaseTimer();
     exitRelativeMouse(true);
     activeButtons = 0;
+    leftDragMoved = false;
+    leftMouseDownAt = 0;
     wheelAccX = 0;
     wheelAccY = 0;
     remoteKeysDown.clear();
@@ -2323,15 +2393,20 @@ function bindInputHandlers(): void {
     playerDockHovered = false;
     collapsePlayerBarNow();
     stream?.releaseModifiers();
+    syncSyntheticCopyGuard();
   });
 
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      clearSynthesizedMetaReleaseTimer();
       exitRelativeMouse(true);
       activeButtons = 0;
+      leftDragMoved = false;
+      leftMouseDownAt = 0;
       remoteKeysDown.clear();
       stream?.releaseModifiers();
     }
+    syncSyntheticCopyGuard();
   });
 
   dom.textPopover.addEventListener("mousedown", (event) => {
@@ -3088,6 +3163,7 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener("focus", () => {
     void refreshMacPermissions();
+    syncSyntheticCopyGuard();
   });
   void onMacosPermissionsChanged((status) => {
     syncMacPermissionsState(status);

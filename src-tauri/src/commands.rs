@@ -521,6 +521,14 @@ pub async fn set_relative_mouse_mode(
 }
 
 #[tauri::command]
+pub fn set_synthetic_copy_guard(app: AppHandle, enabled: bool) {
+    #[cfg(not(target_os = "android"))]
+    macos_helper::set_synthetic_copy_guard(&app, enabled);
+    #[cfg(target_os = "android")]
+    let _ = (app, enabled);
+}
+
+#[tauri::command]
 pub fn reveal_app_in_finder() -> Result<String, String> {
     #[cfg(not(target_os = "android"))]
     {

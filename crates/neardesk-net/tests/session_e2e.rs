@@ -355,7 +355,7 @@ async fn stats_report_capture_and_encoded_fps() {
     }
 
     let mut saw_stats = false;
-    for _ in 0..3 {
+    for _ in 0..6 {
         match next_control(&mut client, Duration::from_secs(3)).await {
             ControlMessage::Stats {
                 fps, capture_fps, ..
@@ -366,7 +366,7 @@ async fn stats_report_capture_and_encoded_fps() {
                     break;
                 }
             }
-            ControlMessage::Pong { .. } => {}
+            ControlMessage::Pong { .. } | ControlMessage::CursorState { .. } => {}
             other => panic!("期望 Stats，实际 {other:?}"),
         }
     }
@@ -523,7 +523,10 @@ async fn streams_audio_and_honors_set_audio_toggle() {
 async fn next_non_stats_control(client: &mut Client, timeout: Duration) -> ControlMessage {
     loop {
         let msg = next_control(client, timeout).await;
-        if !matches!(msg, ControlMessage::Stats { .. }) {
+        if !matches!(
+            msg,
+            ControlMessage::Stats { .. } | ControlMessage::CursorState { .. }
+        ) {
             return msg;
         }
     }

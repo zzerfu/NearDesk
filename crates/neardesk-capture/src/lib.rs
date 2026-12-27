@@ -363,6 +363,7 @@ pub struct XcapSource {
     started: Instant,
     last_seq: u64,
     last_stream_retry: Instant,
+    stream_retry_failures: u32,
     last_poll_at: Option<Instant>,
     frame_budget: Duration,
     stream: Option<dxgi_windows::DxgiRecorder>,
@@ -455,6 +456,7 @@ impl XcapSource {
                 started: Instant::now(),
                 last_seq: 0,
                 last_stream_retry: Instant::now(),
+                stream_retry_failures: 0,
                 last_poll_at: None,
                 frame_budget,
                 stream,
@@ -481,7 +483,12 @@ impl XcapSource {
 
     #[cfg(target_os = "windows")]
     fn try_restart_stream(&mut self) {
-        if self.last_stream_retry.elapsed() < Duration::from_secs(1) {
+        let retry_interval = match self.stream_retry_failures {
+            0 => Duration::from_millis(150),
+            1 => Duration::from_millis(300),
+            _ => Duration::from_secs(1),
+        };
+        if self.last_stream_retry.elapsed() < retry_interval {
             return;
         }
         self.last_stream_retry = Instant::now();
@@ -503,14 +510,17 @@ impl XcapSource {
             self.service_capture.disconnect();
             self.stream = Some(stream);
             self.last_seq = 0;
+            self.stream_retry_failures = 0;
             self.last_poll_at = None;
             self.state.on_stream_closed();
+        } else {
+            self.stream_retry_failures = self.stream_retry_failures.saturating_add(1);
         }
     }
 
     #[cfg(target_os = "windows")]
     fn capture_polling(&mut self) -> Result<RawFrame> {
-        let min_poll_interval = self.frame_budget.max(Duration::from_millis(33));
+        let min_poll_interval = self.frame_budget.max(Duration::from_millis(20));
         if let Some(prev) = self.last_poll_at {
             let elapsed = prev.elapsed();
             if elapsed < min_poll_interval {

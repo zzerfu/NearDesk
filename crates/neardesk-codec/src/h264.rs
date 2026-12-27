@@ -89,11 +89,14 @@ impl H264Backend {
                 "-profile:v".into(),
                 "high".into(),
             ],
+            // 使用 ultralowlatency + speed 并关闭 preanalysis / vbaq：
+            // 避免 AMF 额外启动 3D/Compute 预分析着色器与前台 3D 游戏争抢 GFX 管线，
+            // 让编码完全收敛在独立 VCN 硬件单元内，在高负载游戏下稳住 60fps。
             H264Backend::Amf => vec![
                 "-usage".into(),
-                "lowlatency".into(),
+                "ultralowlatency".into(),
                 "-quality".into(),
-                "balanced".into(),
+                "speed".into(),
                 "-rc".into(),
                 "cbr".into(),
                 "-profile:v".into(),
@@ -102,6 +105,12 @@ impl H264Backend {
                 gop_str,
                 "-forced_idr".into(),
                 "1".into(),
+                "-preanalysis".into(),
+                "0".into(),
+                "-vbaq".into(),
+                "0".into(),
+                "-filler_data".into(),
+                "0".into(),
             ],
             H264Backend::Nvenc => vec![
                 "-preset".into(),
@@ -544,6 +553,93 @@ fn base_command(program: &Path) -> Command {
     cmd
 }
 
+/// 推流期间拉起 FFmpeg 编码子进程时在 Windows 上同时赋予 `ABOVE_NORMAL_PRIORITY_CLASS`，
+/// 防止前台 3D 游戏激活 Windows 11 后台限流（EcoQoS）把编码进程压到十几帧。
+#[cfg(windows)]
+fn boost_live_encoder_command(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
+}
+
+/// 在 Windows 上创建 8 MiB 内核缓冲匿名管道供 FFmpeg stdin 使用：
+/// 默认 4 KiB 管道写一帧 2560x1440 NV12（5.53 MB）需 1380+ 次内核切换且极易阻塞采集线程，
+/// 8 MiB 管道可一次 WriteFile 写完整帧，彻底解耦采集与硬件编码。
+#[cfg(windows)]
+fn create_large_stdin_pipe(buffer_bytes: u32) -> Option<(Stdio, std::fs::File)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(
+            h_read_pipe: *mut *mut c_void,
+            h_write_pipe: *mut *mut c_void,
+            lp_pipe_attributes: *mut SecurityAttributes,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let mut sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: std::ptr::null_mut(),
+        b_inherit_handle: 1,
+    };
+    let mut read_raw: *mut c_void = std::ptr::null_mut();
+    let mut write_raw: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe { CreatePipe(&mut read_raw, &mut write_raw, &mut sa, buffer_bytes) };
+    if ok == 0 || read_raw.is_null() || write_raw.is_null() {
+        return None;
+    }
+    // 禁止子进程继承写端句柄，确保父进程关闭写端时 FFmpeg 立即收到 EOF。
+    if unsafe { SetHandleInformation(write_raw, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        unsafe {
+            CloseHandle(read_raw);
+            CloseHandle(write_raw);
+        }
+        return None;
+    }
+    let read_owned = unsafe { OwnedHandle::from_raw_handle(read_raw) };
+    let write_file = unsafe { std::fs::File::from_raw_handle(write_raw) };
+    Some((Stdio::from(read_owned), write_file))
+}
+
+enum PipeStdin {
+    Child(ChildStdin),
+    #[cfg(windows)]
+    LargePipe(std::fs::File),
+}
+
+impl Write for PipeStdin {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PipeStdin::Child(inner) => inner.write(buf),
+            #[cfg(windows)]
+            PipeStdin::LargePipe(inner) => inner.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PipeStdin::Child(inner) => inner.flush(),
+            #[cfg(windows)]
+            PipeStdin::LargePipe(inner) => inner.flush(),
+        }
+    }
+}
+
 /// 将输出分辨率按 `max_width` 等比缩放并向下对齐到偶数（H.264 NV12 / YUV420P 必需）。
 pub fn scaled_even_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
@@ -572,7 +668,7 @@ struct EncoderProcess {
     in_h: u32,
     out_w: u32,
     out_h: u32,
-    stdin: Option<ChildStdin>,
+    stdin: Option<PipeStdin>,
     child: Child,
     rx: mpsc::Receiver<Result<FlvVideoPacket>>,
     reader_thread: Option<JoinHandle<()>>,
@@ -604,14 +700,28 @@ impl EncoderProcess {
             config.bitrate_kbps,
             None,
         );
+        #[cfg(windows)]
+        boost_live_encoder_command(&mut cmd);
+
+        #[cfg(windows)]
+        let (stdin_cfg, custom_stdin) = match create_large_stdin_pipe(8 * 1024 * 1024) {
+            Some((read_stdio, write_file)) => (read_stdio, Some(PipeStdin::LargePipe(write_file))),
+            None => (Stdio::piped(), None),
+        };
+        #[cfg(not(windows))]
+        let (stdin_cfg, custom_stdin): (Stdio, Option<PipeStdin>) = (Stdio::piped(), None);
+
         let mut child = cmd
-            .stdin(Stdio::piped())
+            .stdin(stdin_cfg)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("启动 FFmpeg 编码进程失败（{}）", backend.ffmpeg_name()))?;
 
-        let stdin = child.stdin.take().context("无法打开 FFmpeg stdin")?;
+        let stdin = match custom_stdin {
+            Some(pipe) => pipe,
+            None => PipeStdin::Child(child.stdin.take().context("无法打开 FFmpeg stdin")?),
+        };
         let stdout = child.stdout.take().context("无法打开 FFmpeg stdout")?;
         let stderr = child.stderr.take().context("无法打开 FFmpeg stderr")?;
 
@@ -955,20 +1065,20 @@ impl VideoEncoder for FfmpegH264Encoder {
         }
         proc.in_flight_pts.push_back(frame.pts_ms);
 
-        // 允许最多 2 帧异步在途重叠，让采集、YUV 打包与硬件编码并行跑满 60fps；
-        // 在途达到 3 帧及以上时施加 16ms 背压等待，防止延迟膨胀。
+        // 允许最多 3 帧异步在途重叠，让采集、YUV 打包与硬件编码并行跑满 60fps；
+        // 在途达到 4 帧及以上时施加短时 8ms 背压等待，防止游戏高负载时人为拖慢采集循环。
         let recv_result = if proc.emitted_frames == 0 {
             proc.rx.recv_timeout(Duration::from_millis(500))
         } else if is_flush_write {
             proc.rx.recv_timeout(Duration::from_millis(16))
-        } else if proc.in_flight <= 2 {
+        } else if proc.in_flight <= 3 {
             match proc.rx.try_recv() {
                 Ok(item) => Ok(item),
                 Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
             }
         } else {
-            proc.rx.recv_timeout(Duration::from_millis(16))
+            proc.rx.recv_timeout(Duration::from_millis(8))
         };
 
         match recv_result {
@@ -1184,5 +1294,24 @@ mod tests {
         assert_eq!(PROBE_WIDTH % 16, 0);
         assert_eq!(PROBE_HEIGHT % 16, 0);
         assert!(PROBE_TIMEOUT >= Duration::from_secs(3));
+    }
+
+    #[test]
+    fn amf_uses_ultralowlatency_speed_without_gfx_competing_preanalysis() {
+        let args = H264Backend::Amf.low_latency_args(60);
+        for (flag, expected) in [
+            ("-usage", "ultralowlatency"),
+            ("-quality", "speed"),
+            ("-rc", "cbr"),
+            ("-preanalysis", "0"),
+            ("-vbaq", "0"),
+            ("-filler_data", "0"),
+        ] {
+            let val = args
+                .windows(2)
+                .find(|pair| pair[0] == flag)
+                .map(|pair| pair[1].as_str());
+            assert_eq!(val, Some(expected), "AMF 应设置 {flag} {expected}");
+        }
     }
 }

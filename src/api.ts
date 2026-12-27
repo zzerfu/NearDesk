@@ -423,6 +423,11 @@ export async function setRelativeMouseMode(
   });
 }
 
+export async function setSyntheticCopyGuard(enabled: boolean): Promise<void> {
+  if (!isTauri) return;
+  await invoke("set_synthetic_copy_guard", { enabled });
+}
+
 export async function onRelativeMouseDelta(
   handler: (delta: { dx: number; dy: number }) => void,
 ): Promise<UnlistenFn> {

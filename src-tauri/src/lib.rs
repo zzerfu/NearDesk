@@ -240,12 +240,15 @@ pub fn run() {
         if window.label() == "main" {
             match event {
                 tauri::WindowEvent::Focused(false) => {
-                    macos_helper::release_relative_mouse_mode(window.app_handle());
+                    let app = window.app_handle();
+                    macos_helper::release_relative_mouse_mode(app);
+                    macos_helper::set_synthetic_copy_guard(app, false);
                 }
                 tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
                     let app = window.app_handle();
                     neardesk_core::capture::restore_host_audio_if_muted();
                     macos_helper::release_relative_mouse_mode(app);
+                    macos_helper::set_synthetic_copy_guard(app, false);
                     app.state::<AppState>().screensaver.on_host_stopped(app);
                     macos_helper::close_aux_windows(app);
                 }
@@ -324,6 +327,7 @@ pub fn run() {
             commands::start_window_drag,
             commands::start_drag_app_bundle,
             commands::set_relative_mouse_mode,
+            commands::set_synthetic_copy_guard,
             commands::reveal_app_in_finder,
             commands::relaunch_app,
             commands::broadcast_theme,

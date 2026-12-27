@@ -977,7 +977,7 @@ async fn run_session(
 
     // ---- 四通道分离：高优先级控制信令 + 低延迟音频流 + 浅缓冲视频流 + 低优先级文件传输 ----
     let video_cap = if video_format == VideoFormat::H264 {
-        3
+        6
     } else {
         2
     };
@@ -1597,6 +1597,169 @@ impl KeepAwakeGuard {
     }
 }
 
+/// Windows 远控推流期间解除 Windows 11 后台进程节能限流（EcoQoS）并适度提升进程/采集线程优先级，
+/// 防止前台运行 3D 游戏时系统将后台推流线程压到低优先级或能效核导致采集帧率骤降。
+#[cfg(windows)]
+struct StreamingPriorityGuard {
+    prev_priority_class: Option<u32>,
+    prev_thread_priority: Option<i32>,
+    disabled_eco_qos: bool,
+}
+
+#[cfg(windows)]
+impl StreamingPriorityGuard {
+    fn acquire() -> Self {
+        use std::ffi::c_void;
+
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+        const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
+        const PROCESS_POWER_THROTTLING: i32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetPriorityClass(h_process: *mut c_void) -> u32;
+            fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
+            fn SetProcessInformation(
+                h_process: *mut c_void,
+                process_information_class: i32,
+                process_information: *mut c_void,
+                process_information_size: u32,
+            ) -> i32;
+            fn GetCurrentThread() -> *mut c_void;
+            fn GetThreadPriority(h_thread: *mut c_void) -> i32;
+            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+        }
+
+        let proc_handle = unsafe { GetCurrentProcess() };
+        let prev_priority_class = unsafe {
+            let cur = GetPriorityClass(proc_handle);
+            if matches!(
+                cur,
+                NORMAL_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS | IDLE_PRIORITY_CLASS
+            ) && SetPriorityClass(proc_handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0
+            {
+                Some(cur)
+            } else {
+                None
+            }
+        };
+
+        let mut throttle = ProcessPowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
+        };
+        let disabled_eco_qos = unsafe {
+            SetProcessInformation(
+                proc_handle,
+                PROCESS_POWER_THROTTLING,
+                &mut throttle as *mut _ as *mut c_void,
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            ) != 0
+        };
+
+        let prev_thread_priority = unsafe {
+            let thread = GetCurrentThread();
+            let prev = GetThreadPriority(thread);
+            if prev != THREAD_PRIORITY_ERROR_RETURN
+                && SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL) != 0
+            {
+                Some(prev)
+            } else {
+                None
+            }
+        };
+
+        Self {
+            prev_priority_class,
+            prev_thread_priority,
+            disabled_eco_qos,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StreamingPriorityGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+
+        const PROCESS_POWER_THROTTLING: i32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
+            fn SetProcessInformation(
+                h_process: *mut c_void,
+                process_information_class: i32,
+                process_information: *mut c_void,
+                process_information_size: u32,
+            ) -> i32;
+            fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
+        }
+
+        if let Some(prev) = self.prev_thread_priority {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), prev);
+            }
+        }
+        let proc_handle = unsafe { GetCurrentProcess() };
+        if self.disabled_eco_qos {
+            let mut reset = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: 0,
+                state_mask: 0,
+            };
+            unsafe {
+                let _ = SetProcessInformation(
+                    proc_handle,
+                    PROCESS_POWER_THROTTLING,
+                    &mut reset as *mut _ as *mut c_void,
+                    std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                );
+            }
+        }
+        if let Some(prev) = self.prev_priority_class {
+            unsafe {
+                let _ = SetPriorityClass(proc_handle, prev);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct StreamingPriorityGuard;
+
+#[cfg(not(windows))]
+impl StreamingPriorityGuard {
+    fn acquire() -> Self {
+        Self
+    }
+}
+
 fn dispatch_encoded_frame(
     packet: EncodedFrame,
     video_tx: &mpsc::Sender<Message>,
@@ -1741,7 +1904,7 @@ fn spawn_capture(
     let mut source: Option<Box<dyn FrameSource>> = Some(source);
     let mut frame_budget = Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
     let mut max_in_flight = if encoder.format() == VideoFormat::H264 {
-        4
+        8
     } else {
         3
     };
@@ -1751,6 +1914,7 @@ fn spawn_capture(
         .spawn(move || {
             let _timer_guard = HighResTimerGuard::acquire();
             let _keep_awake_guard = KeepAwakeGuard::acquire();
+            let _priority_guard = StreamingPriorityGuard::acquire();
             let mut exit_guard = CaptureExitGuard {
                 tx: Some(capture_done_tx),
                 reason: "画面采集已停止".to_string(),
@@ -1783,7 +1947,7 @@ fn spawn_capture(
                             config = next;
                             frame_budget =
                                 Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
-                            max_in_flight = if format == VideoFormat::H264 { 4 } else { 3 };
+                            max_in_flight = if format == VideoFormat::H264 { 8 } else { 3 };
                             last_frame = None;
                             keyframe_request.store(true, Ordering::SeqCst);
                             let screen = screen_snapshot(&shared_screen);
@@ -1821,7 +1985,7 @@ fn spawn_capture(
                                     source = Some(next_source);
                                     encoder = next_encoder;
                                     max_in_flight =
-                                        if format == VideoFormat::H264 { 4 } else { 3 };
+                                        if format == VideoFormat::H264 { 8 } else { 3 };
                                     *shared_screen
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
