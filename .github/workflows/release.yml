@@ -11,22 +11,27 @@ on:
         required: false
         type: boolean
         default: false
+      scope:
+        description: '构建范围（默认全平台；android-only 仅补打 Android APK）'
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - android-only
 
 permissions:
   contents: write
 
 jobs:
   build-release:
+    if: github.event_name != 'workflow_dispatch' || inputs.scope != 'android-only'
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
-          - platform: macos-latest
-            args: '--target x86_64-apple-darwin'
           - platform: windows-latest
-            args: ''
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -126,7 +131,8 @@ jobs:
           echo "已启用 macOS 证书签名身份：$IDENTITY"
           echo "APPLE_SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
 
-      - name: Build and publish Tauri bundles
+      - name: Build and publish macOS ARM64 bundle
+        if: matrix.platform == 'macos-latest'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -136,7 +142,33 @@ jobs:
           releaseBody: 'NearDesk 局域网远程控制安装包（Windows / macOS 双向 + Android 控制端）。'
           releaseDraft: true
           prerelease: false
-          args: ${{ matrix.args }}
+          args: '--target aarch64-apple-darwin'
+
+      - name: Build and publish macOS x64 bundle
+        if: matrix.platform == 'macos-latest'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'NearDesk v__VERSION__'
+          releaseBody: 'NearDesk 局域网远程控制安装包（Windows / macOS 双向 + Android 控制端）。'
+          releaseDraft: true
+          prerelease: false
+          args: '--target x86_64-apple-darwin'
+
+      - name: Build and publish Windows bundle
+        if: matrix.platform == 'windows-latest'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'NearDesk v__VERSION__'
+          releaseBody: 'NearDesk 局域网远程控制安装包（Windows / macOS 双向 + Android 控制端）。'
+          releaseDraft: true
+          prerelease: false
+          args: ''
 
       - name: Cleanup temporary macOS keychain
         if: always() && matrix.platform == 'macos-latest'
@@ -148,7 +180,7 @@ jobs:
 
   build-android-release:
     needs: build-release
-    if: always() && (needs.build-release.result == 'success' || needs.build-release.result == 'failure')
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
