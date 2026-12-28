@@ -1514,12 +1514,17 @@ async function connectTo(addresses: string[], port: number, token: string, name:
     },
     onStats: (stats) => {
       const sentFps = Math.max(0, stats.fps);
-      const captureFps = Math.max(sentFps, stats.capture_fps ?? 0);
-      dom.hudFps.textContent =
-        captureFps > sentFps + 0.5
+      const captureFps = Math.max(0, stats.capture_fps ?? 0);
+      const maxGapMs = Math.max(0, Math.round(stats.max_frame_gap_ms ?? 0));
+      const baseFps =
+        captureFps > 0 && Math.abs(captureFps - sentFps) > 1.5
           ? `${Math.round(sentFps)} / ${Math.round(captureFps)} fps`
           : `${Math.round(sentFps)} fps`;
-      dom.hudFps.title = "编码发送帧率 / 采集循环帧率（静止画面会跳帧）";
+      dom.hudFps.textContent = maxGapMs >= 60 ? `${baseFps} · ${maxGapMs}ms` : baseFps;
+      dom.hudFps.title =
+        `编码发送 ${Math.round(sentFps)} fps / 真实采集 ${Math.round(captureFps)} fps` +
+        (maxGapMs > 0 ? ` / 最大帧间隔 ${maxGapMs} ms` : "") +
+        "（静止超时占位帧不计入采集）";
 
       const targetMbps = remote.format === "h264" ? remote.bitrateKbps / 1000 : 0;
       dom.hudKbps.textContent =

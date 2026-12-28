@@ -60,6 +60,7 @@ pub struct StreamStats {
     pub kbps: f32,
     pub frames: u64,
     pub dropped: u64,
+    pub max_frame_gap_ms: u32,
     pub screen_width: u32,
     pub screen_height: u32,
 }

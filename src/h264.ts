@@ -149,6 +149,7 @@ export class H264WebCodecsDecoder {
   private sps: Uint8Array | null = null;
   private pps: Uint8Array | null = null;
   private configuredKey = "";
+  private activeConfig: VideoDecoderConfig | null = null;
   private waitingForKeyFrame = true;
   private lastKeyframeReqAt = 0;
   private pendingSeqs: number[] = [];
@@ -214,10 +215,13 @@ export class H264WebCodecsDecoder {
       this.waitingForKeyFrame = false;
     }
 
-    // 队列积压过多时避免延迟膨胀：收到新关键帧可立即重置恢复，否则丢弃并请求关键帧。
+    // 队列积压过多时避免延迟膨胀：收到新关键帧优先在现有 VideoDecoder 实例上执行轻量 reset() +
+    // configure() 排空积压队列，避免销毁重建硬解会话（单次几十毫秒开销引发恶性积压循环）。
     if (this.decoder.decodeQueueSize > 5) {
       if (isKey && this.sps && this.pps) {
-        this.configure(this.sps, this.pps, this.configuredKey);
+        if (!this.resetExistingDecoder()) {
+          this.configure(this.sps, this.pps, this.configuredKey);
+        }
         this.waitingForKeyFrame = false;
       } else {
         this.waitingForKeyFrame = true;
@@ -254,6 +258,7 @@ export class H264WebCodecsDecoder {
   close(): void {
     this.closed = true;
     this.configuredKey = "";
+    this.activeConfig = null;
     this.sps = null;
     this.pps = null;
     this.pendingSeqs = [];
@@ -269,23 +274,61 @@ export class H264WebCodecsDecoder {
     }
   }
 
-  private configure(sps: Uint8Array, pps: Uint8Array, key: string): void {
-    this.flushPendingAcks();
-    if (this.decoder) {
-      try {
-        if (this.decoder.state !== "closed") {
-          this.decoder.close();
-        }
-      } catch {
-        /* 忽略关闭异常 */
-      }
-      this.decoder = null;
+  /**
+   * 在不销毁硬解会话的前提下排空积压队列并重新应用当前配置。
+   * 返回 false 表示解码器已关闭或 reset 异常，由调用方回退到完整重建。
+   */
+  private resetExistingDecoder(): boolean {
+    if (!this.decoder || this.decoder.state === "closed" || !this.activeConfig) {
+      return false;
     }
+    this.flushPendingAcks();
+    try {
+      this.decoder.reset();
+      this.decoder.configure(this.activeConfig);
+      return this.decoder.state === "configured";
+    } catch {
+      return false;
+    }
+  }
 
-    const codec = buildCodecString(sps);
-    const description = buildAvccDescription(sps, pps);
+  private applyDecoderConfig(
+    decoder: VideoDecoder,
+    codec: string,
+    description: Uint8Array<ArrayBuffer>,
+  ): VideoDecoderConfig {
+    const baseConfig: VideoDecoderConfig = {
+      codec,
+      description,
+      optimizeForLatency: true,
+      hardwareAcceleration: "prefer-hardware",
+    };
+    const colorConfig: VideoDecoderConfig = {
+      ...baseConfig,
+      colorSpace: STREAM_COLOR_SPACE,
+    };
+    const fallbackConfig: VideoDecoderConfig = {
+      codec,
+      description,
+      optimizeForLatency: true,
+      hardwareAcceleration: "no-preference",
+    };
+    try {
+      decoder.configure(colorConfig);
+      return colorConfig;
+    } catch {
+      try {
+        decoder.configure(baseConfig);
+        return baseConfig;
+      } catch {
+        decoder.configure(fallbackConfig);
+        return fallbackConfig;
+      }
+    }
+  }
 
-    const decoder = new VideoDecoder({
+  private createDecoderInstance(): VideoDecoder {
+    return new VideoDecoder({
       output: (frame: VideoFrame) => {
         const seq = this.pendingSeqs.shift() ?? 0;
         if (this.closed) {
@@ -312,36 +355,43 @@ export class H264WebCodecsDecoder {
         this.flushPendingAcks();
         this.waitingForKeyFrame = true;
         this.configuredKey = "";
+        this.activeConfig = null;
         this.requestKeyframeThrottled();
         this.callbacks.onError?.(new Error(`WebCodecs 解码错误：${err.message}`));
       },
     });
+  }
 
-    const baseConfig: VideoDecoderConfig = {
-      codec,
-      description,
-      optimizeForLatency: true,
-      hardwareAcceleration: "prefer-hardware",
-    };
-    const fallbackConfig: VideoDecoderConfig = {
-      codec,
-      description,
-      optimizeForLatency: true,
-      hardwareAcceleration: "no-preference",
-    };
-    try {
-      decoder.configure({
-        ...baseConfig,
-        colorSpace: STREAM_COLOR_SPACE,
-      });
-    } catch {
+  private configure(sps: Uint8Array, pps: Uint8Array, key: string): void {
+    this.flushPendingAcks();
+
+    const codec = buildCodecString(sps);
+    const description = buildAvccDescription(sps, pps);
+
+    // 优先在现有未关闭的 VideoDecoder 上轻量 reset() + configure()，避免频繁销毁重建硬解上下文。
+    let decoder = this.decoder;
+    if (decoder && decoder.state !== "closed") {
       try {
-        decoder.configure(baseConfig);
+        if (decoder.state === "configured") {
+          decoder.reset();
+        }
+        this.activeConfig = this.applyDecoderConfig(decoder, codec, description);
+        this.configuredKey = key;
+        this.waitingForKeyFrame = true;
+        return;
       } catch {
-        decoder.configure(fallbackConfig);
+        try {
+          decoder.close();
+        } catch {
+          /* 忽略关闭异常 */
+        }
+        decoder = null;
+        this.decoder = null;
       }
     }
 
+    decoder = this.createDecoderInstance();
+    this.activeConfig = this.applyDecoderConfig(decoder, codec, description);
     this.decoder = decoder;
     this.configuredKey = key;
     this.waitingForKeyFrame = true;

@@ -64,8 +64,25 @@ const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(250);
 /// WebSocket 单次发送超时，防止半开链路永久阻塞发送任务。
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 局域网低延迟推流 TCP 收发缓冲区大小（512 KiB，兼顾百兆吞吐与避免高延迟队列膨胀）。
-const TCP_SOCKET_BUFFER_BYTES: usize = 512 * 1024;
+/// 局域网低延迟推流 TCP 发送缓冲区大小（192 KiB）：
+/// 20 Mbps 下约对应 75ms 缓冲上限（兼顾单个 IDR 突发与局域网 BDP），相比 512 KiB（~205ms）
+/// 大幅压低内核 socket 队列积压与 Wi-Fi 重传引发的顿挫感。
+const TCP_SEND_BUFFER_BYTES: usize = 192 * 1024;
+/// 接收缓冲区保持 512 KiB，确保控制信令与文件上传接收窗口充足且不引入发送侧膨胀。
+const TCP_RECV_BUFFER_BYTES: usize = 512 * 1024;
+/// H.264 信用流控最大在途帧数。
+const H264_MAX_IN_FLIGHT: u32 = 8;
+/// JPEG 信用流控最大在途帧数。
+const JPEG_MAX_IN_FLIGHT: u32 = 3;
+/// H.264 视频通道容量：必须严格大于 `H264_MAX_IN_FLIGHT` 并为编码器 `drain_pending()` 突发排空留足余量，
+/// 避免尚未触发 FlowControl 时通道先满而被迫丢弃已编码的 P 帧。
+const H264_VIDEO_CHANNEL_CAP: usize = 16;
+/// JPEG 视频通道容量（帧间独立，浅缓冲保低延迟）。
+const JPEG_VIDEO_CHANNEL_CAP: usize = 3;
+/// 编码前等待视频发送队列释放空位的最长阻塞时间（优先在编码前丢弃/跳过原始帧，不破坏 H.264 参考链）。
+const PRE_ENCODE_BACKPRESSURE_WAIT: Duration = Duration::from_millis(50);
+/// 已编码 H.264 包遭遇瞬态满队时的最长保序等待时间，仅在极端卡死时才转入 `awaiting_idr` 丢弃恢复。
+const H264_SEND_WAIT_LIMIT: Duration = Duration::from_millis(200);
 
 /// 采集源工厂。默认用真实屏幕，测试可替换成 [`neardesk_capture::MockFrameSource`]。
 pub type SourceFactory = Arc<dyn Fn(CaptureOptions) -> Result<Box<dyn FrameSource>> + Send + Sync>;
@@ -148,11 +165,13 @@ impl std::fmt::Debug for SessionOptions {
 pub struct StreamStats {
     /// 实际编码并送入发送通道的帧率。
     pub fps: f32,
-    /// 采集循环完成速率；静止画面超时占位也计入，用于和编码发送帧率对照。
+    /// 真实捕获到的新画面帧率（不含静止超时占位帧）。
     pub capture_fps: f32,
     pub kbps: f32,
     pub frames: u64,
     pub dropped: u64,
+    /// 本统计窗口内活跃推流帧之间的最大发送间隔（毫秒），用于暴露瞬时卡顿。
+    pub max_frame_gap_ms: u32,
     pub screen_width: u32,
     pub screen_height: u32,
 }
@@ -393,8 +412,8 @@ fn configure_tcp_stream(stream: &TcpStream) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let keepalive = keepalive.with_retries(3);
     let _ = sock.set_tcp_keepalive(&keepalive);
-    let _ = sock.set_send_buffer_size(TCP_SOCKET_BUFFER_BYTES);
-    let _ = sock.set_recv_buffer_size(TCP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_send_buffer_size(TCP_SEND_BUFFER_BYTES);
+    let _ = sock.set_recv_buffer_size(TCP_RECV_BUFFER_BYTES);
 }
 
 const ALLOWED_WEB_ORIGINS: &[&str] = &[
@@ -631,6 +650,7 @@ struct Counters {
     frames: AtomicU64,
     bytes: AtomicU64,
     dropped: AtomicU64,
+    max_frame_gap_ms: AtomicU32,
 }
 
 /// 基于主控端 `FrameAck` 的信用窗口流控，避免 TCP 发送缓冲膨胀堆积出数秒延迟。
@@ -688,7 +708,10 @@ impl FlowControl {
         last_sent_seq.wrapping_sub(acked) >= max_in_flight
     }
 
-    /// 阻塞等待信用窗口释放或超时，收到 FrameAck / 关键帧请求 / 关停信号立即唤醒。
+    /// 阻塞等待信用窗口释放或超时，收到 FrameAck / 关停信号立即唤醒。
+    /// 若收到 `keyframe_request` 且发送队列尚有空位（`allow_keyframe_bypass`），允许优先放行一帧关键帧以解救卡住的解码器；
+    /// 队列本身已满时不绕过流控，防止继续向满队列灌帧引发丢帧雪崩。
+    #[allow(clippy::too_many_arguments)]
     fn wait_for_credit(
         &self,
         last_sent_seq: u32,
@@ -696,6 +719,7 @@ impl FlowControl {
         max_in_flight: u32,
         shutdown: &AtomicBool,
         keyframe_request: &AtomicBool,
+        allow_keyframe_bypass: bool,
         max_wait: Duration,
     ) -> bool {
         let mut waited = false;
@@ -703,7 +727,9 @@ impl FlowControl {
             return false;
         };
         loop {
-            if shutdown.load(Ordering::SeqCst) || keyframe_request.load(Ordering::Acquire) {
+            if shutdown.load(Ordering::SeqCst)
+                || (allow_keyframe_bypass && keyframe_request.load(Ordering::Acquire))
+            {
                 break;
             }
             if !self.is_congested(last_sent_seq, max_in_flight) {
@@ -975,11 +1001,15 @@ async fn run_session(
         encoder: encoder_name,
     });
 
-    // ---- 四通道分离：高优先级控制信令 + 低延迟音频流 + 浅缓冲视频流 + 低优先级文件传输 ----
-    let video_cap = if video_format == VideoFormat::H264 {
-        6
+    // ---- 四通道分离：高优先级控制信令 + 低延迟音频流 + 视频流 + 低优先级文件传输 ----
+    // 只要客户端支持 H.264，即按 H264_VIDEO_CHANNEL_CAP 分配通道（兼容会话中从 JPEG 切到 H.264），
+    // 确保通道容量严格大于 FlowControl 的 max_in_flight，不在通道层误丢已编码 P 帧。
+    let video_cap = if video_format == VideoFormat::H264
+        || client_codecs.contains(&VideoFormat::H264)
+    {
+        H264_VIDEO_CHANNEL_CAP
     } else {
-        2
+        JPEG_VIDEO_CHANNEL_CAP
     };
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(32);
     let (audio_tx, audio_rx) = mpsc::channel::<Message>(16);
@@ -1160,9 +1190,16 @@ async fn writer_loop(
     let mut audio_open = true;
     let mut file_open = true;
     loop {
+        // 调度优先级：ctrl（键鼠/心跳/统计）→ video（低延迟画面）→ audio（PCM 音频）→ file（文件分片）。
+        // 视频优先于音频，避免 48kHz 未压缩 PCM 音频小包突发插队拖慢视频帧到达间隔；
+        // 视频受 60fps 节拍控制，音频在帧间隙依然能及时发出而不断音。
         let message = tokio::select! {
             biased;
             msg = ctrl_rx.recv() => match msg {
+                Some(m) => m,
+                None => break,
+            },
+            msg = video_rx.recv() => match msg {
                 Some(m) => m,
                 None => break,
             },
@@ -1172,10 +1209,6 @@ async fn writer_loop(
                     audio_open = false;
                     continue;
                 }
-            },
-            msg = video_rx.recv() => match msg {
-                Some(m) => m,
-                None => break,
             },
             msg = file_rx.recv(), if file_open => match msg {
                 Some(m) => m,
@@ -1597,12 +1630,10 @@ impl KeepAwakeGuard {
     }
 }
 
-/// Windows 远控推流期间解除 Windows 11 后台进程节能限流（EcoQoS）并适度提升进程/采集线程优先级，
-/// 防止前台运行 3D 游戏时系统将后台推流线程压到低优先级或能效核导致采集帧率骤降。
+/// Windows 远控推流期间仅解除 Windows 11 后台进程节能限流（EcoQoS），
+/// 不再将进程提升到 `ABOVE_NORMAL_PRIORITY_CLASS`，避免在 CPU 满载的 3D 游戏中与游戏主线程争抢时间片。
 #[cfg(windows)]
 struct StreamingPriorityGuard {
-    prev_priority_class: Option<u32>,
-    prev_thread_priority: Option<i32>,
     disabled_eco_qos: bool,
 }
 
@@ -1611,12 +1642,6 @@ impl StreamingPriorityGuard {
     fn acquire() -> Self {
         use std::ffi::c_void;
 
-        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
-        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
-        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
-        const THREAD_PRIORITY_ERROR_RETURN: i32 = 0x7FFF_FFFF;
         const PROCESS_POWER_THROTTLING: i32 = 4;
         const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
         const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
@@ -1631,33 +1656,15 @@ impl StreamingPriorityGuard {
         #[link(name = "kernel32")]
         extern "system" {
             fn GetCurrentProcess() -> *mut c_void;
-            fn GetPriorityClass(h_process: *mut c_void) -> u32;
-            fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
             fn SetProcessInformation(
                 h_process: *mut c_void,
                 process_information_class: i32,
                 process_information: *mut c_void,
                 process_information_size: u32,
             ) -> i32;
-            fn GetCurrentThread() -> *mut c_void;
-            fn GetThreadPriority(h_thread: *mut c_void) -> i32;
-            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         }
 
         let proc_handle = unsafe { GetCurrentProcess() };
-        let prev_priority_class = unsafe {
-            let cur = GetPriorityClass(proc_handle);
-            if matches!(
-                cur,
-                NORMAL_PRIORITY_CLASS | BELOW_NORMAL_PRIORITY_CLASS | IDLE_PRIORITY_CLASS
-            ) && SetPriorityClass(proc_handle, ABOVE_NORMAL_PRIORITY_CLASS) != 0
-            {
-                Some(cur)
-            } else {
-                None
-            }
-        };
-
         let mut throttle = ProcessPowerThrottlingState {
             version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
@@ -1672,23 +1679,7 @@ impl StreamingPriorityGuard {
             ) != 0
         };
 
-        let prev_thread_priority = unsafe {
-            let thread = GetCurrentThread();
-            let prev = GetThreadPriority(thread);
-            if prev != THREAD_PRIORITY_ERROR_RETURN
-                && SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL) != 0
-            {
-                Some(prev)
-            } else {
-                None
-            }
-        };
-
-        Self {
-            prev_priority_class,
-            prev_thread_priority,
-            disabled_eco_qos,
-        }
+        Self { disabled_eco_qos }
     }
 }
 
@@ -1710,24 +1701,16 @@ impl Drop for StreamingPriorityGuard {
         #[link(name = "kernel32")]
         extern "system" {
             fn GetCurrentProcess() -> *mut c_void;
-            fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
             fn SetProcessInformation(
                 h_process: *mut c_void,
                 process_information_class: i32,
                 process_information: *mut c_void,
                 process_information_size: u32,
             ) -> i32;
-            fn GetCurrentThread() -> *mut c_void;
-            fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         }
 
-        if let Some(prev) = self.prev_thread_priority {
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), prev);
-            }
-        }
-        let proc_handle = unsafe { GetCurrentProcess() };
         if self.disabled_eco_qos {
+            let proc_handle = unsafe { GetCurrentProcess() };
             let mut reset = ProcessPowerThrottlingState {
                 version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
                 control_mask: 0,
@@ -1740,11 +1723,6 @@ impl Drop for StreamingPriorityGuard {
                     &mut reset as *mut _ as *mut c_void,
                     std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
                 );
-            }
-        }
-        if let Some(prev) = self.prev_priority_class {
-            unsafe {
-                let _ = SetPriorityClass(proc_handle, prev);
             }
         }
     }
@@ -1760,14 +1738,85 @@ impl StreamingPriorityGuard {
     }
 }
 
-fn dispatch_encoded_frame(
-    packet: EncodedFrame,
+/// 在调用 `encoder.encode()` 之前检查发送队列余量，必要时短时等待 `writer_loop` 消化积压。
+///
+/// 在编码前跳过原始帧不会破坏 H.264 帧间参考链（编码器未消费该帧，下一帧依然基于上次成功发出的参考帧编码），
+/// 远优于编码后因为通道满而丢弃 P 帧。返回 `true` 表示通道尚有空位可以继续编码。
+fn wait_for_video_capacity(
     video_tx: &mpsc::Sender<Message>,
-    keyframe_request: &AtomicBool,
+    shutdown: &AtomicBool,
+    min_free: usize,
+    max_wait: Duration,
+) -> bool {
+    if video_tx.capacity() >= min_free {
+        return true;
+    }
+    let deadline = Instant::now() + max_wait;
+    while !shutdown.load(Ordering::SeqCst) {
+        if video_tx.is_closed() {
+            return false;
+        }
+        if video_tx.capacity() >= min_free {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    video_tx.capacity() > 0 && !video_tx.is_closed()
+}
+
+fn record_sent_frame(
     counters: &Counters,
+    len: usize,
+    sequence: u32,
     last_sent_seq: &mut u32,
     last_sent_at: &mut Instant,
 ) {
+    let now = Instant::now();
+    if *last_sent_seq > 0 {
+        let gap_ms = now.saturating_duration_since(*last_sent_at).as_millis();
+        // 超过 1 秒的无帧间隔属于静止桌面唤醒，不计作推流卡顿；
+        // 活跃推流期间的瞬时停顿（< 1000ms）完整记入窗口最大值。
+        if gap_ms < 1000 {
+            counters
+                .max_frame_gap_ms
+                .fetch_max(gap_ms as u32, Ordering::Relaxed);
+        }
+    }
+    counters.frames.fetch_add(1, Ordering::Relaxed);
+    counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
+    *last_sent_seq = sequence;
+    *last_sent_at = now;
+}
+
+/// 尝试将已编码的帧送入 `video_tx`；若发生 H.264 参考链断裂返回 `true` 以通知编码器立即重建 IDR。
+#[allow(clippy::too_many_arguments)]
+fn dispatch_encoded_frame(
+    packet: EncodedFrame,
+    video_tx: &mpsc::Sender<Message>,
+    shutdown: &AtomicBool,
+    keyframe_request: &AtomicBool,
+    awaiting_idr: &mut bool,
+    counters: &Counters,
+    last_sent_seq: &mut u32,
+    last_sent_at: &mut Instant,
+) -> bool {
+    if packet.format == VideoFormat::H264 {
+        if *awaiting_idr {
+            if !packet.keyframe {
+                // 上游参考帧已丢失，直接丢弃依赖断链的 P 帧，避免给解码器送入必花屏/报错的数据。
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
+                keyframe_request.store(true, Ordering::SeqCst);
+                return false;
+            }
+            *awaiting_idr = false;
+        }
+    } else {
+        *awaiting_idr = false;
+    }
+
     // 使用会话级连续序号，编码器重建（画质切换 / 切换显示器）后不会回到 0，
     // 保证 FlowControl 与主控端帧序号始终单调递增。
     let sequence = last_sent_seq.wrapping_add(1);
@@ -1782,28 +1831,56 @@ fn dispatch_encoded_frame(
     let payload_len = packet.data.len();
     if check_frame_size(payload_len).is_err() {
         counters.dropped.fetch_add(1, Ordering::Relaxed);
-        return;
+        if packet.format == VideoFormat::H264 {
+            *awaiting_idr = true;
+            keyframe_request.store(true, Ordering::SeqCst);
+            return true;
+        }
+        return false;
     }
 
     let mut buffer = Vec::with_capacity(FRAME_HEADER_LEN + payload_len);
     buffer.extend_from_slice(&header.to_bytes());
     buffer.extend_from_slice(&packet.data);
     let len = buffer.len();
-    match video_tx.try_send(Message::Binary(buffer)) {
-        Ok(()) => {
-            counters.frames.fetch_add(1, Ordering::Relaxed);
-            counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
-            *last_sent_seq = sequence;
-            *last_sent_at = Instant::now();
-        }
-        Err(_) => {
-            // 通道满时丢帧保低延迟；H.264 丢帧会破坏参考链，触发关键帧自愈。
-            counters.dropped.fetch_add(1, Ordering::Relaxed);
-            if packet.format == VideoFormat::H264 {
-                keyframe_request.store(true, Ordering::SeqCst);
+
+    if packet.format == VideoFormat::H264 {
+        let mut pending_msg = Message::Binary(buffer);
+        let deadline = Instant::now() + H264_SEND_WAIT_LIMIT;
+        loop {
+            match video_tx.try_send(pending_msg) {
+                Ok(()) => {
+                    record_sent_frame(counters, len, sequence, last_sent_seq, last_sent_at);
+                    return false;
+                }
+                Err(mpsc::error::TrySendError::Full(returned)) => {
+                    if shutdown.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                        counters.dropped.fetch_add(1, Ordering::Relaxed);
+                        *awaiting_idr = true;
+                        keyframe_request.store(true, Ordering::SeqCst);
+                        return true;
+                    }
+                    pending_msg = returned;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    counters.dropped.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
             }
         }
     }
+
+    match video_tx.try_send(Message::Binary(buffer)) {
+        Ok(()) => {
+            record_sent_frame(counters, len, sequence, last_sent_seq, last_sent_at);
+        }
+        Err(_) => {
+            // JPEG 每帧独立，通道满时直接丢帧保低延迟。
+            counters.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    false
 }
 
 fn spawn_audio(
@@ -1904,9 +1981,9 @@ fn spawn_capture(
     let mut source: Option<Box<dyn FrameSource>> = Some(source);
     let mut frame_budget = Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
     let mut max_in_flight = if encoder.format() == VideoFormat::H264 {
-        8
+        H264_MAX_IN_FLIGHT
     } else {
-        3
+        JPEG_MAX_IN_FLIGHT
     };
 
     std::thread::Builder::new()
@@ -1922,6 +1999,7 @@ fn spawn_capture(
             let mut last_sent_seq = 0u32;
             let mut last_sent_at = Instant::now();
             let mut last_frame: Option<RawFrame> = None;
+            let mut awaiting_idr = false;
 
             while !shutdown.load(Ordering::SeqCst) {
                 while let Ok(command) = reconfig_rx.try_recv() {
@@ -1947,8 +2025,13 @@ fn spawn_capture(
                             config = next;
                             frame_budget =
                                 Duration::from_micros(1_000_000 / u64::from(config.fps.max(1)));
-                            max_in_flight = if format == VideoFormat::H264 { 8 } else { 3 };
+                            max_in_flight = if format == VideoFormat::H264 {
+                                H264_MAX_IN_FLIGHT
+                            } else {
+                                JPEG_MAX_IN_FLIGHT
+                            };
                             last_frame = None;
+                            awaiting_idr = false;
                             keyframe_request.store(true, Ordering::SeqCst);
                             let screen = screen_snapshot(&shared_screen);
                             let _ = events.send(SessionEvent::StreamStarted {
@@ -1984,13 +2067,17 @@ fn spawn_capture(
                                     let encoder_name = next_encoder.backend_name().to_string();
                                     source = Some(next_source);
                                     encoder = next_encoder;
-                                    max_in_flight =
-                                        if format == VideoFormat::H264 { 8 } else { 3 };
+                                    max_in_flight = if format == VideoFormat::H264 {
+                                        H264_MAX_IN_FLIGHT
+                                    } else {
+                                        JPEG_MAX_IN_FLIGHT
+                                    };
                                     *shared_screen
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                         next_screen;
                                     last_frame = None;
+                                    awaiting_idr = false;
                                     keyframe_request.store(true, Ordering::SeqCst);
                                     let _ = events.send(SessionEvent::StreamStarted {
                                         width: next_screen.width,
@@ -2026,16 +2113,37 @@ fn spawn_capture(
                     }
                 }
 
+                let allow_keyframe_bypass = video_tx.capacity() > 0 && !awaiting_idr;
                 if flow.wait_for_credit(
                     last_sent_seq,
                     last_sent_at,
                     max_in_flight,
                     &shutdown,
                     &keyframe_request,
+                    allow_keyframe_bypass,
                     Duration::from_millis(250),
                 ) && shutdown.load(Ordering::SeqCst)
                 {
                     break;
+                }
+
+                // 编码前背压：为当前帧 + drain_pending 预留发送槽位；
+                // 若网络发不出去导致队列全满，直接在编码前跳过，不向 H.264 编码器喂入注定会丢弃的帧。
+                let min_free_slots = if encoder.format() == VideoFormat::H264 {
+                    2
+                } else {
+                    1
+                };
+                if !wait_for_video_capacity(
+                    &video_tx,
+                    &shutdown,
+                    min_free_slots,
+                    PRE_ENCODE_BACKPRESSURE_WAIT,
+                ) {
+                    if video_tx.is_closed() || shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    continue;
                 }
 
                 let iter_start = Instant::now();
@@ -2046,10 +2154,10 @@ fn spawn_capture(
                 };
                 match active_source.next_frame() {
                     Ok(frame) => {
-                        // 每次采集循环完成都计数：静止超时占位说明采集管线仍在按目标频率运行，
-                        // 实际编码发送帧率则由 counters.frames 单独统计。
-                        counters.captured.fetch_add(1, Ordering::Relaxed);
-                        let encoded = if !frame.unchanged && !frame.rgba.is_empty() {
+                        // 仅当真正采到新画面（携带 CPU 像素或零拷贝 IOSurface 缓冲）时才计入采集帧率；
+                        // 超时返回的 `RawFrame::unchanged` 占位帧不再虚增 `capture_fps`，防止掩盖掉帧。
+                        let encoded = if !frame.unchanged && frame.has_pixels() {
+                            counters.captured.fetch_add(1, Ordering::Relaxed);
                             let res = encoder.encode(&frame, force_keyframe);
                             last_frame = Some(frame);
                             res
@@ -2067,11 +2175,14 @@ fn spawn_capture(
 
                         match encoded {
                             Ok(maybe_packet) => {
+                                let mut ref_lost = false;
                                 if let Some(packet) = maybe_packet {
-                                    dispatch_encoded_frame(
+                                    ref_lost |= dispatch_encoded_frame(
                                         packet,
                                         &video_tx,
+                                        &shutdown,
                                         &keyframe_request,
+                                        &mut awaiting_idr,
                                         &counters,
                                         &mut last_sent_seq,
                                         &mut last_sent_at,
@@ -2080,10 +2191,12 @@ fn spawn_capture(
                                 match encoder.drain_pending() {
                                     Ok(extra) => {
                                         for packet in extra {
-                                            dispatch_encoded_frame(
+                                            ref_lost |= dispatch_encoded_frame(
                                                 packet,
                                                 &video_tx,
+                                                &shutdown,
                                                 &keyframe_request,
+                                                &mut awaiting_idr,
                                                 &counters,
                                                 &mut last_sent_seq,
                                                 &mut last_sent_at,
@@ -2096,6 +2209,9 @@ fn spawn_capture(
                                         let _ = events.send(SessionEvent::Error { message: msg });
                                         break;
                                     }
+                                }
+                                if ref_lost {
+                                    encoder.notify_reference_lost();
                                 }
                             }
                             Err(err) => {
@@ -2139,6 +2255,7 @@ async fn stats_loop(
 ) {
     let mut ticker = tokio::time::interval(Duration::from_millis(50));
     let mut ticks: u32 = 0;
+    let mut last_stats_at = Instant::now();
     let mut last_frames = 0u64;
     let mut last_captured = 0u64;
     let mut last_bytes = 0u64;
@@ -2158,16 +2275,23 @@ async fn stats_loop(
             }
         }
 
-        let emit_stats = ticks % 20 == 0;
+        // 每 500ms 汇总一次统计（而非 1 秒平均），同时附带窗口内最大帧间隔，
+        // 避免 100~300ms 瞬时卡顿被长窗口平均抹平。
+        let emit_stats = ticks > 0 && ticks % 10 == 0;
         ticks = ticks.wrapping_add(1);
         if !emit_stats {
             continue;
         }
 
+        let now = Instant::now();
+        let elapsed_secs = now.saturating_duration_since(last_stats_at).as_secs_f32().max(0.05);
+        last_stats_at = now;
+
         let frames = counters.frames.load(Ordering::Relaxed);
         let captured = counters.captured.load(Ordering::Relaxed);
         let bytes = counters.bytes.load(Ordering::Relaxed);
         let dropped = counters.dropped.load(Ordering::Relaxed);
+        let raw_max_gap = counters.max_frame_gap_ms.swap(0, Ordering::Relaxed);
         let delta_frames = frames.saturating_sub(last_frames);
         let delta_captured = captured.saturating_sub(last_captured);
         let delta_bytes = bytes.saturating_sub(last_bytes);
@@ -2175,13 +2299,18 @@ async fn stats_loop(
         last_captured = captured;
         last_bytes = bytes;
 
+        // 仅在活跃推流窗口（500ms 内至少发出 3 帧，约 >= 6fps）报告帧间最大卡顿间隔，
+        // 避免静止桌面偶发单次刷新被误报为卡顿。
+        let max_frame_gap_ms = if delta_frames >= 3 { raw_max_gap } else { 0 };
+
         let screen = screen_snapshot(&shared_screen);
         let snapshot = StreamStats {
-            fps: delta_frames as f32,
-            capture_fps: delta_captured as f32,
-            kbps: delta_bytes as f32 * 8.0 / 1000.0,
+            fps: delta_frames as f32 / elapsed_secs,
+            capture_fps: delta_captured as f32 / elapsed_secs,
+            kbps: delta_bytes as f32 * 8.0 / 1000.0 / elapsed_secs,
             frames,
             dropped,
+            max_frame_gap_ms,
             screen_width: screen.width,
             screen_height: screen.height,
         };
@@ -2197,6 +2326,7 @@ async fn stats_loop(
             kbps: snapshot.kbps,
             frames: snapshot.frames,
             dropped: snapshot.dropped,
+            max_frame_gap_ms: snapshot.max_frame_gap_ms,
         };
         if let Ok(json) = serde_json::to_string(&message) {
             if ctrl_tx.send(Message::Text(json.into())).await.is_err() {
@@ -2308,6 +2438,7 @@ mod session_tests {
         let (events_tx, _events_rx) = mpsc::unbounded_channel();
         let (done_tx, _done_rx) = oneshot::channel();
 
+        let counters = Arc::new(Counters::default());
         let start = Instant::now();
         // fps = 10 对应单帧 100ms；若错误补睡，6 帧会耗时 ~500ms+
         let handle = spawn_capture(
@@ -2333,7 +2464,7 @@ mod session_tests {
             video_tx,
             shutdown,
             Arc::new(AtomicBool::new(false)),
-            Arc::new(Counters::default()),
+            counters.clone(),
             Arc::new(FlowControl::new()),
             events_tx,
             done_tx,
@@ -2342,10 +2473,111 @@ mod session_tests {
         handle.join().unwrap();
 
         assert_eq!(delivered.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            counters.captured.load(Ordering::Relaxed),
+            0,
+            "静止超时占位帧不应计入真实采集帧计数"
+        );
         assert!(
             start.elapsed() < Duration::from_millis(150),
             "自控节拍采集源不应触发 spawn_capture 二次补睡，实际耗时 {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn h264_channel_capacity_strictly_exceeds_flow_control_window() {
+        assert!(
+            H264_VIDEO_CHANNEL_CAP >= (H264_MAX_IN_FLIGHT as usize) + 4,
+            "H.264 视频通道容量 ({H264_VIDEO_CHANNEL_CAP}) 必须严格大于 FlowControl 窗口 ({H264_MAX_IN_FLIGHT}) 并留足 drain_pending 余量"
+        );
+    }
+
+    #[test]
+    fn dispatch_h264_discards_broken_p_frames_until_next_idr() {
+        let (video_tx, mut video_rx) = mpsc::channel(2);
+        let shutdown = AtomicBool::new(false);
+        let keyframe_request = AtomicBool::new(false);
+        let counters = Counters::default();
+        let mut last_sent_seq = 0u32;
+        let mut last_sent_at = Instant::now();
+        let mut awaiting_idr = true;
+
+        let make_pkt = |keyframe: bool, seq: u32| EncodedFrame {
+            format: VideoFormat::H264,
+            keyframe,
+            width: 320,
+            height: 240,
+            pts_ms: u64::from(seq) * 16,
+            sequence: seq,
+            data: vec![0, 0, 0, 1, if keyframe { 0x65 } else { 0x41 }, 0x88],
+        };
+
+        // 处于 awaiting_idr 时，断链后的 P 帧必须被门控丢弃、不得送入通道也不推进序号。
+        let ref_lost = dispatch_encoded_frame(
+            make_pkt(false, 1),
+            &video_tx,
+            &shutdown,
+            &keyframe_request,
+            &mut awaiting_idr,
+            &counters,
+            &mut last_sent_seq,
+            &mut last_sent_at,
+        );
+        assert!(!ref_lost);
+        assert!(awaiting_idr);
+        assert_eq!(last_sent_seq, 0);
+        assert_eq!(counters.dropped.load(Ordering::Relaxed), 1);
+        assert!(video_rx.try_recv().is_err());
+
+        // 收到新 IDR 后立即解除门控并正常发出。
+        let ref_lost = dispatch_encoded_frame(
+            make_pkt(true, 2),
+            &video_tx,
+            &shutdown,
+            &keyframe_request,
+            &mut awaiting_idr,
+            &counters,
+            &mut last_sent_seq,
+            &mut last_sent_at,
+        );
+        assert!(!ref_lost);
+        assert!(!awaiting_idr);
+        assert_eq!(last_sent_seq, 1);
+        assert!(video_rx.try_recv().is_ok());
+
+        // 恢复后后续 P 帧正常发出。
+        let ref_lost = dispatch_encoded_frame(
+            make_pkt(false, 3),
+            &video_tx,
+            &shutdown,
+            &keyframe_request,
+            &mut awaiting_idr,
+            &counters,
+            &mut last_sent_seq,
+            &mut last_sent_at,
+        );
+        assert!(!ref_lost);
+        assert_eq!(last_sent_seq, 2);
+        assert!(video_rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn wait_for_video_capacity_respects_full_channel_without_blocking_on_shutdown() {
+        let (video_tx, _video_rx) = mpsc::channel(1);
+        let shutdown = AtomicBool::new(false);
+        assert!(wait_for_video_capacity(
+            &video_tx,
+            &shutdown,
+            1,
+            Duration::from_millis(10)
+        ));
+        video_tx.try_send(Message::Binary(vec![1].into())).unwrap();
+        assert!(!wait_for_video_capacity(
+            &video_tx,
+            &shutdown,
+            1,
+            Duration::from_millis(10)
+        ));
     }
 }

@@ -88,6 +88,10 @@ pub trait VideoEncoder: Send {
     fn drain_pending(&mut self) -> Result<Vec<EncodedFrame>> {
         Ok(Vec::new())
     }
+
+    /// 当已编码的帧间参考链断裂（例如极端拥塞导致已编码 H.264 包被迫丢弃）时调用，
+    /// 通知编码器尽快重置参考链并在下一帧产出新的 IDR 关键帧。
+    fn notify_reference_lost(&mut self) {}
 }
 
 /// 软件 JPEG 编码器。
@@ -95,6 +99,7 @@ pub struct JpegFrameEncoder {
     config: EncoderConfig,
     sequence: u32,
     rgb_buf: Vec<u8>,
+    native_scratch: Vec<u8>,
 }
 
 impl JpegFrameEncoder {
@@ -103,6 +108,7 @@ impl JpegFrameEncoder {
             config: config.sanitized(),
             sequence: 0,
             rgb_buf: Vec::new(),
+            native_scratch: Vec::new(),
         }
     }
 
@@ -137,10 +143,11 @@ impl VideoEncoder for JpegFrameEncoder {
 
         let expected = expected_frame_bytes(frame.width, frame.height, frame.pixel_format)
             .context("画面尺寸溢出")?;
-        if frame.rgba.len() < expected {
+        let pixels = frame.resolve_pixels(&mut self.native_scratch)?;
+        if pixels.len() < expected {
             anyhow::bail!(
                 "帧缓冲长度不足：{} < {}（{}x{}）",
-                frame.rgba.len(),
+                pixels.len(),
                 expected,
                 frame.width,
                 frame.height
@@ -152,7 +159,7 @@ impl VideoEncoder for JpegFrameEncoder {
 
         if frame.pixel_format == PixelFormat::Nv12 {
             yuv::nv12_to_rgb(
-                &frame.rgba[..expected],
+                &pixels[..expected],
                 frame.width,
                 frame.height,
                 target_w,
@@ -162,7 +169,7 @@ impl VideoEncoder for JpegFrameEncoder {
         } else {
             // 单遍 RGBA/BGRA -> RGB 缩放写入复用缓冲，避免 image::resize 的多份临时分配。
             downscale_to_rgb(
-                &frame.rgba[..expected],
+                &pixels[..expected],
                 frame.pixel_format,
                 frame.width,
                 frame.height,
@@ -373,15 +380,9 @@ mod tests {
     use super::*;
 
     fn solid_frame(width: u32, height: u32, unchanged: bool) -> RawFrame {
-        let rgba = vec![128u8; (width * height * 4) as usize];
-        RawFrame {
-            width,
-            height,
-            rgba,
-            pixel_format: PixelFormat::Rgba,
-            pts_ms: 16,
-            unchanged,
-        }
+        let mut frame = RawFrame::new(width, height, vec![128u8; (width * height * 4) as usize], 16);
+        frame.unchanged = unchanged;
+        frame
     }
 
     #[test]
@@ -419,14 +420,7 @@ mod tests {
     #[test]
     fn rejects_truncated_rgba_buffer() {
         let mut encoder = JpegFrameEncoder::new(EncoderConfig::default());
-        let broken = RawFrame {
-            width: 100,
-            height: 100,
-            rgba: vec![0u8; 16],
-            pixel_format: PixelFormat::Rgba,
-            pts_ms: 0,
-            unchanged: false,
-        };
+        let broken = RawFrame::new(100, 100, vec![0u8; 16], 0);
         assert!(encoder.encode(&broken, true).is_err());
     }
 

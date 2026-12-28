@@ -459,16 +459,20 @@ pub enum ControlMessage {
     Clipboard {
         text: String,
     },
-    /// 被控端每秒推送一次的推流统计。
+    /// 被控端周期性推送的推流统计（默认每 500ms 一窗）。
     Stats {
         /// 实际编码并发送的帧率。
         fps: f32,
-        /// 采集循环完成速率；静止画面超时占位也计入，旧版被控端省略时默认 0。
+        /// 真实捕获到的新帧速率（不再计入静止超时占位帧），旧版被控端省略时默认 0。
         #[serde(default)]
         capture_fps: f32,
         kbps: f32,
         frames: u64,
         dropped: u64,
+        /// 本统计窗口内活跃推流帧之间的最大发送间隔（毫秒，用于暴露 60~999ms 瞬时卡顿），
+        /// 旧版被控端省略时默认 0。
+        #[serde(default)]
+        max_frame_gap_ms: u32,
     },
     /// 被控端系统光标显隐状态变化（用于 3D 游戏打开设置/背包时自动恢复本地鼠标指针）。
     CursorState {
@@ -996,7 +1000,14 @@ mod tests {
         let stats = r#"{"t":"stats","fps":20,"kbps":3000,"frames":20,"dropped":0}"#;
         let parsed: ControlMessage = serde_json::from_str(stats).unwrap();
         match parsed {
-            ControlMessage::Stats { capture_fps, .. } => assert_eq!(capture_fps, 0.0),
+            ControlMessage::Stats {
+                capture_fps,
+                max_frame_gap_ms,
+                ..
+            } => {
+                assert_eq!(capture_fps, 0.0);
+                assert_eq!(max_frame_gap_ms, 0);
+            }
             other => panic!("期望 Stats，实际 {other:?}"),
         }
     }

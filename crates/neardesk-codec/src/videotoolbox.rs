@@ -34,10 +34,13 @@ type CMFormatDescriptionRef = *const c_void;
 type CMBlockBufferRef = *mut c_void;
 type CMSampleBufferRef = *mut c_void;
 type VTCompressionSessionRef = *mut c_void;
+type VTPixelTransferSessionRef = *mut c_void;
 type VTEncodeInfoFlags = u32;
 
 const K_CM_VIDEO_CODEC_TYPE_H264: u32 = u32::from_be_bytes(*b"avc1");
 const K_CV_PIXEL_FORMAT_420V: u32 = u32::from_be_bytes(*b"420v");
+const K_CV_PIXEL_FORMAT_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+const K_CV_PIXEL_FORMAT_32RGBA: u32 = u32::from_be_bytes(*b"RGBA");
 const K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE: u32 = 1;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
@@ -139,6 +142,18 @@ unsafe extern "C" {
         pixel_buffer_attributes: CFDictionaryRef,
         pixel_buffer_out: *mut CVPixelBufferRef,
     ) -> i32;
+    fn CVPixelBufferCreateWithBytes(
+        allocator: CFAllocatorRef,
+        width: usize,
+        height: usize,
+        pixel_format_type: u32,
+        base_address: *mut c_void,
+        bytes_per_row: usize,
+        release_callback: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+        release_ref_con: *mut c_void,
+        pixel_buffer_attributes: CFDictionaryRef,
+        pixel_buffer_out: *mut CVPixelBufferRef,
+    ) -> i32;
     fn CVPixelBufferLockBaseAddress(pixel_buffer: CVPixelBufferRef, lock_flags: u64) -> i32;
     fn CVPixelBufferUnlockBaseAddress(pixel_buffer: CVPixelBufferRef, unlock_flags: u64) -> i32;
     fn CVPixelBufferGetPlaneCount(pixel_buffer: CVPixelBufferRef) -> usize;
@@ -193,6 +208,23 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
     static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
     static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
+    static kVTPixelTransferPropertyKey_ScalingMode: CFStringRef;
+    static kVTScalingMode_Normal: CFStringRef;
+    static kVTPixelTransferPropertyKey_DownsamplingMode: CFStringRef;
+    static kVTDownsamplingMode_Average: CFStringRef;
+    static kVTPixelTransferPropertyKey_DestinationYCbCrMatrix: CFStringRef;
+    static kVTPixelTransferPropertyKey_RealTime: CFStringRef;
+
+    fn VTPixelTransferSessionCreate(
+        allocator: CFAllocatorRef,
+        pixel_transfer_session_out: *mut VTPixelTransferSessionRef,
+    ) -> OSStatus;
+    fn VTPixelTransferSessionInvalidate(session: VTPixelTransferSessionRef);
+    fn VTPixelTransferSessionTransferImage(
+        session: VTPixelTransferSessionRef,
+        source_buffer: CVPixelBufferRef,
+        destination_buffer: CVPixelBufferRef,
+    ) -> OSStatus;
 
     fn VTCompressionSessionCreate(
         allocator: CFAllocatorRef,
@@ -483,8 +515,88 @@ unsafe extern "C" fn vt_output_callback(
     }
 }
 
+unsafe fn attach_srgb_rgb_color_attachments(pxbuf: CVPixelBufferRef) {
+    unsafe {
+        CVBufferSetAttachment(
+            pxbuf,
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2,
+            K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+        );
+        CVBufferSetAttachment(
+            pxbuf,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_sRGB,
+            K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+        );
+    }
+}
+
+/// 包装 VideoToolbox 硬件 `VTPixelTransferSession`，用于在 GPU/IOSurface 侧直接完成
+/// `32BGRA / 32RGBA → 420v (BT.709 Limited NV12)` 色彩转换与缩放，彻底消除 CPU 标量转换与每帧起线程。
+struct PixelTransferSession {
+    raw: NonNull<c_void>,
+}
+
+unsafe impl Send for PixelTransferSession {}
+
+impl PixelTransferSession {
+    fn new() -> Result<Self> {
+        let mut raw: VTPixelTransferSessionRef = ptr::null_mut();
+        let st = unsafe { VTPixelTransferSessionCreate(kCFAllocatorDefault, &raw mut raw) };
+        let Some(ptr) = NonNull::new(raw) else {
+            anyhow::bail!("VTPixelTransferSessionCreate 失败（OSStatus={st}）");
+        };
+        if st != 0 {
+            unsafe { CFRelease(ptr.as_ptr().cast()) };
+            anyhow::bail!("VTPixelTransferSessionCreate 失败（OSStatus={st}）");
+        }
+        unsafe {
+            let _ = VTSessionSetProperty(
+                ptr.as_ptr().cast(),
+                kVTPixelTransferPropertyKey_RealTime,
+                kCFBooleanTrue,
+            );
+            let _ = VTSessionSetProperty(
+                ptr.as_ptr().cast(),
+                kVTPixelTransferPropertyKey_ScalingMode,
+                kVTScalingMode_Normal,
+            );
+            let _ = VTSessionSetProperty(
+                ptr.as_ptr().cast(),
+                kVTPixelTransferPropertyKey_DownsamplingMode,
+                kVTDownsamplingMode_Average,
+            );
+            let _ = VTSessionSetProperty(
+                ptr.as_ptr().cast(),
+                kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+            );
+        }
+        Ok(Self { raw: ptr })
+    }
+
+    fn transfer(&self, src: CVPixelBufferRef, dst: CVPixelBufferRef) -> Result<()> {
+        let st = unsafe { VTPixelTransferSessionTransferImage(self.raw.as_ptr(), src, dst) };
+        if st != 0 {
+            anyhow::bail!("VTPixelTransferSessionTransferImage 失败（OSStatus={st}）");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PixelTransferSession {
+    fn drop(&mut self) {
+        unsafe {
+            VTPixelTransferSessionInvalidate(self.raw.as_ptr());
+            CFRelease(self.raw.as_ptr().cast());
+        }
+    }
+}
+
 struct VtSession {
     session: NonNull<c_void>,
+    transfer: PixelTransferSession,
     sink_ptr: *mut OutputSink,
     in_w: u32,
     in_h: u32,
@@ -492,7 +604,7 @@ struct VtSession {
     out_h: u32,
     fps: u32,
     emitted_frames: u64,
-    /// 复用的 NV12 暂存缓冲（Y 后紧跟交错 UV），避免每帧分配。
+    /// 仅当硬件 VTPixelTransferSession 意外不可用时作为兜底复用的 NV12 缓冲。
     nv12_buf: Vec<u8>,
 }
 
@@ -501,6 +613,7 @@ unsafe impl Send for VtSession {}
 impl VtSession {
     fn spawn(in_w: u32, in_h: u32, config: &EncoderConfig) -> Result<Self> {
         let (out_w, out_h) = scaled_even_size(in_w, in_h, config.max_width);
+        let transfer = PixelTransferSession::new()?;
 
         let src_attrs = create_mutable_dict(4).context("创建 CVPixelBuffer 属性字典失败")?;
         let empty_io = create_mutable_dict(0).context("创建 IOSurface 空字典失败")?;
@@ -563,6 +676,7 @@ impl VtSession {
         let session = NonNull::new(session_raw).expect("non-null checked");
         let guard = Self {
             session,
+            transfer,
             sink_ptr,
             in_w,
             in_h,
@@ -594,8 +708,9 @@ impl VtSession {
         let fps = config.fps.clamp(1, 60);
         let gop = (fps * 2).clamp(30, 120) as i32;
         let avg_bps = ((config.bitrate_kbps as i64) * 1000).min(i64::from(i32::MAX)) as i32;
-        // 1.5x 峰值突发上限，保证关键帧和桌面文字切换不糊
-        let limit_bytes_per_sec = ((config.bitrate_kbps as i64) * 125 * 3 / 2).max(125_000);
+        // 1.5x 峰值突发上限但收紧到 250ms 窗口，兼顾关键帧清晰度并避免 1 秒级大突发阻塞队列。
+        let limit_bytes_per_quarter_sec =
+            (((config.bitrate_kbps as i64) * 125 * 3 / 2) / 4).max(64_000);
 
         unsafe {
             self.set_prop(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
@@ -654,7 +769,7 @@ impl VtSession {
                 self.set_prop(kVTCompressionPropertyKey_AverageBitRate, cf_bps.as_ptr());
             }
             if let (Some(bytes), Some(sec)) =
-                (cf_number_i64(limit_bytes_per_sec), cf_number_f64(1.0))
+                (cf_number_i64(limit_bytes_per_quarter_sec), cf_number_f64(0.25))
             {
                 let vals = [bytes.as_ptr(), sec.as_ptr()];
                 if let Some(arr) = OwnedCf::from_create(CFArrayCreate(
@@ -700,45 +815,12 @@ impl VtSession {
         unsafe { OwnedCf::from_create(pxbuf.cast()) }.context("创建 CVPixelBuffer 失败")
     }
 
-    fn encode_frame(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<VtPacket>> {
-        let out_w = self.out_w;
-        let out_h = self.out_h;
-        let expected = expected_frame_bytes(frame.width, frame.height, frame.pixel_format)
-            .context("画面尺寸溢出")?;
-        if frame.rgba.len() < expected {
-            anyhow::bail!(
-                "输入缓冲长度不足：{} < {}（{}x{}，{:?}）",
-                frame.rgba.len(),
-                expected,
-                frame.width,
-                frame.height,
-                frame.pixel_format
-            );
-        }
-
-        // 始终自己转 NV12（BT.709 studio-swing）：VideoToolbox 内部的 RGB→YUV 转换矩阵与
-        // 量化范围由系统决定，与我们在 SPS 里声明的 BT.709/limited 不一致时画面会发灰发白。
-        let direct_nv12 = frame.pixel_format == PixelFormat::Nv12
-            && frame.width == out_w
-            && frame.height == out_h;
-        if direct_nv12 {
-            self.nv12_buf.clear();
-            self.nv12_buf.extend_from_slice(&frame.rgba[..expected]);
-        } else {
-            yuv::convert_to_nv12(
-                &frame.rgba[..expected],
-                frame.pixel_format,
-                frame.width,
-                frame.height,
-                out_w,
-                out_h,
-                &mut self.nv12_buf,
-            );
-        }
-
-        let pxbuf_guard = self.acquire_pixel_buffer()?;
-        let pxbuf: CVPixelBufferRef = pxbuf_guard.as_ptr().cast_mut();
-
+    fn copy_nv12_planes_to_pxbuf(
+        nv12: &[u8],
+        out_w: u32,
+        out_h: u32,
+        pxbuf: CVPixelBufferRef,
+    ) -> Result<()> {
         let lock_res = unsafe { CVPixelBufferLockBaseAddress(pxbuf, 0) };
         if lock_res != 0 {
             anyhow::bail!("锁定 CVPixelBuffer 失败（CVReturn={lock_res}）");
@@ -751,13 +833,14 @@ impl VtSession {
             }
             let w = out_w as usize;
             let h = out_h as usize;
-            let y_src = &self.nv12_buf[..w * h];
-            let uv_src = &self.nv12_buf[w * h..w * h + w * h / 2];
+            let y_src = &nv12[..w * h];
+            let uv_src = &nv12[w * h..w * h + w * h / 2];
 
             for (plane_index, (src, rows, row_bytes)) in
                 [(y_src, h, w), (uv_src, h / 2, w)].into_iter().enumerate()
             {
-                let dst = unsafe { CVPixelBufferGetBaseAddressOfPlane(pxbuf, plane_index) } as *mut u8;
+                let dst =
+                    unsafe { CVPixelBufferGetBaseAddressOfPlane(pxbuf, plane_index) } as *mut u8;
                 let dst_stride = unsafe { CVPixelBufferGetBytesPerRowOfPlane(pxbuf, plane_index) };
                 if dst.is_null() || dst_stride < row_bytes {
                     anyhow::bail!("CVPixelBuffer 平面 {plane_index} 布局无效");
@@ -776,7 +859,104 @@ impl VtSession {
             Ok(())
         })();
         unsafe { CVPixelBufferUnlockBaseAddress(pxbuf, 0) };
-        copy_res?;
+        copy_res
+    }
+
+    /// 将 CPU 侧 RGBA/BGRA 切片零拷贝包装为临时 `CVPixelBuffer` 并交由硬件 `VTPixelTransferSession`
+    /// 直接转换并缩放到目标 `420v`（BT.709 Limited NV12）IOSurface。
+    fn transfer_cpu_rgb_to_420v(
+        &self,
+        pixels: &[u8],
+        format: PixelFormat,
+        src_w: u32,
+        src_h: u32,
+        dst_pxbuf: CVPixelBufferRef,
+    ) -> Result<()> {
+        let cv_fmt = match format {
+            PixelFormat::Bgra => K_CV_PIXEL_FORMAT_32BGRA,
+            PixelFormat::Rgba => K_CV_PIXEL_FORMAT_32RGBA,
+            PixelFormat::Nv12 => anyhow::bail!("NV12 不走 RGB 硬件转换路径"),
+        };
+        let mut src_raw: CVPixelBufferRef = ptr::null_mut();
+        let st = unsafe {
+            CVPixelBufferCreateWithBytes(
+                kCFAllocatorDefault,
+                src_w as usize,
+                src_h as usize,
+                cv_fmt,
+                pixels.as_ptr() as *mut c_void,
+                (src_w as usize) * 4,
+                None,
+                ptr::null_mut(),
+                ptr::null(),
+                &raw mut src_raw,
+            )
+        };
+        let src_guard = unsafe { OwnedCf::from_create(src_raw.cast()) }
+            .filter(|_| st == 0)
+            .ok_or_else(|| anyhow!("CVPixelBufferCreateWithBytes 失败（CVReturn={st}）"))?;
+        unsafe { attach_srgb_rgb_color_attachments(src_guard.as_ptr().cast_mut()) };
+        self.transfer
+            .transfer(src_guard.as_ptr().cast_mut(), dst_pxbuf)
+    }
+
+    fn encode_frame(&mut self, frame: &RawFrame, force_keyframe: bool) -> Result<Option<VtPacket>> {
+        let out_w = self.out_w;
+        let out_h = self.out_h;
+        let pxbuf_guard = self.acquire_pixel_buffer()?;
+        let pxbuf: CVPixelBufferRef = pxbuf_guard.as_ptr().cast_mut();
+
+        if let Some(ref native) = frame.native_buffer {
+            // 主路径（macOS ScreenCaptureKit）：零拷贝 IOSurface → 硬件 VTPixelTransferSession →
+            // 420v (BT.709 studio-swing NV12) 池化 IOSurface，全程零 CPU 拷贝、零起线程。
+            self.transfer.transfer(native.as_ptr(), pxbuf)?;
+            unsafe { attach_srgb_bt709_color_attachments(pxbuf) };
+        } else {
+            let expected = expected_frame_bytes(frame.width, frame.height, frame.pixel_format)
+                .context("画面尺寸溢出")?;
+            if frame.rgba.len() < expected {
+                anyhow::bail!(
+                    "输入缓冲长度不足：{} < {}（{}x{}，{:?}）",
+                    frame.rgba.len(),
+                    expected,
+                    frame.width,
+                    frame.height,
+                    frame.pixel_format
+                );
+            }
+
+            let direct_nv12 = frame.pixel_format == PixelFormat::Nv12
+                && frame.width == out_w
+                && frame.height == out_h;
+            if direct_nv12 {
+                // 同尺寸 NV12 直接按平面拷入池化 CVPixelBuffer，省去中间 nv12_buf 二次拷贝。
+                Self::copy_nv12_planes_to_pxbuf(&frame.rgba[..expected], out_w, out_h, pxbuf)?;
+            } else if matches!(frame.pixel_format, PixelFormat::Bgra | PixelFormat::Rgba)
+                && self
+                    .transfer_cpu_rgb_to_420v(
+                        &frame.rgba[..expected],
+                        frame.pixel_format,
+                        frame.width,
+                        frame.height,
+                        pxbuf,
+                    )
+                    .is_ok()
+            {
+                unsafe { attach_srgb_bt709_color_attachments(pxbuf) };
+            } else {
+                // 极端异常格式兜底回退到软件 BT.709 NV12 转换。
+                yuv::convert_to_nv12(
+                    &frame.rgba[..expected],
+                    frame.pixel_format,
+                    frame.width,
+                    frame.height,
+                    out_w,
+                    out_h,
+                    &mut self.nv12_buf,
+                );
+                Self::copy_nv12_planes_to_pxbuf(&self.nv12_buf, out_w, out_h, pxbuf)?;
+            }
+        }
 
         let frame_props = if force_keyframe {
             let dict = create_mutable_dict(1).context("创建帧属性字典失败")?;
@@ -1091,14 +1271,7 @@ mod tests {
         let mut nv12 = vec![0u8; (width * height) as usize * 3 / 2];
         nv12[..(width * height) as usize].fill(126);
         nv12[(width * height) as usize..].fill(128);
-        let frame = RawFrame {
-            width,
-            height,
-            rgba: nv12,
-            pixel_format: PixelFormat::Nv12,
-            pts_ms: 0,
-            unchanged: false,
-        };
+        let frame = RawFrame::new_nv12(width, height, nv12, 0);
         let out = enc.encode(&frame, true).unwrap().expect("首帧应输出关键帧");
         assert!(out.keyframe);
         assert!(has_nalu_type(&out.data, 7));
@@ -1139,5 +1312,160 @@ mod tests {
             Some(Some(0)),
             "SPS VUI 应显式声明 max_num_reorder_frames = 0，消除 Windows 硬件解码器 DPB 重排缓冲延迟"
         );
+    }
+
+    fn create_test_bgra_iosurface(
+        width: u32,
+        height: u32,
+        bgra: [u8; 4],
+    ) -> neardesk_capture::MacPixelBuffer {
+        let attrs = create_mutable_dict(1).expect("attrs");
+        let empty_io = create_mutable_dict(0).expect("empty_io");
+        unsafe {
+            CFDictionarySetValue(
+                attrs.as_ptr().cast_mut(),
+                kCVPixelBufferIOSurfacePropertiesKey,
+                empty_io.as_ptr(),
+            );
+        }
+        let mut raw: CVPixelBufferRef = ptr::null_mut();
+        let st = unsafe {
+            CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width as usize,
+                height as usize,
+                K_CV_PIXEL_FORMAT_32BGRA,
+                attrs.as_ptr(),
+                &raw mut raw,
+            )
+        };
+        assert_eq!(st, 0, "创建测试用 32BGRA IOSurface CVPixelBuffer 失败");
+        unsafe {
+            attach_srgb_rgb_color_attachments(raw);
+            assert_eq!(CVPixelBufferLockBaseAddress(raw, 0), 0);
+            let base = cv_base_address(raw) as *mut u8;
+            let stride = cv_bytes_per_row(raw);
+            for y in 0..height as usize {
+                let row = std::slice::from_raw_parts_mut(base.add(y * stride), width as usize * 4);
+                for px in row.chunks_exact_mut(4) {
+                    px.copy_from_slice(&bgra);
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(raw, 0);
+            neardesk_capture::MacPixelBuffer::from_owned_raw(raw).expect("non-null")
+        }
+    }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "CVPixelBufferGetBaseAddress"]
+        fn cv_base_address(pixel_buffer: CVPixelBufferRef) -> *mut c_void;
+        #[link_name = "CVPixelBufferGetBytesPerRow"]
+        fn cv_bytes_per_row(pixel_buffer: CVPixelBufferRef) -> usize;
+    }
+
+    #[test]
+    fn pixel_transfer_bgra_to_420v_uses_bt709_studio_range() {
+        let transfer = PixelTransferSession::new().expect("创建 VTPixelTransferSession 失败");
+        let w = 64u32;
+        let h = 64u32;
+
+        let make_dst = || -> OwnedCf {
+            let attrs = create_mutable_dict(1).expect("attrs");
+            let empty_io = create_mutable_dict(0).expect("empty_io");
+            unsafe {
+                CFDictionarySetValue(
+                    attrs.as_ptr().cast_mut(),
+                    kCVPixelBufferIOSurfacePropertiesKey,
+                    empty_io.as_ptr(),
+                );
+            }
+            let mut raw: CVPixelBufferRef = ptr::null_mut();
+            let st = unsafe {
+                CVPixelBufferCreate(
+                    kCFAllocatorDefault,
+                    w as usize,
+                    h as usize,
+                    K_CV_PIXEL_FORMAT_420V,
+                    attrs.as_ptr(),
+                    &raw mut raw,
+                )
+            };
+            assert_eq!(st, 0);
+            unsafe { attach_srgb_bt709_color_attachments(raw) };
+            unsafe { OwnedCf::from_create(raw.cast()) }.expect("dst")
+        };
+
+        let sample_center = |bgra: [u8; 4]| -> (u8, u8, u8) {
+            let src = create_test_bgra_iosurface(w, h, bgra);
+            let dst = make_dst();
+            transfer
+                .transfer(src.as_ptr(), dst.as_ptr().cast_mut())
+                .expect("VTPixelTransferSessionTransferImage 应成功");
+            let dst_ptr = dst.as_ptr().cast_mut();
+            unsafe {
+                assert_eq!(CVPixelBufferLockBaseAddress(dst_ptr, 1), 0);
+                let y_ptr = CVPixelBufferGetBaseAddressOfPlane(dst_ptr, 0) as *const u8;
+                let y_stride = CVPixelBufferGetBytesPerRowOfPlane(dst_ptr, 0);
+                let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(dst_ptr, 1) as *const u8;
+                let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(dst_ptr, 1);
+                let y = *y_ptr.add(32 * y_stride + 32);
+                let u = *uv_ptr.add(16 * uv_stride + 32);
+                let v = *uv_ptr.add(16 * uv_stride + 33);
+                CVPixelBufferUnlockBaseAddress(dst_ptr, 1);
+                (y, u, v)
+            }
+        };
+
+        // 黑场：(0,0,0) -> BT.709 limited Y=16, U=128, V=128
+        let (yb, ub, vb) = sample_center([0, 0, 0, 255]);
+        assert!((15..=17).contains(&yb), "黑场应为 studio-swing Y≈16，实际 {yb}");
+        assert!((126..=130).contains(&ub) && (126..=130).contains(&vb));
+
+        // 白场：(255,255,255) -> BT.709 limited Y=235, U=128, V=128
+        let (yw, uw, vw) = sample_center([255, 255, 255, 255]);
+        assert!((234..=236).contains(&yw), "白场应为 studio-swing Y≈235，实际 {yw}");
+        assert!((126..=130).contains(&uw) && (126..=130).contains(&vw));
+
+        // 纯红 BGRA=(0,0,255,255) -> BT.709 Y≈63, U≈102, V≈240（与 BT.601 Y≈81 明显区分）
+        let (yr, ur, vr) = sample_center([0, 0, 255, 255]);
+        assert!((58..=68).contains(&yr), "纯红应走 BT.709 矩阵 Y≈63，实际 {yr}");
+        assert!((97..=107).contains(&ur), "纯红 BT.709 U≈102，实际 {ur}");
+        assert!((235..=245).contains(&vr), "纯红 BT.709 V≈240，实际 {vr}");
+    }
+
+    #[test]
+    fn encodes_zero_copy_mac_pixel_buffer_with_scaling() {
+        let mut enc = VideoToolboxEncoder::try_new(EncoderConfig {
+            fps: 60,
+            max_width: 320,
+            bitrate_kbps: 8_000,
+            ..Default::default()
+        })
+        .expect("macOS 应支持原生 VideoToolbox 编码");
+
+        let native = create_test_bgra_iosurface(640, 400, [40, 120, 220, 255]);
+        let frame = RawFrame::new_mac_pixel_buffer(640, 400, native, 0);
+        assert!(frame.rgba.is_empty(), "零拷贝帧不应分配 CPU Vec<u8>");
+        assert!(frame.has_pixels());
+
+        let out = enc
+            .encode(&frame, true)
+            .unwrap()
+            .expect("零拷贝 MacPixelBuffer 首帧应输出关键帧");
+        assert!(out.keyframe);
+        assert_eq!((out.width, out.height), (320, 200));
+        assert!(has_nalu_type(&out.data, 7));
+        assert!(has_nalu_type(&out.data, 8));
+        assert!(has_nalu_type(&out.data, 5));
+
+        // 同时验证软件 JPEG 兜底编码器也能按需读回零拷贝 MacPixelBuffer。
+        let mut jpeg = crate::JpegFrameEncoder::new(EncoderConfig {
+            max_width: 320,
+            ..Default::default()
+        });
+        let jpeg_out = jpeg.encode(&frame, true).unwrap().expect("JPEG 应正常编码");
+        assert_eq!((jpeg_out.width, jpeg_out.height), (320, 200));
+        assert_eq!(&jpeg_out.data[..2], &[0xFF, 0xD8]);
     }
 }

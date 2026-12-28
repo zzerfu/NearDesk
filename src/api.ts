@@ -111,6 +111,7 @@ export interface StreamStats {
   kbps: number;
   frames: number;
   dropped: number;
+  max_frame_gap_ms: number;
   screen_width: number;
   screen_height: number;
 }
@@ -244,6 +245,7 @@ const emptyStats: StreamStats = {
   kbps: 0,
   frames: 0,
   dropped: 0,
+  max_frame_gap_ms: 0,
   screen_width: 0,
   screen_height: 0,
 };

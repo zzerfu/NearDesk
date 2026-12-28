@@ -22,9 +22,13 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// 仅当距离上一关键帧超过该冷却时间且显式收到恢复请求（例如静止桌面长时间无 IDR）时，
-/// 才允许通过重建 FFmpeg 进程强制产出关键帧；活跃推流期间依靠 1 秒 GOP 自然出 IDR，避免重启卡死。
-const KEYFRAME_RESTART_COOLDOWN: Duration = Duration::from_secs(5);
+/// 收到常规关键帧请求（如窗口缩放 / 客户端 PLI）时，若距上一关键帧超过该间隔（略大于 1 秒 GOP，
+/// 说明桌面静止或低帧率下自然 GOP 无法及时到达）才重启 FFmpeg 立即产出 IDR；
+/// 活跃 60fps 推流期间 1 秒 GOP 会自然刷新 IDR，避免反复杀进程引发卡顿。
+const KEYFRAME_RESTART_COOLDOWN: Duration = Duration::from_millis(1500);
+/// 确认发生帧间参考链断裂（已编码 H.264 包被丢弃）时的最小重建防抖间隔：
+/// 允许编码器在 500ms 内快速重建 FFmpeg 立即吐出新 IDR，同时防止极端网络断流时疯狂重启。
+const REFERENCE_LOST_RESTART_COOLDOWN: Duration = Duration::from_millis(500);
 
 /// 支持的 H.264 编码后端类型。
 ///
@@ -445,6 +449,15 @@ fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
     ok
 }
 
+/// 计算低延迟串流 VBV 缓冲大小（约 200ms 码率窗口，且不低于单帧预算与 500 kbps 下限）。
+///
+/// 相比 1 秒 VBV（`bufsize == bitrate`），200ms VBV 将关键帧与复杂画面突发峰值压缩 5 倍，
+/// 防止 NVENC / AMF / QSV 在 CBR 模式下瞬间吐出超大帧群打满发送队列和 TCP 缓冲。
+pub fn low_latency_vbv_bufsize_kbps(bitrate_kbps: u32, fps: u32) -> u32 {
+    let single_frame_kbps = bitrate_kbps.div_ceil(fps.clamp(1, 60));
+    (bitrate_kbps / 5).max(single_frame_kbps).max(500)
+}
+
 fn build_ffmpeg_command(
     ffmpeg_path: &Path,
     backend: H264Backend,
@@ -457,7 +470,7 @@ fn build_ffmpeg_command(
     // 1 秒固定 GOP：活跃画面下解码器丢帧或窗口切换最多 1 秒内自然自愈，无需杀进程重启 FFmpeg。
     let gop = fps.clamp(15, 60);
     let bitrate = format!("{bitrate_kbps}k");
-    let bufsize = format!("{}k", bitrate_kbps.max(1000));
+    let bufsize = format!("{}k", low_latency_vbv_bufsize_kbps(bitrate_kbps, fps));
 
     let mut cmd = base_command(ffmpeg_path);
     cmd.args([
@@ -553,14 +566,47 @@ fn base_command(program: &Path) -> Command {
     cmd
 }
 
-/// 推流期间拉起 FFmpeg 编码子进程时在 Windows 上同时赋予 `ABOVE_NORMAL_PRIORITY_CLASS`，
-/// 防止前台 3D 游戏激活 Windows 11 后台限流（EcoQoS）把编码进程压到十几帧。
+/// 在 Windows 上仅对 FFmpeg 编码子进程关闭 Windows 11 后台节能限流（EcoQoS），
+/// 保持普通进程优先级，避免在 CPU 满载的 3D 游戏中反噬游戏主线程调度。
 #[cfg(windows)]
-fn boost_live_encoder_command(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
-    cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
+fn disable_child_eco_qos(child: &Child) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetProcessInformation(
+            h_process: *mut c_void,
+            process_information_class: i32,
+            process_information: *mut c_void,
+            process_information_size: u32,
+        ) -> i32;
+    }
+
+    let mut throttle = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: 0,
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            child.as_raw_handle(),
+            PROCESS_POWER_THROTTLING,
+            &mut throttle as *mut _ as *mut c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+    }
 }
 
 /// 在 Windows 上创建 8 MiB 内核缓冲匿名管道供 FFmpeg stdin 使用：
@@ -656,11 +702,29 @@ pub fn scaled_even_size(width: u32, height: u32, max_width: u32) -> (u32, u32) {
     (even_w, even_h)
 }
 
-fn should_restart_for_keyframe(emitted_frames: u64, last_keyframe_at: Option<Instant>) -> bool {
+fn should_restart_for_keyframe(
+    emitted_frames: u64,
+    last_keyframe_at: Option<Instant>,
+    last_restart_at: Option<Instant>,
+) -> bool {
+    let restart_cooled = last_restart_at
+        .map(|t| t.elapsed() >= KEYFRAME_RESTART_COOLDOWN)
+        .unwrap_or(true);
     emitted_frames > 0
+        && restart_cooled
         && last_keyframe_at
             .map(|t| t.elapsed() >= KEYFRAME_RESTART_COOLDOWN)
             .unwrap_or(false)
+}
+
+fn should_restart_for_reference_loss(
+    emitted_frames: u64,
+    last_restart_at: Option<Instant>,
+) -> bool {
+    emitted_frames > 0
+        && last_restart_at
+            .map(|t| t.elapsed() >= REFERENCE_LOST_RESTART_COOLDOWN)
+            .unwrap_or(true)
 }
 
 struct EncoderProcess {
@@ -700,8 +764,6 @@ impl EncoderProcess {
             config.bitrate_kbps,
             None,
         );
-        #[cfg(windows)]
-        boost_live_encoder_command(&mut cmd);
 
         #[cfg(windows)]
         let (stdin_cfg, custom_stdin) = match create_large_stdin_pipe(8 * 1024 * 1024) {
@@ -717,6 +779,8 @@ impl EncoderProcess {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("启动 FFmpeg 编码进程失败（{}）", backend.ffmpeg_name()))?;
+        #[cfg(windows)]
+        disable_child_eco_qos(&child);
 
         let stdin = match custom_stdin {
             Some(pipe) => pipe,
@@ -835,7 +899,10 @@ pub struct FfmpegH264Encoder {
     resolved: ResolvedH264Backend,
     process: Option<EncoderProcess>,
     yuv_buf: Vec<u8>,
+    native_scratch: Vec<u8>,
     sequence: u32,
+    reference_lost: bool,
+    last_restart_at: Option<Instant>,
 }
 
 impl FfmpegH264Encoder {
@@ -845,7 +912,10 @@ impl FfmpegH264Encoder {
             resolved,
             process: None,
             yuv_buf: Vec::new(),
+            native_scratch: Vec::new(),
             sequence: 0,
+            reference_lost: false,
+            last_restart_at: None,
         }
     }
 
@@ -860,15 +930,26 @@ impl FfmpegH264Encoder {
         in_h: u32,
         force_keyframe: bool,
     ) -> Result<&mut EncoderProcess> {
+        let mut restart_for_idr = false;
         let needs_restart = match self.process.as_ref() {
             None => true,
             Some(proc) => {
                 if proc.in_w != in_w || proc.in_h != in_h {
                     true
-                } else if force_keyframe {
-                    // 活跃推流期间 1 秒 GOP 会自然刷新 IDR；仅当超过 5 秒未产出关键帧时才重建进程兜底，
-                    // 彻底避免窗口缩放或轻微抖动触发 PLI 时反复杀掉并重启 FFmpeg 引发数百毫秒卡顿。
-                    should_restart_for_keyframe(proc.emitted_frames, proc.last_keyframe_at)
+                } else if self.reference_lost
+                    && should_restart_for_reference_loss(proc.emitted_frames, self.last_restart_at)
+                {
+                    restart_for_idr = true;
+                    true
+                } else if force_keyframe
+                    && should_restart_for_keyframe(
+                        proc.emitted_frames,
+                        proc.last_keyframe_at,
+                        self.last_restart_at,
+                    )
+                {
+                    restart_for_idr = true;
+                    true
                 } else {
                     false
                 }
@@ -885,6 +966,10 @@ impl FfmpegH264Encoder {
                 &self.config,
             )?;
             self.process = Some(proc);
+            self.reference_lost = false;
+            if restart_for_idr {
+                self.last_restart_at = Some(Instant::now());
+            }
         }
 
         self.process
@@ -910,6 +995,10 @@ impl VideoEncoder for FfmpegH264Encoder {
         self.process
             .as_ref()
             .is_some_and(|p| p.in_flight > 0 && p.flush_budget > 0)
+    }
+
+    fn notify_reference_lost(&mut self) {
+        self.reference_lost = true;
     }
 
     fn drain_pending(&mut self) -> Result<Vec<EncodedFrame>> {
@@ -981,17 +1070,16 @@ impl VideoEncoder for FfmpegH264Encoder {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
-            if frame.rgba.is_empty() {
+            if !frame.has_pixels() {
                 return Ok(None);
             }
         }
 
         let expected = expected_frame_bytes(frame.width, frame.height, frame.pixel_format)
             .context("画面尺寸溢出")?;
-        if frame.rgba.len() < expected {
+        if frame.rgba.is_empty() && !frame.has_pixels() {
             anyhow::bail!(
-                "帧缓冲长度不足：{} < {}（{}x{}）",
-                frame.rgba.len(),
+                "帧缓冲长度不足：0 < {}（{}x{}）",
                 expected,
                 frame.width,
                 frame.height
@@ -1012,6 +1100,17 @@ impl VideoEncoder for FfmpegH264Encoder {
             (proc.out_w, proc.out_h)
         };
 
+        let pixels = frame.resolve_pixels(&mut self.native_scratch)?;
+        if pixels.len() < expected {
+            anyhow::bail!(
+                "帧缓冲长度不足：{} < {}（{}x{}）",
+                pixels.len(),
+                expected,
+                frame.width,
+                frame.height
+            );
+        }
+
         // 若上游已传入同尺寸 NV12（如 Windows DXGI GPU 转换路径），硬件编码后端直接零转换透传；
         // 否则在 Rust 侧多线程完成缩放 + BT.709 NV12/YUV420P 打包。
         let direct_nv12 = matches!(frame.pixel_format, PixelFormat::Nv12)
@@ -1021,7 +1120,7 @@ impl VideoEncoder for FfmpegH264Encoder {
         if !direct_nv12 {
             match backend {
                 H264Backend::LibX264 => yuv::convert_to_yuv420p(
-                    &frame.rgba[..expected],
+                    &pixels[..expected],
                     frame.pixel_format,
                     frame.width,
                     frame.height,
@@ -1030,7 +1129,7 @@ impl VideoEncoder for FfmpegH264Encoder {
                     &mut self.yuv_buf,
                 ),
                 _ => yuv::convert_to_nv12(
-                    &frame.rgba[..expected],
+                    &pixels[..expected],
                     frame.pixel_format,
                     frame.width,
                     frame.height,
@@ -1041,7 +1140,7 @@ impl VideoEncoder for FfmpegH264Encoder {
             }
         }
         let payload: &[u8] = if direct_nv12 {
-            &frame.rgba[..expected]
+            &pixels[..expected]
         } else {
             &self.yuv_buf
         };
@@ -1200,12 +1299,29 @@ mod tests {
 
     #[test]
     fn keyframe_request_avoids_restarting_during_active_stream() {
-        assert!(!should_restart_for_keyframe(0, None));
-        assert!(!should_restart_for_keyframe(10, None));
-        assert!(!should_restart_for_keyframe(60, Some(Instant::now())));
+        assert!(!should_restart_for_keyframe(0, None, None));
+        assert!(!should_restart_for_keyframe(10, None, None));
+        assert!(!should_restart_for_keyframe(60, Some(Instant::now()), None));
         assert!(should_restart_for_keyframe(
             60,
-            Some(Instant::now() - Duration::from_secs(6))
+            Some(Instant::now() - Duration::from_secs(2)),
+            None
+        ));
+        assert!(!should_restart_for_keyframe(
+            60,
+            Some(Instant::now() - Duration::from_secs(2)),
+            Some(Instant::now())
+        ));
+    }
+
+    #[test]
+    fn reference_loss_restarts_promptly_with_short_debounce() {
+        assert!(!should_restart_for_reference_loss(0, None));
+        assert!(should_restart_for_reference_loss(5, None));
+        assert!(!should_restart_for_reference_loss(5, Some(Instant::now())));
+        assert!(should_restart_for_reference_loss(
+            5,
+            Some(Instant::now() - Duration::from_millis(600))
         ));
     }
 
@@ -1286,6 +1402,26 @@ mod tests {
         );
         let gop_pos = scaled_args.iter().position(|a| a == "-g").expect("-g");
         assert_eq!(scaled_args.get(gop_pos + 1).map(String::as_str), Some("60"));
+        let buf_pos = scaled_args
+            .iter()
+            .position(|a| a == "-bufsize")
+            .expect("-bufsize");
+        assert_eq!(
+            scaled_args.get(buf_pos + 1).map(String::as_str),
+            Some("8000k"),
+            "40 Mbps @ 60fps 应使用 200ms 低延迟 VBV 缓冲（8000k）而非 1 秒缓冲"
+        );
+    }
+
+    #[test]
+    fn low_latency_vbv_bufsize_clamps_burst_to_200ms_and_single_frame_floor() {
+        assert_eq!(low_latency_vbv_bufsize_kbps(20_000, 60), 4_000);
+        assert_eq!(low_latency_vbv_bufsize_kbps(10_000, 60), 2_000);
+        assert_eq!(low_latency_vbv_bufsize_kbps(6_000, 30), 1_200);
+        assert_eq!(low_latency_vbv_bufsize_kbps(2_500, 30), 500);
+        assert_eq!(low_latency_vbv_bufsize_kbps(1_000, 30), 500);
+        // 极低帧率下仍不能低于单帧预算
+        assert_eq!(low_latency_vbv_bufsize_kbps(2_000, 1), 2_000);
     }
 
     #[test]

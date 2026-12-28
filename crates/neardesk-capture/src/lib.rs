@@ -14,8 +14,12 @@ mod dxgi_windows;
 mod hdr;
 #[cfg(target_os = "macos")]
 mod sck_macos;
+#[cfg(target_os = "macos")]
+pub use sck_macos::MacPixelBuffer;
 #[cfg(target_os = "windows")]
 mod service_capture_windows;
+#[cfg(target_os = "windows")]
+mod wgc_windows;
 
 #[cfg(feature = "test-util")]
 mod mock;
@@ -196,6 +200,10 @@ pub struct RawFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub pixel_format: PixelFormat,
+    /// macOS ScreenCaptureKit 零拷贝 IOSurface 像素缓冲；存在时 `rgba` 为空，
+    /// 下游 VideoToolbox 直接在 GPU/IOSurface 侧硬转编码，仅在软件 JPEG/FFmpeg 兜底时按需读回。
+    #[cfg(target_os = "macos")]
+    pub native_buffer: Option<MacPixelBuffer>,
     /// 相对采集会话启动时刻的毫秒数。
     pub pts_ms: u64,
     /// 与上一帧相比是否没有变化。静止桌面时跳过编码可以省掉大量 CPU 与带宽。
@@ -209,6 +217,8 @@ impl RawFrame {
             height,
             rgba,
             pixel_format: PixelFormat::Rgba,
+            #[cfg(target_os = "macos")]
+            native_buffer: None,
             pts_ms,
             unchanged: false,
         }
@@ -220,6 +230,8 @@ impl RawFrame {
             height,
             rgba: bgra,
             pixel_format: PixelFormat::Bgra,
+            #[cfg(target_os = "macos")]
+            native_buffer: None,
             pts_ms,
             unchanged: false,
         }
@@ -231,6 +243,26 @@ impl RawFrame {
             height,
             rgba: nv12,
             pixel_format: PixelFormat::Nv12,
+            #[cfg(target_os = "macos")]
+            native_buffer: None,
+            pts_ms,
+            unchanged: false,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn new_mac_pixel_buffer(
+        width: u32,
+        height: u32,
+        buffer: MacPixelBuffer,
+        pts_ms: u64,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            rgba: Vec::new(),
+            pixel_format: PixelFormat::Bgra,
+            native_buffer: Some(buffer),
             pts_ms,
             unchanged: false,
         }
@@ -242,9 +274,38 @@ impl RawFrame {
             height,
             rgba: Vec::new(),
             pixel_format: PixelFormat::Rgba,
+            #[cfg(target_os = "macos")]
+            native_buffer: None,
             pts_ms,
             unchanged: true,
         }
+    }
+
+    /// 本帧是否携带真实图像数据（CPU 像素缓冲或零拷贝原生 GPU/IOSurface 缓冲）。
+    pub fn has_pixels(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            !self.rgba.is_empty() || self.native_buffer.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            !self.rgba.is_empty()
+        }
+    }
+
+    /// 获取 CPU 可读像素切片：常规帧直接返回 `&self.rgba`；若仅携带 macOS 零拷贝 IOSurface，
+    /// 则按需读回 BGRA 到调用方复用的 `scratch`（仅软件 JPEG / FFmpeg 兜底编码器会走此路径）。
+    pub fn resolve_pixels<'a>(&'a self, scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+        if !self.rgba.is_empty() {
+            return Ok(&self.rgba);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(ref native) = self.native_buffer {
+            native.copy_bgra_into(scratch)?;
+            return Ok(scratch.as_slice());
+        }
+        let _ = scratch;
+        Ok(&self.rgba)
     }
 
     pub fn byte_len(&self) -> usize {
@@ -337,10 +398,99 @@ fn select_monitor(display_id: Option<u32>) -> Result<(xcap::Monitor, DisplayInfo
     Ok(pairs.swap_remove(idx))
 }
 
+#[cfg(target_os = "windows")]
+enum WindowsStream {
+    Dxgi(dxgi_windows::DxgiRecorder),
+    Wgc(wgc_windows::WgcRecorder),
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsStream {
+    fn wait_next(&self, last_seq: u64, wait: Duration) -> Result<dxgi_windows::DxgiWaitResult> {
+        match self {
+            WindowsStream::Dxgi(rec) => rec.wait_next(last_seq, wait),
+            WindowsStream::Wgc(rec) => rec.wait_next(last_seq, wait),
+        }
+    }
+
+    fn is_dxgi(&self) -> bool {
+        matches!(self, WindowsStream::Dxgi(_))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn start_windows_stream(
+    info: &DisplayInfo,
+    fps: u32,
+    max_width: u32,
+    prefer_dxgi: bool,
+) -> Option<WindowsStream> {
+    if prefer_dxgi {
+        match dxgi_windows::DxgiRecorder::start(info, fps, max_width) {
+            Ok(rec) => return Some(WindowsStream::Dxgi(rec)),
+            Err(err) => {
+                tracing::warn!(
+                    display_id = info.id,
+                    display_name = %info.name,
+                    error = %err,
+                    "DXGI 采集初始化失败，立即尝试切换 WGC (Windows Graphics Capture) 60fps GPU 采集"
+                );
+            }
+        }
+    }
+    match wgc_windows::WgcRecorder::start(info, fps, max_width) {
+        Ok(rec) => Some(WindowsStream::Wgc(rec)),
+        Err(err) => {
+            tracing::warn!(
+                display_id = info.id,
+                display_name = %info.name,
+                error = %err,
+                "WGC 采集初始化失败，将回退到该显示器的轮询抓图"
+            );
+            None
+        }
+    }
+}
+
+/// 计算自控节拍流式采集源（DXGI / WGC / ScreenCaptureKit）的 Condvar 等待超时。
+///
+/// - 活跃推流期（距上一真实帧 <= 120ms）：以 `last_real_frame_at + active_grace` 为绝对截止时刻，
+///   其中 `active_grace = (frame_budget * 2).clamp(28ms, 60ms)`（60fps 下约 33.3ms）。
+///   这既能完整覆盖 144Hz 显示器 60fps 下的 3-VSync 间隔（20.83ms）与轻微编码/渲染抖动、
+///   避免误判静止注入 `RawFrame::unchanged` 触发冗余 `needs_flush()`，又锚定在真实帧到达时刻，
+///   不因编码耗时叠长相对超时而推迟静止尾帧的及时刷出。
+/// - 若编码耗时本身已超过 `active_grace`，保留至少 `(frame_budget / 2).max(8ms)` 的尾窗以接住下一 VSync。
+/// - 静止态（> 120ms 无新帧）：回落到 `frame_budget`，保持重配、退出与关键帧请求响应灵敏。
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn self_paced_wait_timeout(
+    now: Instant,
+    last_real_frame_at: Option<Instant>,
+    frame_budget: Duration,
+) -> Duration {
+    const ACTIVE_WINDOW: Duration = Duration::from_millis(120);
+    let active_grace = frame_budget
+        .saturating_mul(2)
+        .clamp(Duration::from_millis(28), Duration::from_millis(60));
+    let min_tail = (frame_budget / 2).max(Duration::from_millis(8));
+    match last_real_frame_at {
+        Some(last_at) => {
+            let elapsed = now.saturating_duration_since(last_at);
+            if elapsed <= ACTIVE_WINDOW {
+                active_grace.saturating_sub(elapsed).max(min_tail)
+            } else {
+                frame_budget
+            }
+        }
+        None => frame_budget,
+    }
+}
+
 /// 基于 `xcap` / 原生系统采集 API 的真实采集源。
 ///
 /// - macOS：原生 ScreenCaptureKit（`SCStream`，强制 sRGB 输出）流式采集；
-/// - Windows：优先 DXGI Desktop Duplication 流式采集（支持 HDR FP16 色调映射 + NV12 缩放），不可用或会话断开时自动回落 `capture_image()`；
+/// - Windows：优先 DXGI Desktop Duplication 流式采集（支持 HDR FP16 色调映射 + NV12 缩放），
+///   DXGI 不可用或因独占全屏中断时立刻切换至 WGC（Windows Graphics Capture）60fps GPU 流式采集，
+///   仅在两者均不可用（如 UAC 安全桌面）时回落到轮询抓图/占位帧；
 /// - Linux：轮询 `Monitor::capture_image()`。
 #[cfg(target_os = "macos")]
 pub struct XcapSource {
@@ -349,6 +499,7 @@ pub struct XcapSource {
     last_seq: u64,
     last_width: u32,
     last_height: u32,
+    last_real_frame_at: Option<Instant>,
     frame_budget: Duration,
     stream: sck_macos::SckVideoRecorder,
 }
@@ -362,11 +513,12 @@ pub struct XcapSource {
     max_width: u32,
     started: Instant,
     last_seq: u64,
+    last_real_frame_at: Option<Instant>,
     last_stream_retry: Instant,
     stream_retry_failures: u32,
     last_poll_at: Option<Instant>,
     frame_budget: Duration,
-    stream: Option<dxgi_windows::DxgiRecorder>,
+    stream: Option<WindowsStream>,
     service_capture: service_capture_windows::ServiceCaptureClient,
     state: CaptureFallbackState,
 }
@@ -420,6 +572,7 @@ impl XcapSource {
                 last_seq: 0,
                 last_width: 0,
                 last_height: 0,
+                last_real_frame_at: None,
                 frame_budget,
                 stream,
             })
@@ -430,20 +583,9 @@ impl XcapSource {
             let monitor = _monitor;
             let fps = opts.fps.clamp(1, 60);
             let max_width = opts.max_width;
-            // Windows 优先走 GPU 侧下采样 + NV12 转换后的直连 DXGI 流式采集；
-            // 在 UAC 安全桌面 / RDP / 无头环境等 DXGI 不可用场景下静默回落到单帧抓图或占位帧。
-            let stream = match dxgi_windows::DxgiRecorder::start(&info, fps, max_width) {
-                Ok(recorder) => Some(recorder),
-                Err(err) => {
-                    tracing::warn!(
-                        display_id = info.id,
-                        display_name = %info.name,
-                        error = %err,
-                        "DXGI 采集初始化失败，将回退到该显示器的轮询抓图"
-                    );
-                    None
-                }
-            };
+            // Windows 优先走 DXGI Desktop Duplication（HDR 精准色调映射 + NV12 缩放），
+            // 不可用时立即降级到 WGC 60fps GPU 采集，仅在 UAC 安全桌面等两者均受限场景才落入轮询抓图。
+            let stream = start_windows_stream(&info, fps, max_width, true);
             let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps))
                 .clamp(Duration::from_millis(8), Duration::from_millis(50));
 
@@ -455,6 +597,7 @@ impl XcapSource {
                 max_width,
                 started: Instant::now(),
                 last_seq: 0,
+                last_real_frame_at: None,
                 last_stream_retry: Instant::now(),
                 stream_retry_failures: 0,
                 last_poll_at: None,
@@ -483,23 +626,25 @@ impl XcapSource {
 
     #[cfg(target_os = "windows")]
     fn try_restart_stream(&mut self) {
+        // 仅当 DXGI 与 WGC 均不可用（如 UAC / 锁屏 / 显示器热拔插）时才以温和退避重建流，
+        // 避免高频同步重建 D3D11 设备阻塞推流主循环。
         let retry_interval = match self.stream_retry_failures {
-            0 => Duration::from_millis(150),
-            1 => Duration::from_millis(300),
-            _ => Duration::from_secs(1),
+            0 => Duration::from_millis(500),
+            1 => Duration::from_secs(1),
+            _ => Duration::from_secs(2),
         };
         if self.last_stream_retry.elapsed() < retry_interval {
             return;
         }
         self.last_stream_retry = Instant::now();
 
-        let restarted = match dxgi_windows::DxgiRecorder::start(&self.info, self.fps, self.max_width) {
-            Ok(stream) => Some(stream),
-            Err(_) => {
+        let restarted = match start_windows_stream(&self.info, self.fps, self.max_width, true) {
+            Some(stream) => Some(stream),
+            None => {
                 if let Ok((monitor, info)) = select_monitor(self.display_id) {
                     self.monitor = monitor;
                     self.info = info;
-                    dxgi_windows::DxgiRecorder::start(&self.info, self.fps, self.max_width).ok()
+                    start_windows_stream(&self.info, self.fps, self.max_width, true)
                 } else {
                     None
                 }
@@ -510,6 +655,7 @@ impl XcapSource {
             self.service_capture.disconnect();
             self.stream = Some(stream);
             self.last_seq = 0;
+            self.last_real_frame_at = None;
             self.stream_retry_failures = 0;
             self.last_poll_at = None;
             self.state.on_stream_closed();
@@ -588,7 +734,7 @@ impl FrameSource for XcapSource {
             let wait = if is_first {
                 Duration::from_secs(2)
             } else {
-                self.frame_budget
+                self_paced_wait_timeout(Instant::now(), self.last_real_frame_at, self.frame_budget)
             };
 
             match self.stream.wait_next(self.last_seq, wait)? {
@@ -596,11 +742,12 @@ impl FrameSource for XcapSource {
                     self.last_seq = seq;
                     self.last_width = frame.width;
                     self.last_height = frame.height;
-                    // ScreenCaptureKit 只在有新画面时回调且已输出 sRGB BGRA，下游无需额外 RGBA 转换。
-                    Ok(RawFrame::new_bgra(
+                    self.last_real_frame_at = Some(Instant::now());
+                    // ScreenCaptureKit 已在硬件侧输出 sRGB 32BGRA IOSurface；零拷贝传递给 VideoToolbox。
+                    Ok(RawFrame::new_mac_pixel_buffer(
                         frame.width,
                         frame.height,
-                        frame.data,
+                        frame.pixel_buffer,
                         self.started.elapsed().as_millis() as u64,
                     ))
                 }
@@ -633,13 +780,18 @@ impl FrameSource for XcapSource {
                 let wait = if !self.state.has_first_frame() {
                     Duration::from_millis(500)
                 } else {
-                    self.frame_budget
+                    self_paced_wait_timeout(
+                        Instant::now(),
+                        self.last_real_frame_at,
+                        self.frame_budget,
+                    )
                 };
 
                 match stream.wait_next(self.last_seq, wait) {
                     Ok(dxgi_windows::DxgiWaitResult::Frame { frame, seq }) => {
                         self.last_seq = seq;
-                        // DXGI 已在 GPU 侧完成缩放与 NV12 打包，直接透传给编码器零拷贝写入。
+                        self.last_real_frame_at = Some(Instant::now());
+                        // DXGI / WGC 已在 GPU 侧完成缩放与 NV12 打包，直接透传给编码器零拷贝写入。
                         return Ok(self.state.on_stream_frame_with_format(
                             frame.width,
                             frame.height,
@@ -649,16 +801,52 @@ impl FrameSource for XcapSource {
                         ));
                     }
                     Ok(dxgi_windows::DxgiWaitResult::Closed) | Err(_) => {
-                        // DXGI 会话因 UAC/锁屏/分辨率切换中断时，回落到单帧抓图/保活占位帧并定期重连 DXGI。
+                        let was_dxgi = stream.is_dxgi();
                         self.stream = None;
                         self.last_seq = 0;
+                        self.last_real_frame_at = None;
                         self.last_stream_retry = Instant::now();
                         self.state.on_stream_closed();
+
+                        // DXGI 在原地重试仍失败（如独占全屏游戏 / MPO 切换）时，不先掉进慢速轮询，
+                        // 而是立刻切入 WGC 60fps GPU 采集并尝试等待首帧。
+                        if was_dxgi {
+                            if let Some(wgc_stream) =
+                                start_windows_stream(&self.info, self.fps, self.max_width, false)
+                            {
+                                self.service_capture.disconnect();
+                                self.stream_retry_failures = 0;
+                                self.last_poll_at = None;
+                                if let Ok(dxgi_windows::DxgiWaitResult::Frame { frame, seq }) =
+                                    wgc_stream.wait_next(0, Duration::from_millis(120))
+                                {
+                                    self.last_seq = seq;
+                                    self.last_real_frame_at = Some(Instant::now());
+                                    self.stream = Some(wgc_stream);
+                                    return Ok(self.state.on_stream_frame_with_format(
+                                        frame.width,
+                                        frame.height,
+                                        frame.data,
+                                        frame.pixel_format,
+                                        self.started.elapsed().as_millis() as u64,
+                                    ));
+                                }
+                                self.stream = Some(wgc_stream);
+                                if self.state.has_first_frame() {
+                                    return Ok(RawFrame::unchanged(
+                                        self.state.last_width().max(self.info.width),
+                                        self.state.last_height().max(self.info.height),
+                                        self.started.elapsed().as_millis() as u64,
+                                    ));
+                                }
+                            }
+                        }
+
                         return self.capture_polling();
                     }
                     Ok(dxgi_windows::DxgiWaitResult::Timeout) => {
                         if !self.state.has_first_frame() {
-                            // 刚连接时若桌面完全静止，DXGI 可能尚未产生脏帧，先用单帧抓图吐出首帧。
+                            // 刚连接时若桌面完全静止，流式采集可能尚未产生脏帧，先用单帧抓图吐出首帧。
                             return self.capture_polling();
                         }
                         return Ok(RawFrame::unchanged(
@@ -692,6 +880,8 @@ impl FrameSource for XcapSource {
                 height,
                 rgba,
                 pixel_format: PixelFormat::Rgba,
+                #[cfg(target_os = "macos")]
+                native_buffer: None,
                 pts_ms: self.started.elapsed().as_millis() as u64,
                 unchanged,
             })
@@ -1066,5 +1256,32 @@ mod tests {
     fn mock_frame_source_is_not_self_paced() {
         let source = MockFrameSource::new(64, 48);
         assert!(!source.is_self_paced());
+    }
+
+    #[test]
+    fn self_paced_wait_covers_144hz_three_vsync_and_anchors_to_last_frame() {
+        let budget_60 = Duration::from_micros(1_000_000 / 60);
+        let t0 = Instant::now();
+
+        // 刚收完真实帧、编码耗 1ms：等待窗口截止在 t0 + 33.33ms，完整覆盖 144Hz 的 3-VSync (20.83ms)
+        let wait_fast = self_paced_wait_timeout(t0 + Duration::from_millis(1), Some(t0), budget_60);
+        assert!(
+            wait_fast + Duration::from_millis(1) > Duration::from_micros(20_834),
+            "活跃态等待必须覆盖 144Hz 3-VSync 间隔，实际 wait={wait_fast:?}"
+        );
+
+        // 编码抖动耗 8ms：截止时刻仍锚定在 t0 + 33.33ms，不会相对叠加成 8 + 33.33ms
+        let wait_jitter =
+            self_paced_wait_timeout(t0 + Duration::from_millis(8), Some(t0), budget_60);
+        assert_eq!(
+            wait_jitter + Duration::from_millis(8),
+            budget_60 * 2,
+            "等待截止应锚定上一真实帧而非相对叠加编码耗时"
+        );
+
+        // 屏幕静止超过 120ms：回落到 frame_budget，保持控制指令灵敏
+        let wait_idle =
+            self_paced_wait_timeout(t0 + Duration::from_millis(150), Some(t0), budget_60);
+        assert_eq!(wait_idle, budget_60);
     }
 }

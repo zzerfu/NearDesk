@@ -79,6 +79,7 @@ export interface WireStats {
   kbps: number;
   frames: number;
   dropped: number;
+  max_frame_gap_ms?: number;
 }
 
 export interface FrameInfo {
@@ -404,6 +405,7 @@ export class StreamClient {
           kbps: Number(message.kbps ?? 0),
           frames: Number(message.frames ?? 0),
           dropped: Number(message.dropped ?? 0),
+          max_frame_gap_ms: Number(message.max_frame_gap_ms ?? 0),
         });
         break;
       }

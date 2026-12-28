@@ -2,13 +2,14 @@
  * 文件与文件夹双向传输引擎（前端发送队列 + 拖拽目录递归收集）。
  *
  * - 支持单文件、多文件、嵌套文件夹与空文件夹；
- * - 固定 256 KiB 分片顺序发送，结合接收端 FileAck 与 WebSocket bufferedAmount 施压；
+ * - 采用 64 KiB 较细粒度分片顺序发送，结合接收端 FileAck 与 WebSocket bufferedAmount 施压，
+ *   防止大块文件写入在共享 TCP 连接上阻塞实时画面与键鼠信令；
  * - 主控端使用奇数 transfer_id (1, 3, 5…)，被控端使用偶数 transfer_id (2, 4, 6…)，双向互不冲突。
  */
 
-export const FILE_CHUNK_SIZE = 256 * 1024;
-const MAX_UNACKED_BYTES = 4 * 1024 * 1024;
-const MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
+export const FILE_CHUNK_SIZE = 64 * 1024;
+const MAX_UNACKED_BYTES = 1 * 1024 * 1024;
+const MAX_WS_BUFFERED_BYTES = 1 * 1024 * 1024;
 
 export interface TransferEntry {
   path: string;
