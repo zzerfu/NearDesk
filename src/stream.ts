@@ -24,6 +24,8 @@ const FORMAT_JPEG = 1;
 const FORMAT_H264 = 2;
 const AUDIO_FORMAT_PCM_S16LE = 1;
 const HANDSHAKE_TIMEOUT_MS = 6000;
+/** 收到对端 Challenge 并发出 Hello 后，等待被控端完成密码校验、采集源与硬件编码器冷探测的上限。 */
+const WELCOME_TIMEOUT_MS = 15_000;
 const PING_INTERVAL_MS = 3000;
 const CLIENT_IDLE_TIMEOUT_MS = 10_000;
 const RECONNECT_DELAYS_MS = [500, 1500, 3000];
@@ -105,6 +107,7 @@ export interface IncomingFileChunk {
 }
 
 export interface StreamHandlers {
+  onStatus?: (message: string) => void;
   onWelcome?: (info: WelcomeInfo) => void;
   onFrame?: (frame: FrameInfo) => void;
   onAudio?: (frame: AudioFrameInfo) => void;
@@ -129,6 +132,17 @@ const REJECT_TEXT: Record<string, string> = {
 
 function rejectText(reason: string): string {
   return REJECT_TEXT[reason] ?? `对方拒绝了连接（${reason}）`;
+}
+
+/** 协议层明确拒绝连接（如密码错误、正被占用等）；上层不应将其当作网络不可达继续切备用 IP。 */
+export class StreamRejectError extends Error {
+  readonly reason: string;
+
+  constructor(reason: string, message: string) {
+    super(message);
+    this.name = "StreamRejectError";
+    this.reason = reason;
+  }
 }
 
 export class StreamClient {
@@ -190,10 +204,7 @@ export class StreamClient {
     this.socket = socket;
     this.lastActivityAt = Date.now();
 
-    this.handshakeTimer = window.setTimeout(() => {
-      if (this.socket !== socket) return;
-      this.handleTransportDrop("连接超时，对方没有响应握手", this.hasEstablished);
-    }, HANDSHAKE_TIMEOUT_MS);
+    this.armHandshakeTimer(socket, HANDSHAKE_TIMEOUT_MS, "连接超时，对方没有响应握手");
 
     socket.onopen = () => {
       if (this.socket !== socket) return;
@@ -320,6 +331,16 @@ export class StreamClient {
     this.socket.send(JSON.stringify(payload));
   }
 
+  private armHandshakeTimer(socket: WebSocket, timeoutMs: number, message: string): void {
+    if (this.handshakeTimer !== null) {
+      window.clearTimeout(this.handshakeTimer);
+    }
+    this.handshakeTimer = window.setTimeout(() => {
+      if (this.socket !== socket) return;
+      this.handleTransportDrop(message, this.hasEstablished);
+    }, timeoutMs);
+  }
+
   private handleText(raw: string): void {
     let message: Record<string, unknown>;
     try {
@@ -334,16 +355,32 @@ export class StreamClient {
         const params = this.savedParams;
         const socket = this.socket;
         if (!params || !socket || socket.readyState !== WebSocket.OPEN) return;
-        socket.send(
-          JSON.stringify({
-            t: "hello",
-            version: PROTOCOL_VERSION,
-            client: params.clientName,
-            proof: authProof(params.token, nonce),
-            codecs: params.codecs,
-            audio: true,
-          }),
-        );
+        try {
+          const proof = authProof(params.token, nonce);
+          socket.send(
+            JSON.stringify({
+              t: "hello",
+              version: PROTOCOL_VERSION,
+              client: params.clientName,
+              proof,
+              codecs: params.codecs,
+              audio: true,
+            }),
+          );
+          this.handlers.onStatus?.("正在验证并初始化画面…");
+          // TCP 与 WebSocket 已连通且已发出 Hello；延长等待 Welcome 的超时窗口，
+          // 避免被控端首次冷探测硬件编码器 / 初始化采集源超过 6 秒被误判连接超时。
+          this.armHandshakeTimer(
+            socket,
+            WELCOME_TIMEOUT_MS,
+            "连接超时，对方正在初始化画面但未及时响应",
+          );
+        } catch (error) {
+          this.handleTransportDrop(
+            `握手鉴权失败：${error instanceof Error ? error.message : String(error)}`,
+            false,
+          );
+        }
         break;
       }
       case "welcome": {
@@ -395,7 +432,7 @@ export class StreamClient {
         const text = rejectText(reason);
         // 已连接后的自动重连阶段若撞上 busy（旧半开连接尚未释放），允许继续按退避重试。
         const retryable = this.hasEstablished && !NON_RETRYABLE_REJECTS.has(reason);
-        this.handleTransportDrop(text, retryable);
+        this.handleTransportDrop(text, retryable, new StreamRejectError(reason, text));
         break;
       }
       case "stats": {
@@ -572,7 +609,7 @@ export class StreamClient {
     }
   }
 
-  private handleTransportDrop(reason: string, allowReconnect: boolean): void {
+  private handleTransportDrop(reason: string, allowReconnect: boolean, explicitError?: Error): void {
     if (this.closed) return;
 
     // 首次建连阶段失败直接 reject，交由上层切换备用 IP 或弹窗提示。
@@ -581,7 +618,7 @@ export class StreamClient {
       this.pendingConnect = null;
       this.closed = true;
       this.cleanupTransport();
-      pending.reject(new Error(reason));
+      pending.reject(explicitError ?? new Error(reason));
       return;
     }
 

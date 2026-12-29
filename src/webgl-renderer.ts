@@ -31,25 +31,33 @@ in vec2 vUv;
 out vec4 fragColor;
 
 void main() {
+  vec2 texSize = max(vec2(textureSize(uTex, 0)), vec2(1.0));
+  vec2 sampleSrc = min(uSrcSize, texSize);
   if (uExactOneToOne != 0) {
     ivec2 coord = clamp(
-      ivec2(floor(vUv * uSrcSize)),
+      ivec2(floor(vUv * sampleSrc)),
       ivec2(0),
-      ivec2(uSrcSize) - ivec2(1)
+      max(ivec2(sampleSrc) - ivec2(1), ivec2(0))
     );
     fragColor = vec4(texelFetch(uTex, coord, 0).rgb, 1.0);
     return;
   }
 
-  vec3 center = texture(uTex, vUv).rgb;
+  // 若移动端硬解驱动将带宏块对齐填充的 codedWidth/codedHeight 整张上传到纹理，
+  // 按 visibleRect/displayWidth 裁剪采样范围，避免右侧/底部填充拉伸画面导致坐标线性漂移。
+  vec2 uvScale = sampleSrc / texSize;
+  vec2 minUv = vec2(0.5) / texSize;
+  vec2 maxUv = max((sampleSrc - vec2(0.5)) / texSize, minUv);
+  vec2 uv = clamp(vUv * uvScale, minUv, maxUv);
+  vec3 center = texture(uTex, uv).rgb;
   float enlargement = max(uDstSize.x / max(uSrcSize.x, 1.0), uDstSize.y / max(uSrcSize.y, 1.0));
   float detailStrength = 0.18 * clamp((enlargement - 1.0) * 4.0, 0.0, 1.0);
   if (detailStrength > 0.001) {
-    vec2 texel = 1.0 / max(uSrcSize, vec2(1.0));
-    vec3 n = texture(uTex, vUv + vec2(0.0, -texel.y)).rgb;
-    vec3 s = texture(uTex, vUv + vec2(0.0,  texel.y)).rgb;
-    vec3 w = texture(uTex, vUv + vec2(-texel.x, 0.0)).rgb;
-    vec3 e = texture(uTex, vUv + vec2( texel.x, 0.0)).rgb;
+    vec2 texel = 1.0 / texSize;
+    vec3 n = texture(uTex, clamp(uv + vec2(0.0, -texel.y), minUv, maxUv)).rgb;
+    vec3 s = texture(uTex, clamp(uv + vec2(0.0,  texel.y), minUv, maxUv)).rgb;
+    vec3 w = texture(uTex, clamp(uv + vec2(-texel.x, 0.0), minUv, maxUv)).rgb;
+    vec3 e = texture(uTex, clamp(uv + vec2( texel.x, 0.0), minUv, maxUv)).rgb;
 
     const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
     float yc = dot(center, LUMA);
@@ -100,18 +108,25 @@ float lanczos2(float x) {
 
 void main() {
   bool horizontal = uAxis.x > 0.5;
-  float srcAxisLen = horizontal ? uSrcSize.x : uSrcSize.y;
-  float otherAxisLen = horizontal ? uSrcSize.y : uSrcSize.x;
+  ivec2 texDim = textureSize(uTex, 0);
+  float srcAxisLen = min(
+    horizontal ? uSrcSize.x : uSrcSize.y,
+    float(horizontal ? texDim.x : texDim.y)
+  );
+  float otherAxisLen = min(
+    horizontal ? uSrcSize.y : uSrcSize.x,
+    float(horizontal ? texDim.y : texDim.x)
+  );
   float srcCenter = (horizontal ? vUv.x : vUv.y) * srcAxisLen - 0.5;
   int otherIdx = clamp(
     int(floor((horizontal ? vUv.y : vUv.x) * otherAxisLen)),
     0,
-    int(otherAxisLen) - 1
+    max(int(otherAxisLen) - 1, 0)
   );
   int baseIdx = int(floor(srcCenter));
   float scale = max(uRatio, 1.0);
   int halfWindow = clamp(int(ceil(2.0 * scale)), 2, 12);
-  int maxIdx = int(srcAxisLen) - 1;
+  int maxIdx = max(int(srcAxisLen) - 1, 0);
 
   vec3 accum = vec3(0.0);
   float weightSum = 0.0;
@@ -353,59 +368,69 @@ export class WebGlVideoRenderer {
     }
 
     const gl = this.gl;
+    const dbW = gl.drawingBufferWidth;
+    const dbH = gl.drawingBufferHeight;
+    if (dbW <= 0 || dbH <= 0 || backingW <= 0 || backingH <= 0) {
+      return false;
+    }
+    const vpDx = dbW === backingW ? dx : Math.round((dx * dbW) / backingW);
+    const vpDy = dbH === backingH ? dy : Math.round((dy * dbH) / backingH);
+    const vpDw = dbW === backingW ? dw : Math.max(1, Math.round((dw * dbW) / backingW));
+    const vpDh = dbH === backingH ? dh : Math.max(1, Math.round((dh * dbH) / backingH));
+
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(this.vao);
-    const glY = Math.max(0, backingH - dy - dh);
-    const needLetterboxClear = dx > 0 || dy > 0 || dw < backingW || dh < backingH;
+    const glY = Math.max(0, dbH - vpDy - vpDh);
+    const needLetterboxClear = vpDx > 0 || vpDy > 0 || vpDw < dbW || vpDh < dbH;
 
     // 缩小显示（任一轴明显缩小）：两遍可分离 Lanczos-2 下采样，杜绝小字双线性糊边。
-    const shouldDownscale = dw < srcW && dh < srcH;
-    if (shouldDownscale && this.ensureIntermediateFbo(dw, srcH)) {
+    const shouldDownscale = vpDw < srcW && vpDh < srcH;
+    if (shouldDownscale && this.ensureIntermediateFbo(vpDw, srcH)) {
       const lp = this.lanczosProg;
       gl.useProgram(lp.program);
       gl.uniform1i(lp.uTex, 0);
 
-      // Pass 1: 水平 Lanczos-2 (srcW x srcH -> dw x srcH)，保持 top-down 纹理方向
+      // Pass 1: 水平 Lanczos-2 (srcW x srcH -> vpDw x srcH)，保持 top-down 纹理方向
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
-      gl.viewport(0, 0, dw, srcH);
+      gl.viewport(0, 0, vpDw, srcH);
       gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
       gl.uniform1f(lp.uFlipY, 0.0);
       gl.uniform2f(lp.uSrcSize, srcW, srcH);
       gl.uniform2f(lp.uAxis, 1.0, 0.0);
-      gl.uniform1f(lp.uRatio, srcW / dw);
+      gl.uniform1f(lp.uRatio, srcW / vpDw);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-      // Pass 2: 垂直 Lanczos-2 (dw x srcH -> dw x dh)，翻转写入主帧缓冲呈现
+      // Pass 2: 垂直 Lanczos-2 (vpDw x srcH -> vpDw x vpDh)，翻转写入主帧缓冲呈现
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       if (needLetterboxClear) {
-        gl.viewport(0, 0, backingW, backingH);
+        gl.viewport(0, 0, dbW, dbH);
         gl.clear(gl.COLOR_BUFFER_BIT);
       }
-      gl.viewport(dx, glY, dw, dh);
+      gl.viewport(vpDx, glY, vpDw, vpDh);
       gl.bindTexture(gl.TEXTURE_2D, this.fboTex);
       gl.uniform1f(lp.uFlipY, 1.0);
-      gl.uniform2f(lp.uSrcSize, dw, srcH);
+      gl.uniform2f(lp.uSrcSize, vpDw, srcH);
       gl.uniform2f(lp.uAxis, 0.0, 1.0);
-      gl.uniform1f(lp.uRatio, srcH / dh);
+      gl.uniform1f(lp.uRatio, srcH / vpDh);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       return true;
     }
 
     // 1:1 精确直出或放大（仅做亮度边缘增强，无色度彩边）
     const pp = this.presentProg;
-    const exactOneToOne = dw === srcW && dh === srcH;
+    const exactOneToOne = vpDw === srcW && vpDh === srcH;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     if (needLetterboxClear) {
-      gl.viewport(0, 0, backingW, backingH);
+      gl.viewport(0, 0, dbW, dbH);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
-    gl.viewport(dx, glY, dw, dh);
+    gl.viewport(vpDx, glY, vpDw, vpDh);
     gl.useProgram(pp.program);
     gl.bindTexture(gl.TEXTURE_2D, this.srcTex);
     gl.uniform1i(pp.uTex, 0);
     gl.uniform1f(pp.uFlipY, 1.0);
     gl.uniform2f(pp.uSrcSize, srcW, srcH);
-    gl.uniform2f(pp.uDstSize, dw, dh);
+    gl.uniform2f(pp.uDstSize, vpDw, vpDh);
     gl.uniform1i(pp.uExactOneToOne, exactOneToOne ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     return true;
@@ -435,10 +460,25 @@ export class WebGlVideoRenderer {
       return false;
     }
 
-    this.lastSrcW = srcW;
-    this.lastSrcH = srcH;
+    const sampleSrcW =
+      typeof VideoFrame !== "undefined" &&
+      source instanceof VideoFrame &&
+      source.visibleRect &&
+      source.visibleRect.width > 0
+        ? source.visibleRect.width
+        : srcW;
+    const sampleSrcH =
+      typeof VideoFrame !== "undefined" &&
+      source instanceof VideoFrame &&
+      source.visibleRect &&
+      source.visibleRect.height > 0
+        ? source.visibleRect.height
+        : srcH;
+
+    this.lastSrcW = sampleSrcW;
+    this.lastSrcH = sampleSrcH;
     this.hasFrame = true;
-    return this.drawCurrentTexture(srcW, srcH, backingW, backingH, dx, dy, dw, dh);
+    return this.drawCurrentTexture(sampleSrcW, sampleSrcH, backingW, backingH, dx, dy, dw, dh);
   }
 
   /** 窗口缩放 / 切换全屏时零延迟重绘 GPU 内缓存的上一帧，避免等待新关键帧期间画布被拉伸。 */

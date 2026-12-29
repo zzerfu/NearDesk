@@ -2955,8 +2955,8 @@ html.platform-android [data-desktop-only] {
   left: 0;
   width: 24px;
   height: 24px;
-  margin-left: -4px;
-  margin-top: -3px;
+  margin-left: -5px;
+  margin-top: -3.5px;
   pointer-events: none;
   z-index: 4;
   will-change: transform;

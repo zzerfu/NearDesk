@@ -272,7 +272,8 @@ impl Engine {
             .map(PathBuf::from)
             .unwrap_or_else(default_download_dir);
 
-        let token_required = !config.token.is_empty();
+        let token = config.token.trim().to_string();
+        let token_required = !token.is_empty();
         let displays = tokio::task::spawn_blocking(capture::list_displays)
             .await
             .ok()
@@ -300,7 +301,7 @@ impl Engine {
                 codec: config.codec,
             }
             .sanitized(),
-            token: config.token.clone(),
+            token,
             swap_cmd_ctrl: config.swap_cmd_ctrl,
             allow_input: config.allow_input,
             enable_audio: config.enable_audio,

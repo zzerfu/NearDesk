@@ -30,7 +30,11 @@ export function sha256(data: Uint8Array): Uint8Array {
   padded.set(data);
   padded[data.length] = 0x80;
   const view = new DataView(padded.buffer);
-  view.setBigUint64(paddedLength - 8, BigInt(data.length) * 8n, false);
+  const bitLen = data.length * 8;
+  const bitLenHigh = Math.floor(bitLen / 0x100000000);
+  const bitLenLow = bitLen >>> 0;
+  view.setUint32(paddedLength - 8, bitLenHigh, false);
+  view.setUint32(paddedLength - 4, bitLenLow, false);
 
   const w = new Uint32Array(64);
   for (let offset = 0; offset < paddedLength; offset += 64) {

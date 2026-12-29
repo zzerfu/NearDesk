@@ -50,7 +50,11 @@ import { WebGlVideoRenderer } from "./webgl-renderer";
 import { createMobileSelectController, type MobileSelectController } from "./mobile-select";
 import { createPermissionsPanel, type PermissionsPanelController } from "./permissions-panel";
 import { createSettingsPanel, type SettingsPanelController } from "./settings-panel";
-import { createTouchInputController, type TouchInputController } from "./touch-input";
+import {
+  createTouchInputController,
+  resolveRenderedVideoRect,
+  type TouchInputController,
+} from "./touch-input";
 import { createTransfersPanel, type TransfersPanelController } from "./transfers-panel";
 import { bindReliableWindowDrag } from "./window-drag";
 import {
@@ -62,7 +66,7 @@ import {
   parseAddress,
   resolveQualityPreset,
 } from "./format";
-import { StreamClient, type WelcomeInfo } from "./stream";
+import { StreamClient, StreamRejectError, type WelcomeInfo } from "./stream";
 import {
   type TransferBatchItem,
   type TransferEntry,
@@ -522,6 +526,10 @@ function renderHost(): void {
   transfersPanel?.render();
 }
 
+function peerCardKey(peer: PeerView): string {
+  return `${peer.address}:${peer.port}:${peer.name}`;
+}
+
 function renderPeers(): void {
   dom.peerList.replaceChildren();
   const onlineCount = peers.filter((p) => p.serving).length;
@@ -542,6 +550,7 @@ function renderPeers(): void {
   for (const peer of peers) {
     const card = document.createElement("div");
     card.className = "peer";
+    card.dataset.peerKey = peerCardKey(peer);
 
     const info = document.createElement("div");
     info.className = "peer-info";
@@ -569,7 +578,7 @@ function renderPeers(): void {
         showTokenPrompt(card, peer);
         return;
       }
-      void connectTo(connectionAddresses(peer), peer.port, "", peer.name);
+      void connectTo(connectionAddresses(peer), peer.port, "", peer.name, peer);
     });
 
     card.append(info, action);
@@ -579,7 +588,12 @@ function renderPeers(): void {
 
 /** 需要密码时在卡片内就地展开输入框，避免依赖 WebView 不支持的原生 prompt。 */
 function showTokenPrompt(card: HTMLElement, peer: PeerView): void {
-  if (card.querySelector(".peer-token")) return;
+  const existing = card.querySelector<HTMLInputElement>(".peer-token input");
+  if (existing) {
+    existing.focus();
+    existing.select();
+    return;
+  }
   const row = document.createElement("div");
   row.className = "peer-token";
 
@@ -593,12 +607,25 @@ function showTokenPrompt(card: HTMLElement, peer: PeerView): void {
   confirm.type = "button";
   confirm.textContent = "确认";
 
+  let submitting = false;
   const submit = (): void => {
-    void connectTo(connectionAddresses(peer), peer.port, input.value, peer.name);
+    if (submitting) return;
+    const trimmed = input.value.trim();
+    if (!trimmed) {
+      toast("请输入连接密码", "error");
+      input.focus();
+      return;
+    }
+    submitting = true;
+    confirm.disabled = true;
+    void connectTo(connectionAddresses(peer), peer.port, trimmed, peer.name, peer).finally(() => {
+      submitting = false;
+      confirm.disabled = false;
+    });
   };
   confirm.addEventListener("click", submit);
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") submit();
+    if (event.key === "Enter" && !event.isComposing) submit();
   });
 
   row.append(input, confirm);
@@ -954,6 +981,16 @@ function switchWorkspaceView(next: WorkspaceView, animate = true): void {
       window.setTimeout(() => {
         viewCleanupTimers.delete(next);
         clearViewAnimationClasses(nextEl);
+        if (next === "viewer" && activeWorkspaceView === "viewer") {
+          const size = readCanvasCssSize();
+          if (size.width > 0 && size.height > 0) {
+            canvasRectW = size.width;
+            canvasRectH = size.height;
+          }
+          canvasLayout.dirty = true;
+          redrawLastFrameIfReady();
+          touchInput?.syncCursorVisual();
+        }
       }, VIEW_ANIMATION_MS),
     );
   }
@@ -969,10 +1006,10 @@ function switchWorkspaceView(next: WorkspaceView, animate = true): void {
   } else if (next === "permissions") {
     permissionsPanel?.onEnter();
   } else if (next === "viewer") {
-    const rect = dom.canvas.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      canvasRectW = rect.width;
-      canvasRectH = rect.height;
+    const size = readCanvasCssSize();
+    if (size.width > 0 && size.height > 0) {
+      canvasRectW = size.width;
+      canvasRectH = size.height;
     }
     canvasLayout.dirty = true;
     stream?.requestKeyframe();
@@ -1091,9 +1128,9 @@ function enterViewer(peerName: string): void {
   hostAudioMuted = false;
   audioRoute = "both";
   userOverrodeAudioRoute = false;
-  const rect = dom.canvas.getBoundingClientRect();
-  canvasRectW = rect.width;
-  canvasRectH = rect.height;
+  const size = readCanvasCssSize();
+  canvasRectW = size.width;
+  canvasRectH = size.height;
   canvasLayout.dirty = true;
   remoteKeysDown.clear();
   renderAudioControls();
@@ -1223,6 +1260,14 @@ function leaveViewer(): void {
   hideOverlay();
   canvasLayout.srcW = 0;
   canvasLayout.srcH = 0;
+  canvasLayout.backingW = 0;
+  canvasLayout.backingH = 0;
+  canvasLayout.dx = 0;
+  canvasLayout.dy = 0;
+  canvasLayout.dw = 0;
+  canvasLayout.dh = 0;
+  canvasLayout.cssLeft = 0;
+  canvasLayout.cssTop = 0;
   canvasLayout.cssWidth = 0;
   canvasLayout.cssHeight = 0;
   canvasLayout.dirty = true;
@@ -1247,7 +1292,14 @@ function connectionAddresses(peer: PeerView): string[] {
   return Array.from(new Set(candidates));
 }
 
-async function connectTo(addresses: string[], port: number, token: string, name: string): Promise<void> {
+async function connectTo(
+  addresses: string[],
+  port: number,
+  token: string,
+  name: string,
+  sourcePeer?: PeerView,
+): Promise<void> {
+  const normalizedToken = token.trim();
   const address = addresses[0];
   if (!address) {
     toast("设备没有可用地址", "error");
@@ -1290,6 +1342,10 @@ async function connectTo(addresses: string[], port: number, token: string, name:
   };
 
   const client = new StreamClient({
+    onStatus: (statusText) => {
+      if (stream !== client) return;
+      showOverlay(`${statusText}（${address}:${port}）`);
+    },
     onWelcome: (info: WelcomeInfo) => {
       hideOverlay();
       dom.hudPeer.textContent = info.host;
@@ -1566,15 +1622,49 @@ async function connectTo(addresses: string[], port: number, token: string, name:
     const clientLabel = isAndroidMode
       ? `NearDesk Android · ${nativeAndroidName || appInfo?.hostname || "Android"}`
       : `NearDesk Viewer · ${appInfo?.hostname ?? ""}`;
-    await client.connect(`ws://${address}:${port}`, token, clientLabel);
+    await client.connect(`ws://${address}:${port}`, normalizedToken, clientLabel);
     toast(`已连接到 ${name}`);
   } catch (error) {
-    if (stream === client) {
+    const isCurrent = stream === client;
+    if (isCurrent) {
       stream = null;
     }
-    client.disconnect("尝试备用地址");
+    client.disconnect("连接失败");
+    if (!isCurrent) {
+      return;
+    }
+    // 协议层已明确拒绝（如密码错误、正被占用、尝试次数过多）说明已连通真实被控端，
+    // 绝不继续尝试其它备用/虚拟网卡 IP，避免把「密码错误」掩盖成不可达网卡的「连接超时」。
+    if (error instanceof StreamRejectError) {
+      leaveViewer();
+      if (error.reason === "bad_token" && sourcePeer) {
+        sourcePeer.requires_token = true;
+        renderPeers();
+        const key = peerCardKey(sourcePeer);
+        const card = Array.from(dom.peerList.querySelectorAll<HTMLElement>(".peer")).find(
+          (node) => node.dataset.peerKey === key,
+        );
+        if (card) {
+          showTokenPrompt(card, sourcePeer);
+        }
+        if (normalizedToken) {
+          toast(error.message, "error");
+        }
+        return;
+      }
+      if (error.reason === "bad_token" && !sourcePeer) {
+        dom.inputToken.focus();
+        dom.inputToken.select();
+        if (normalizedToken) {
+          toast(error.message, "error");
+        }
+        return;
+      }
+      toast(error.message, "error");
+      return;
+    }
     if (fallbackAddresses.length > 0) {
-      await connectTo(fallbackAddresses, port, token, name);
+      await connectTo(fallbackAddresses, port, normalizedToken, name, sourcePeer);
       return;
     }
     leaveViewer();
@@ -1611,13 +1701,24 @@ function queueDrawFrame(source: ImageBitmap | VideoFrame, width: number, height:
   }
 }
 
+function isViewerTransitionAnimating(): boolean {
+  return (
+    dom.viewer.classList.contains("anim-in-forward") ||
+    dom.viewer.classList.contains("anim-in-back") ||
+    dom.viewer.classList.contains("anim-out-forward") ||
+    dom.viewer.classList.contains("anim-out-back")
+  );
+}
+
 function readCanvasCssSize(entries?: ResizeObserverEntry[]): { width: number; height: number } {
   if (entries && entries.length > 0) {
     const rect = entries[0].contentRect;
     return { width: rect.width, height: rect.height };
   }
   const zoom = touchInput?.getZoom() ?? 1;
-  if (zoom <= 1.001) {
+  // 入场/退场过渡动画会临时施加 scale(0.992) 变换，期间 getBoundingClientRect() 会偏小，
+  // 必须回退到不受 CSS transform 影响的 clientWidth/clientHeight。
+  if (zoom <= 1.001 && !isViewerTransitionAnimating()) {
     const rect = dom.canvas.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
       return { width: rect.width, height: rect.height };
@@ -1636,6 +1737,18 @@ function syncCanvasBackingAndLayout(
     const size = readCanvasCssSize();
     canvasRectW = size.width;
     canvasRectH = size.height;
+  } else if (!isViewerTransitionAnimating()) {
+    const clientW = canvas.clientWidth;
+    const clientH = canvas.clientHeight;
+    if (
+      clientW > 0 &&
+      clientH > 0 &&
+      (Math.abs(canvasRectW - clientW) > 1.5 || Math.abs(canvasRectH - clientH) > 1.5)
+    ) {
+      const size = readCanvasCssSize();
+      canvasRectW = size.width;
+      canvasRectH = size.height;
+    }
   }
   if (canvasRectW <= 0 || canvasRectH <= 0) return null;
 
@@ -1801,15 +1914,11 @@ function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: numb
 
 /** 画面按等比居中的物理像素区域绘制在 canvas 内，这里把鼠标坐标还原成相对画面的比例。 */
 function toRatio(event: MouseEvent): { x: number; y: number } | null {
-  const canvas = dom.canvas;
-  if (canvasLayout.cssWidth <= 0 || canvasLayout.cssHeight <= 0) return null;
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width <= 0 || rect.height <= 0) return null;
-  const left = rect.left + canvasLayout.cssLeft;
-  const top = rect.top + canvasLayout.cssTop;
+  const videoRect = resolveRenderedVideoRect(dom.canvas, canvasLayout);
+  if (!videoRect || videoRect.width <= 0 || videoRect.height <= 0) return null;
   return {
-    x: Math.min(1, Math.max(0, (event.clientX - left) / canvasLayout.cssWidth)),
-    y: Math.min(1, Math.max(0, (event.clientY - top) / canvasLayout.cssHeight)),
+    x: Math.min(1, Math.max(0, (event.clientX - videoRect.left) / videoRect.width)),
+    y: Math.min(1, Math.max(0, (event.clientY - videoRect.top) / videoRect.height)),
   };
 }
 
@@ -3228,6 +3337,7 @@ async function bootstrap(): Promise<void> {
     canvasRectH = size.height;
     canvasLayout.dirty = true;
     redrawLastFrameIfReady();
+    touchInput?.syncCursorVisual();
     if (!stream || !isViewerActive()) return;
     if (resizeKeyframeTimer !== null) {
       window.clearTimeout(resizeKeyframeTimer);
@@ -3244,6 +3354,8 @@ async function bootstrap(): Promise<void> {
     canvasObserver.observe(dom.canvas);
   }
   window.addEventListener("resize", () => markCanvasDirty());
+  window.visualViewport?.addEventListener("resize", () => markCanvasDirty());
+  window.addEventListener("orientationchange", () => markCanvasDirty());
   dom.btnWindowFullscreen.addEventListener("click", () => void toggleWindowFullscreen());
   dom.btnFullscreen.addEventListener("click", () => void toggleFullscreen());
   document.addEventListener("fullscreenchange", () => {

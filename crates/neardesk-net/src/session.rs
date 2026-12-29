@@ -371,9 +371,23 @@ impl HostServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 通知服务退出；已建立的会话会随连接关闭而结束。
+    /// 通知服务退出；已建立的会话会立刻被取消并随连接关闭而结束。
     pub fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        let handle = {
+            let guard = self
+                .active_session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .map(|h| (h.cancel.clone(), h.cancel_reason.clone()))
+        };
+        if let Some((cancel, cancel_reason)) = handle {
+            *cancel_reason.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some("被控端已停止服务".to_string());
+            cancel.notify_waiters();
+        }
     }
 
     pub fn is_stopped(&self) -> bool {

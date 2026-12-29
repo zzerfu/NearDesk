@@ -12,10 +12,59 @@ import type { TouchControlMode } from "./api";
 import type { StreamClient } from "./stream";
 
 export interface CanvasLayoutMetrics {
+  backingW: number;
+  backingH: number;
+  dx: number;
+  dy: number;
+  dw: number;
+  dh: number;
   cssLeft: number;
   cssTop: number;
   cssWidth: number;
   cssHeight: number;
+}
+
+export interface RenderedVideoRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * 计算远端画面在视口（client 坐标系）中的真实绘制矩形。
+ *
+ * 画布使用 `width: 100%; height: 100%; object-fit: contain`，并且可能带有缩放平移变换。
+ * 直接把后备缓冲区内的 `(dx, dy, dw, dh)` 按 `object-fit: contain` 等比投影到实时
+ * `canvas.getBoundingClientRect()` 上，避免入场缩放动画、沉浸式状态栏切换、屏幕旋转或
+ * 非整数 DPR 期间缓存的 `cssLeft/cssWidth` 与实际渲染区域产生线性偏移。
+ */
+export function resolveRenderedVideoRect(
+  canvas: HTMLCanvasElement,
+  layout: CanvasLayoutMetrics,
+): RenderedVideoRect | null {
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return null;
+
+  if (layout.backingW > 0 && layout.backingH > 0 && layout.dw > 0 && layout.dh > 0) {
+    const fitScale = Math.min(rect.width / layout.backingW, rect.height / layout.backingH);
+    const padX = (rect.width - layout.backingW * fitScale) * 0.5;
+    const padY = (rect.height - layout.backingH * fitScale) * 0.5;
+    return {
+      left: rect.left + padX + layout.dx * fitScale,
+      top: rect.top + padY + layout.dy * fitScale,
+      width: layout.dw * fitScale,
+      height: layout.dh * fitScale,
+    };
+  }
+
+  if (layout.cssWidth <= 0 || layout.cssHeight <= 0) return null;
+  return {
+    left: rect.left + layout.cssLeft,
+    top: rect.top + layout.cssTop,
+    width: layout.cssWidth,
+    height: layout.cssHeight,
+  };
 }
 
 export interface TouchInputOptions {
@@ -165,34 +214,35 @@ export function createTouchInputController(options: TouchInputOptions): TouchInp
     stream.sendInput({ kind: "mouse_button", button, down: false });
   }
 
-  /** 将屏幕触控点映射到远端画面归一化比例（自动计入画布缩放和平移）。 */
+  /** 将屏幕触控点映射到远端画面归一化比例（自动计入画布缩放、平移与 object-fit 居中）。 */
   function clientPointToRatio(clientX: number, clientY: number): { x: number; y: number } | null {
-    const layout = options.getCanvasLayout();
-    if (layout.cssWidth <= 0 || layout.cssHeight <= 0) return null;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const imgLeft = rect.left + layout.cssLeft * zoomScale;
-    const imgTop = rect.top + layout.cssTop * zoomScale;
-    const imgWidth = layout.cssWidth * zoomScale;
-    const imgHeight = layout.cssHeight * zoomScale;
+    const videoRect = resolveRenderedVideoRect(canvas, options.getCanvasLayout());
+    if (!videoRect || videoRect.width <= 0 || videoRect.height <= 0) return null;
     return {
-      x: clamp((clientX - imgLeft) / imgWidth, 0, 1),
-      y: clamp((clientY - imgTop) / imgHeight, 0, 1),
+      x: clamp((clientX - videoRect.left) / videoRect.width, 0, 1),
+      y: clamp((clientY - videoRect.top) / videoRect.height, 0, 1),
     };
   }
 
   /** 将远端比例坐标转为相对 stage 容器的 CSS 坐标（用于虚拟光标和点击波纹）。 */
   function ratioToStagePoint(rx: number, ry: number): { x: number; y: number } | null {
-    const layout = options.getCanvasLayout();
-    if (layout.cssWidth <= 0 || layout.cssHeight <= 0) return null;
-    const rect = canvas.getBoundingClientRect();
+    const videoRect = resolveRenderedVideoRect(canvas, options.getCanvasLayout());
+    if (!videoRect || videoRect.width <= 0 || videoRect.height <= 0) return null;
     const stageRect = stage.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const imgLeft = rect.left - stageRect.left + layout.cssLeft * zoomScale;
-    const imgTop = rect.top - stageRect.top + layout.cssTop * zoomScale;
+    const stageClientW = stage.clientWidth;
+    const stageClientH = stage.clientHeight;
+    // 若 stage 自身正处于入场/退场 scale 动画中，将视口偏移还原到 stage 本地坐标系。
+    const stageScaleX =
+      stageClientW > 0 && Math.abs(stageRect.width - stageClientW) > 2
+        ? stageRect.width / stageClientW
+        : 1;
+    const stageScaleY =
+      stageClientH > 0 && Math.abs(stageRect.height - stageClientH) > 2
+        ? stageRect.height / stageClientH
+        : 1;
     return {
-      x: imgLeft + rx * layout.cssWidth * zoomScale,
-      y: imgTop + ry * layout.cssHeight * zoomScale,
+      x: (videoRect.left - stageRect.left + rx * videoRect.width) / stageScaleX,
+      y: (videoRect.top - stageRect.top + ry * videoRect.height) / stageScaleY,
     };
   }
 
@@ -401,8 +451,9 @@ export function createTouchInputController(options: TouchInputOptions): TouchInp
             setLeftButton(true);
           }
           const layout = options.getCanvasLayout();
-          const baseW = Math.max(240, layout.cssWidth * zoomScale);
-          const baseH = Math.max(180, layout.cssHeight * zoomScale);
+          const videoRect = resolveRenderedVideoRect(canvas, layout);
+          const baseW = Math.max(240, videoRect ? videoRect.width : layout.cssWidth * zoomScale);
+          const baseH = Math.max(180, videoRect ? videoRect.height : layout.cssHeight * zoomScale);
           const sens = clamp(options.getSensitivity(), 0.4, 3.5);
           cursorX = clamp(cursorX + (dx * sens) / baseW, 0, 1);
           cursorY = clamp(cursorY + (dy * sens) / baseH, 0, 1);
