@@ -325,6 +325,10 @@ pub trait FrameSource: Send {
     fn is_self_paced(&self) -> bool {
         false
     }
+
+    /// 归还已消费完毕的 [`RawFrame`]，供底层流式采集器（如 Windows DXGI / WGC）复用其 CPU 像素缓冲，
+    /// 避免 4K 画面每秒 60 次分配与释放大块内存造成缺页与 TLB 抖动。默认空实现。
+    fn recycle_frame(&mut self, _frame: RawFrame) {}
 }
 
 /// 枚举当前机器的所有显示器。
@@ -413,8 +417,103 @@ impl WindowsStream {
         }
     }
 
+    fn recycle_buffer(&self, buf: Vec<u8>) {
+        match self {
+            WindowsStream::Dxgi(rec) => rec.recycle_buffer(buf),
+            WindowsStream::Wgc(rec) => rec.recycle_buffer(buf),
+        }
+    }
+
     fn is_dxgi(&self) -> bool {
         matches!(self, WindowsStream::Dxgi(_))
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_secure_desktop_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("winlogon")
+        || trimmed.eq_ignore_ascii_case("screen-saver")
+        || trimmed.eq_ignore_ascii_case("disconnect")
+}
+
+/// 判断当前交互输入桌面是否为可由普通/管理员桌面进程采集的常规桌面（非 UAC `Winlogon` / 锁屏）。
+///
+/// Windows 切入 UAC 或锁屏安全桌面时，`OpenInputDesktop` 会返回 `NULL (ERROR_ACCESS_DENIED)`，
+/// 或在特权上下文下返回名称为 `"Winlogon"` / `"Screen-saver"` 的桌面句柄。
+#[cfg(target_os = "windows")]
+fn is_input_desktop_accessible() -> bool {
+    use std::ffi::c_void;
+
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
+    const UOI_NAME: i32 = 2;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenInputDesktop(
+            dw_flags: u32,
+            f_inherit: i32,
+            dw_desired_access: u32,
+        ) -> *mut c_void;
+        fn GetUserObjectInformationW(
+            h_obj: *mut c_void,
+            n_index: i32,
+            pv_info: *mut c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> i32;
+        fn CloseDesktop(h_desktop: *mut c_void) -> i32;
+    }
+
+    unsafe {
+        let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if desk.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            desk,
+            UOI_NAME,
+            buf.as_mut_ptr().cast::<c_void>(),
+            (buf.len() * std::mem::size_of::<u16>()) as u32,
+            &mut needed,
+        );
+        let _ = CloseDesktop(desk);
+        if ok == 0 {
+            return true;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..len]);
+        !is_secure_desktop_name(&name)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn stream_restart_retry_interval(failures: u32, post_secure_grace: bool) -> Duration {
+    if post_secure_grace {
+        return Duration::from_millis(120);
+    }
+    match failures {
+        0 => Duration::from_millis(500),
+        1 => Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn start_dxgi_only(info: &DisplayInfo, fps: u32, max_width: u32) -> Option<WindowsStream> {
+    match dxgi_windows::DxgiRecorder::start(info, fps, max_width) {
+        Ok(rec) => Some(WindowsStream::Dxgi(rec)),
+        Err(err) => {
+            tracing::debug!(
+                display_id = info.id,
+                display_name = %info.name,
+                error = %err,
+                "安全桌面恢复窗口内 DXGI 暂未就绪，稍后重试"
+            );
+            None
+        }
     }
 }
 
@@ -514,7 +613,13 @@ pub struct XcapSource {
     started: Instant,
     last_seq: u64,
     last_real_frame_at: Option<Instant>,
-    last_stream_retry: Instant,
+    stream_started_at: Option<Instant>,
+    stream_delivered_frame: bool,
+    post_restart_fallback_sent: bool,
+    last_desktop_check: Instant,
+    was_on_secure_desktop: bool,
+    post_secure_dxgi_until: Option<Instant>,
+    last_stream_retry: Option<Instant>,
     stream_retry_failures: u32,
     last_poll_at: Option<Instant>,
     frame_budget: Duration,
@@ -583,9 +688,16 @@ impl XcapSource {
             let monitor = _monitor;
             let fps = opts.fps.clamp(1, 60);
             let max_width = opts.max_width;
-            // Windows 优先走 DXGI Desktop Duplication（HDR 精准色调映射 + NV12 缩放），
-            // 不可用时立即降级到 WGC 60fps GPU 采集，仅在 UAC 安全桌面等两者均受限场景才落入轮询抓图。
-            let stream = start_windows_stream(&info, fps, max_width, true);
+            let now = Instant::now();
+            let accessible = is_input_desktop_accessible();
+            // 安全桌面（UAC / 锁屏）期间绝不启动 DXGI 或 WGC：WGC 在安全桌面切换期间可能成功启动
+            // 但永久输出黑屏且不触发 Closed 事件；直接走 SYSTEM 安全桌面抓屏，等切回常规桌面再重建 DXGI。
+            let stream = if accessible {
+                start_windows_stream(&info, fps, max_width, true)
+            } else {
+                tracing::info!("初始化时当前位于安全桌面（UAC/锁屏），暂不启动 DXGI/WGC 流");
+                None
+            };
             let frame_budget = Duration::from_micros(1_000_000 / u64::from(fps))
                 .clamp(Duration::from_millis(8), Duration::from_millis(50));
 
@@ -595,10 +707,16 @@ impl XcapSource {
                 info,
                 fps,
                 max_width,
-                started: Instant::now(),
+                started: now,
                 last_seq: 0,
                 last_real_frame_at: None,
-                last_stream_retry: Instant::now(),
+                stream_started_at: stream.as_ref().map(|_| now),
+                stream_delivered_frame: false,
+                post_restart_fallback_sent: false,
+                last_desktop_check: now,
+                was_on_secure_desktop: !accessible,
+                post_secure_dxgi_until: None,
+                last_stream_retry: Some(now),
                 stream_retry_failures: 0,
                 last_poll_at: None,
                 frame_budget,
@@ -625,26 +743,106 @@ impl XcapSource {
     }
 
     #[cfg(target_os = "windows")]
+    fn drop_active_stream(&mut self) {
+        self.stream = None;
+        self.last_seq = 0;
+        self.last_real_frame_at = None;
+        self.stream_started_at = None;
+        self.stream_delivered_frame = false;
+        self.post_restart_fallback_sent = false;
+        self.state.on_stream_closed();
+    }
+
+    #[cfg(target_os = "windows")]
+    fn enter_secure_desktop(&mut self) {
+        if self.stream.is_some() || !self.was_on_secure_desktop {
+            tracing::info!(
+                had_stream = self.stream.is_some(),
+                "检测到 Windows 安全桌面（UAC/锁屏），释放 DXGI/WGC 流并切入安全桌面抓屏"
+            );
+        }
+        self.drop_active_stream();
+        self.stream_retry_failures = 0;
+        self.was_on_secure_desktop = true;
+        self.post_secure_dxgi_until = None;
+    }
+
+    /// 检查当前是否处于 UAC / 锁屏安全桌面。
+    ///
+    /// 返回 `true` 表示当前处于安全桌面（已自动释放活动 DXGI/WGC 流，防止 WGC 跨桌面切换后永久黑屏）；
+    /// 当检测到从安全桌面切回常规桌面时，会清除退避并开启 1.5s 仅尝试 DXGI 的快速恢复窗口。
+    #[cfg(target_os = "windows")]
+    fn check_secure_desktop(&mut self, force: bool) -> bool {
+        const DESKTOP_CHECK_INTERVAL: Duration = Duration::from_millis(80);
+        if !force && self.last_desktop_check.elapsed() < DESKTOP_CHECK_INTERVAL {
+            return self.was_on_secure_desktop;
+        }
+        self.last_desktop_check = Instant::now();
+        if !is_input_desktop_accessible() {
+            self.enter_secure_desktop();
+            return true;
+        }
+        if self.was_on_secure_desktop {
+            tracing::info!("Windows 安全桌面（UAC/锁屏）已退出，立即触发 DXGI 快速恢复");
+            self.was_on_secure_desktop = false;
+            self.stream_retry_failures = 0;
+            self.last_stream_retry = None;
+            // 刚切回 Default 桌面后约 50~200ms 内 DWM 正在移交输出；此窗口内只重试 DXGI，
+            // 避免误切入 WGC 导致卡死黑屏或丢失 HDR 色调映射。
+            self.post_secure_dxgi_until = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    fn attach_stream(&mut self, stream: WindowsStream) {
+        self.service_capture.disconnect();
+        self.stream = Some(stream);
+        self.last_seq = 0;
+        self.last_real_frame_at = None;
+        self.stream_started_at = Some(Instant::now());
+        self.stream_delivered_frame = false;
+        self.post_restart_fallback_sent = false;
+        self.stream_retry_failures = 0;
+        self.post_secure_dxgi_until = None;
+        self.last_poll_at = None;
+        self.state.on_stream_closed();
+    }
+
+    #[cfg(target_os = "windows")]
     fn try_restart_stream(&mut self) {
-        // 仅当 DXGI 与 WGC 均不可用（如 UAC / 锁屏 / 显示器热拔插）时才以温和退避重建流，
-        // 避免高频同步重建 D3D11 设备阻塞推流主循环。
-        let retry_interval = match self.stream_retry_failures {
-            0 => Duration::from_millis(500),
-            1 => Duration::from_secs(1),
-            _ => Duration::from_secs(2),
-        };
-        if self.last_stream_retry.elapsed() < retry_interval {
+        if self.check_secure_desktop(true) {
             return;
         }
-        self.last_stream_retry = Instant::now();
 
-        let restarted = match start_windows_stream(&self.info, self.fps, self.max_width, true) {
+        let post_secure_grace = self
+            .post_secure_dxgi_until
+            .is_some_and(|until| Instant::now() < until);
+        let retry_interval =
+            stream_restart_retry_interval(self.stream_retry_failures, post_secure_grace);
+        if self
+            .last_stream_retry
+            .is_some_and(|prev| prev.elapsed() < retry_interval)
+        {
+            return;
+        }
+        self.last_stream_retry = Some(Instant::now());
+
+        let try_start = |info: &DisplayInfo, fps: u32, max_width: u32| {
+            if post_secure_grace {
+                start_dxgi_only(info, fps, max_width)
+            } else {
+                start_windows_stream(info, fps, max_width, true)
+            }
+        };
+
+        let restarted = match try_start(&self.info, self.fps, self.max_width) {
             Some(stream) => Some(stream),
             None => {
                 if let Ok((monitor, info)) = select_monitor(self.display_id) {
                     self.monitor = monitor;
                     self.info = info;
-                    start_windows_stream(&self.info, self.fps, self.max_width, true)
+                    try_start(&self.info, self.fps, self.max_width)
                 } else {
                     None
                 }
@@ -652,13 +850,7 @@ impl XcapSource {
         };
 
         if let Some(stream) = restarted {
-            self.service_capture.disconnect();
-            self.stream = Some(stream);
-            self.last_seq = 0;
-            self.last_real_frame_at = None;
-            self.stream_retry_failures = 0;
-            self.last_poll_at = None;
-            self.state.on_stream_closed();
+            self.attach_stream(stream);
         } else {
             self.stream_retry_failures = self.stream_retry_failures.saturating_add(1);
         }
@@ -727,6 +919,17 @@ impl FrameSource for XcapSource {
         }
     }
 
+    fn recycle_frame(&mut self, frame: RawFrame) {
+        #[cfg(target_os = "windows")]
+        if !frame.rgba.is_empty() {
+            if let Some(stream) = self.stream.as_ref() {
+                stream.recycle_buffer(frame.rgba);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = frame;
+    }
+
     fn next_frame(&mut self) -> Result<RawFrame> {
         #[cfg(target_os = "macos")]
         {
@@ -772,6 +975,10 @@ impl FrameSource for XcapSource {
 
         #[cfg(target_os = "windows")]
         {
+            if self.check_secure_desktop(false) {
+                return self.capture_polling();
+            }
+
             if self.stream.is_none() {
                 self.try_restart_stream();
             }
@@ -779,6 +986,8 @@ impl FrameSource for XcapSource {
             if let Some(stream) = self.stream.as_ref() {
                 let wait = if !self.state.has_first_frame() {
                     Duration::from_millis(500)
+                } else if !self.stream_delivered_frame {
+                    Duration::from_millis(80)
                 } else {
                     self_paced_wait_timeout(
                         Instant::now(),
@@ -791,6 +1000,13 @@ impl FrameSource for XcapSource {
                     Ok(dxgi_windows::DxgiWaitResult::Frame { frame, seq }) => {
                         self.last_seq = seq;
                         self.last_real_frame_at = Some(Instant::now());
+                        if !self.stream_delivered_frame {
+                            self.stream_delivered_frame = true;
+                            if self.post_restart_fallback_sent {
+                                self.post_restart_fallback_sent = false;
+                                self.service_capture.disconnect();
+                            }
+                        }
                         // DXGI / WGC 已在 GPU 侧完成缩放与 NV12 打包，直接透传给编码器零拷贝写入。
                         return Ok(self.state.on_stream_frame_with_format(
                             frame.width,
@@ -802,36 +1018,38 @@ impl FrameSource for XcapSource {
                     }
                     Ok(dxgi_windows::DxgiWaitResult::Closed) | Err(_) => {
                         let was_dxgi = stream.is_dxgi();
-                        self.stream = None;
-                        self.last_seq = 0;
-                        self.last_real_frame_at = None;
-                        self.last_stream_retry = Instant::now();
-                        self.state.on_stream_closed();
+                        self.drop_active_stream();
 
-                        // DXGI 在原地重试仍失败（如独占全屏游戏 / MPO 切换）时，不先掉进慢速轮询，
-                        // 而是立刻切入 WGC 60fps GPU 采集并尝试等待首帧。
+                        // 立即确认是否为 UAC / 锁屏安全桌面：安全桌面期间绝不启动 WGC，
+                        // 直接走 SYSTEM 安全桌面抓屏，否则 WGC 会卡死在黑屏且退出 UAC 后永不恢复。
+                        if self.check_secure_desktop(true) {
+                            return self.capture_polling();
+                        }
+
+                        self.last_stream_retry = Some(Instant::now());
+
+                        // 仅在常规桌面下 DXGI 原地重试失败（如独占全屏游戏 / MPO 切换）时切入 WGC。
                         if was_dxgi {
                             if let Some(wgc_stream) =
                                 start_windows_stream(&self.info, self.fps, self.max_width, false)
                             {
-                                self.service_capture.disconnect();
-                                self.stream_retry_failures = 0;
-                                self.last_poll_at = None;
-                                if let Ok(dxgi_windows::DxgiWaitResult::Frame { frame, seq }) =
-                                    wgc_stream.wait_next(0, Duration::from_millis(120))
-                                {
-                                    self.last_seq = seq;
-                                    self.last_real_frame_at = Some(Instant::now());
-                                    self.stream = Some(wgc_stream);
-                                    return Ok(self.state.on_stream_frame_with_format(
-                                        frame.width,
-                                        frame.height,
-                                        frame.data,
-                                        frame.pixel_format,
-                                        self.started.elapsed().as_millis() as u64,
-                                    ));
+                                self.attach_stream(wgc_stream);
+                                if let Some(active) = self.stream.as_ref() {
+                                    if let Ok(dxgi_windows::DxgiWaitResult::Frame { frame, seq }) =
+                                        active.wait_next(0, Duration::from_millis(120))
+                                    {
+                                        self.last_seq = seq;
+                                        self.last_real_frame_at = Some(Instant::now());
+                                        self.stream_delivered_frame = true;
+                                        return Ok(self.state.on_stream_frame_with_format(
+                                            frame.width,
+                                            frame.height,
+                                            frame.data,
+                                            frame.pixel_format,
+                                            self.started.elapsed().as_millis() as u64,
+                                        ));
+                                    }
                                 }
-                                self.stream = Some(wgc_stream);
                                 if self.state.has_first_frame() {
                                     return Ok(RawFrame::unchanged(
                                         self.state.last_width().max(self.info.width),
@@ -845,8 +1063,37 @@ impl FrameSource for XcapSource {
                         return self.capture_polling();
                     }
                     Ok(dxgi_windows::DxgiWaitResult::Timeout) => {
+                        let is_dxgi = stream.is_dxgi();
+                        if self.check_secure_desktop(true) {
+                            return self.capture_polling();
+                        }
+                        if !is_dxgi
+                            && !self.stream_delivered_frame
+                            && self
+                                .stream_started_at
+                                .is_some_and(|at| at.elapsed() >= Duration::from_millis(1500))
+                        {
+                            tracing::warn!(
+                                "WGC 采集启动后 1.5s 未产出任何有效帧，释放异常流并尝试恢复 DXGI"
+                            );
+                            self.drop_active_stream();
+                            self.stream_retry_failures = 0;
+                            self.last_stream_retry = None;
+                            return self.capture_polling();
+                        }
                         if !self.state.has_first_frame() {
                             // 刚连接时若桌面完全静止，流式采集可能尚未产生脏帧，先用单帧抓图吐出首帧。
+                            return self.capture_polling();
+                        }
+                        if !self.stream_delivered_frame
+                            && !self.post_restart_fallback_sent
+                            && self
+                                .stream_started_at
+                                .is_some_and(|at| at.elapsed() >= Duration::from_millis(300))
+                        {
+                            // UAC 退出后重建 DXGI 但桌面完全静止时，DWM 可能暂不提交新帧；
+                            // 补抓一帧真实画面覆盖旧 UAC 画面，同时保留 DXGI 流等待下一次桌面更新。
+                            self.post_restart_fallback_sent = true;
                             return self.capture_polling();
                         }
                         return Ok(RawFrame::unchanged(
@@ -1283,5 +1530,39 @@ mod tests {
         let wait_idle =
             self_paced_wait_timeout(t0 + Duration::from_millis(150), Some(t0), budget_60);
         assert_eq!(wait_idle, budget_60);
+    }
+
+    #[test]
+    fn secure_desktop_name_identifies_winlogon_and_screensaver() {
+        assert!(is_secure_desktop_name("Winlogon"));
+        assert!(is_secure_desktop_name("winlogon"));
+        assert!(is_secure_desktop_name("Screen-saver"));
+        assert!(is_secure_desktop_name("Disconnect"));
+        assert!(!is_secure_desktop_name("Default"));
+        assert!(!is_secure_desktop_name(""));
+    }
+
+    #[test]
+    fn post_secure_desktop_retry_interval_recovers_quickly() {
+        assert_eq!(
+            stream_restart_retry_interval(0, true),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            stream_restart_retry_interval(3, true),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            stream_restart_retry_interval(0, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            stream_restart_retry_interval(1, false),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            stream_restart_retry_interval(2, false),
+            Duration::from_secs(2)
+        );
     }
 }

@@ -46,6 +46,7 @@ import {
   viewerFileReset,
 } from "./api";
 import { PcmAudioPlayer } from "./audio";
+import { WebGlVideoRenderer } from "./webgl-renderer";
 import { createMobileSelectController, type MobileSelectController } from "./mobile-select";
 import { createPermissionsPanel, type PermissionsPanelController } from "./permissions-panel";
 import { createSettingsPanel, type SettingsPanelController } from "./settings-panel";
@@ -186,9 +187,12 @@ type AudioRouteMode = "viewer_only" | "host_only" | "both" | "mute_all";
 let audioRoute: AudioRouteMode = "both";
 let hostAudioMuted = false;
 let userOverrodeAudioRoute = false;
+let webglRenderer: WebGlVideoRenderer | null = null;
+let webglInitAttempted = false;
 let canvasCtx: CanvasRenderingContext2D | null = null;
 let isWindowFullscreen = false;
 let isFullscreenActive = false;
+let fullscreenTransitionInFlight = false;
 let hostDisconnecting = false;
 let nativeSystemTheme: "light" | "dark" | null = null;
 let previewThemePref: ThemePreference | null = null;
@@ -1225,9 +1229,15 @@ function leaveViewer(): void {
   canvasRectW = 0;
   canvasRectH = 0;
   const canvas = dom.canvas;
-  canvas.width = 0;
-  canvas.height = 0;
-  canvasCtx?.clearRect(0, 0, canvas.width, canvas.height);
+  if (webglRenderer) {
+    webglRenderer.clear();
+    canvas.width = 1;
+    canvas.height = 1;
+  } else {
+    canvas.width = 0;
+    canvas.height = 0;
+    canvasCtx?.clearRect(0, 0, canvas.width, canvas.height);
+  }
 }
 
 function connectionAddresses(peer: PeerView): string[] {
@@ -1601,57 +1611,166 @@ function queueDrawFrame(source: ImageBitmap | VideoFrame, width: number, height:
   }
 }
 
+function readCanvasCssSize(entries?: ResizeObserverEntry[]): { width: number; height: number } {
+  if (entries && entries.length > 0) {
+    const rect = entries[0].contentRect;
+    return { width: rect.width, height: rect.height };
+  }
+  const zoom = touchInput?.getZoom() ?? 1;
+  if (zoom <= 1.001) {
+    const rect = dom.canvas.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      return { width: rect.width, height: rect.height };
+    }
+  }
+  return { width: dom.canvas.clientWidth, height: dom.canvas.clientHeight };
+}
+
+function syncCanvasBackingAndLayout(
+  srcW: number,
+  srcH: number,
+): { backingW: number; backingH: number; layoutChanged: boolean } | null {
+  if (srcW <= 0 || srcH <= 0) return null;
+  const canvas = dom.canvas;
+  if (canvasRectW <= 0 || canvasRectH <= 0) {
+    const size = readCanvasCssSize();
+    canvasRectW = size.width;
+    canvasRectH = size.height;
+  }
+  if (canvasRectW <= 0 || canvasRectH <= 0) return null;
+
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const backingW = Math.max(1, Math.round(canvasRectW * dpr));
+  const backingH = Math.max(1, Math.round(canvasRectH * dpr));
+
+  const layoutChanged =
+    canvasLayout.dirty ||
+    canvasLayout.srcW !== srcW ||
+    canvasLayout.srcH !== srcH ||
+    canvasLayout.backingW !== backingW ||
+    canvasLayout.backingH !== backingH ||
+    canvas.width !== backingW ||
+    canvas.height !== backingH;
+
+  if (canvas.width !== backingW || canvas.height !== backingH) {
+    canvas.width = backingW;
+    canvas.height = backingH;
+  }
+
+  if (layoutChanged) {
+    const scale = Math.min(backingW / srcW, backingH / srcH);
+    const dw = Math.max(1, Math.round(srcW * scale));
+    const dh = Math.max(1, Math.round(srcH * scale));
+    const dx = Math.floor((backingW - dw) / 2);
+    const dy = Math.floor((backingH - dh) / 2);
+
+    canvasLayout.srcW = srcW;
+    canvasLayout.srcH = srcH;
+    canvasLayout.backingW = backingW;
+    canvasLayout.backingH = backingH;
+    canvasLayout.dpr = dpr;
+    canvasLayout.dx = dx;
+    canvasLayout.dy = dy;
+    canvasLayout.dw = dw;
+    canvasLayout.dh = dh;
+    canvasLayout.cssLeft = dx / dpr;
+    canvasLayout.cssTop = dy / dpr;
+    canvasLayout.cssWidth = dw / dpr;
+    canvasLayout.cssHeight = dh / dpr;
+    canvasLayout.dirty = false;
+    touchInput?.syncCursorVisual();
+  }
+
+  return { backingW, backingH, layoutChanged };
+}
+
+function redrawLastFrameIfReady(): void {
+  if (!isViewerActive() || canvasLayout.srcW <= 0 || canvasLayout.srcH <= 0) {
+    return;
+  }
+  if (webglRenderer?.hasCachedFrame()) {
+    const synced = syncCanvasBackingAndLayout(canvasLayout.srcW, canvasLayout.srcH);
+    if (!synced) return;
+    webglRenderer.redrawLast(
+      synced.backingW,
+      synced.backingH,
+      canvasLayout.dx,
+      canvasLayout.dy,
+      canvasLayout.dw,
+      canvasLayout.dh,
+    );
+    return;
+  }
+
+  if (
+    canvasCtx &&
+    canvasLayout.dw > 0 &&
+    canvasLayout.dh > 0 &&
+    dom.canvas.width > 0 &&
+    dom.canvas.height > 0
+  ) {
+    const prevDx = canvasLayout.dx;
+    const prevDy = canvasLayout.dy;
+    const prevDw = canvasLayout.dw;
+    const prevDh = canvasLayout.dh;
+    const snapshotCanvas = document.createElement("canvas");
+    snapshotCanvas.width = prevDw;
+    snapshotCanvas.height = prevDh;
+    const snapCtx = snapshotCanvas.getContext("2d", { alpha: false });
+    if (snapCtx) {
+      snapCtx.drawImage(dom.canvas, prevDx, prevDy, prevDw, prevDh, 0, 0, prevDw, prevDh);
+      const synced = syncCanvasBackingAndLayout(canvasLayout.srcW, canvasLayout.srcH);
+      if (!synced) return;
+      canvasCtx.fillStyle = "#000";
+      canvasCtx.fillRect(0, 0, synced.backingW, synced.backingH);
+      canvasCtx.imageSmoothingEnabled = true;
+      canvasCtx.imageSmoothingQuality = "high";
+      canvasCtx.drawImage(
+        snapshotCanvas,
+        0,
+        0,
+        prevDw,
+        prevDh,
+        canvasLayout.dx,
+        canvasLayout.dy,
+        canvasLayout.dw,
+        canvasLayout.dh,
+      );
+    }
+  }
+}
+
 function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: number): void {
   try {
-    if (width <= 0 || height <= 0) return;
+    const synced = syncCanvasBackingAndLayout(width, height);
+    if (!synced) return;
+    const { backingW, backingH, layoutChanged } = synced;
     const canvas = dom.canvas;
-    if (canvasRectW <= 0 || canvasRectH <= 0) {
-      const rect = canvas.getBoundingClientRect();
-      canvasRectW = rect.width;
-      canvasRectH = rect.height;
-    }
-    if (canvasRectW <= 0 || canvasRectH <= 0) return;
 
-    const dpr = Math.max(1, window.devicePixelRatio || 1);
-    const backingW = Math.max(1, Math.round(canvasRectW * dpr));
-    const backingH = Math.max(1, Math.round(canvasRectH * dpr));
-
-    const layoutChanged =
-      canvasLayout.dirty ||
-      canvasLayout.srcW !== width ||
-      canvasLayout.srcH !== height ||
-      canvasLayout.backingW !== backingW ||
-      canvasLayout.backingH !== backingH ||
-      canvas.width !== backingW ||
-      canvas.height !== backingH;
-
-    if (canvas.width !== backingW || canvas.height !== backingH) {
-      canvas.width = backingW;
-      canvas.height = backingH;
+    if (!webglInitAttempted) {
+      webglInitAttempted = true;
+      webglRenderer = WebGlVideoRenderer.tryCreate(canvas);
     }
 
-    if (layoutChanged) {
-      const scale = Math.min(backingW / width, backingH / height);
-      const dw = Math.max(1, Math.round(width * scale));
-      const dh = Math.max(1, Math.round(height * scale));
-      const dx = Math.floor((backingW - dw) / 2);
-      const dy = Math.floor((backingH - dh) / 2);
-
-      canvasLayout.srcW = width;
-      canvasLayout.srcH = height;
-      canvasLayout.backingW = backingW;
-      canvasLayout.backingH = backingH;
-      canvasLayout.dpr = dpr;
-      canvasLayout.dx = dx;
-      canvasLayout.dy = dy;
-      canvasLayout.dw = dw;
-      canvasLayout.dh = dh;
-      canvasLayout.cssLeft = dx / dpr;
-      canvasLayout.cssTop = dy / dpr;
-      canvasLayout.cssWidth = dw / dpr;
-      canvasLayout.cssHeight = dh / dpr;
-      canvasLayout.dirty = false;
-      touchInput?.syncCursorVisual();
+    if (webglRenderer) {
+      if (
+        !webglRenderer.render(
+          source,
+          width,
+          height,
+          backingW,
+          backingH,
+          canvasLayout.dx,
+          canvasLayout.dy,
+          canvasLayout.dw,
+          canvasLayout.dh,
+        ) &&
+        !drawErrorReported
+      ) {
+        drawErrorReported = true;
+        console.warn("WebGL2 绘制远程画面失败，已跳过该帧");
+      }
+      return;
     }
 
     canvasCtx ??= canvas.getContext("2d", { alpha: false, desynchronized: true });
@@ -1663,7 +1782,7 @@ function drawFrame(source: ImageBitmap | VideoFrame, width: number, height: numb
       const exactOneToOne = canvasLayout.dw === width && canvasLayout.dh === height;
       canvasCtx.imageSmoothingEnabled = !exactOneToOne;
       if (!exactOneToOne) {
-        canvasCtx.imageSmoothingQuality = "medium";
+        canvasCtx.imageSmoothingQuality = "high";
       }
       try {
         canvasCtx.drawImage(source, canvasLayout.dx, canvasLayout.dy, canvasLayout.dw, canvasLayout.dh);
@@ -2484,7 +2603,11 @@ function setWindowFullscreenUi(active: boolean): void {
   const label = active ? "退出窗口全屏（恢复右侧显示）" : "窗口全屏";
   dom.btnWindowFullscreen.title = label;
   dom.btnWindowFullscreen.setAttribute("aria-label", active ? "退出窗口全屏" : "窗口全屏");
+  const size = readCanvasCssSize();
+  canvasRectW = size.width;
+  canvasRectH = size.height;
   canvasLayout.dirty = true;
+  redrawLastFrameIfReady();
 }
 
 async function toggleWindowFullscreen(): Promise<void> {
@@ -2505,40 +2628,66 @@ function setFullscreenUi(active: boolean): void {
   const label = active ? "退出全屏 (⌘/Ctrl+Alt+F)" : "全屏 (⌘/Ctrl+Alt+F)";
   dom.btnFullscreen.title = label;
   dom.btnFullscreen.setAttribute("aria-label", active ? "退出全屏" : "全屏");
+  const size = readCanvasCssSize();
+  canvasRectW = size.width;
+  canvasRectH = size.height;
   canvasLayout.dirty = true;
+  redrawLastFrameIfReady();
 }
 
 async function exitFullscreenIfNeeded(): Promise<void> {
+  fullscreenTransitionInFlight = true;
   try {
-    if (document.fullscreenElement) {
-      await document.exitFullscreen();
-    }
-  } catch {
-    /* 忽略 DOM 退出异常 */
-  }
-  if (isTauri) {
     try {
-      const win = getCurrentWindow();
-      if (await win.isFullscreen()) {
-        await win.setFullscreen(false);
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
       }
     } catch {
-      /* 忽略窗口全屏退出异常 */
+      /* 忽略 DOM 退出异常 */
     }
+    if (isTauri) {
+      try {
+        const win = getCurrentWindow();
+        if (await win.isFullscreen()) {
+          await win.setFullscreen(false);
+        }
+      } catch {
+        /* 忽略窗口全屏退出异常 */
+      }
+    }
+    setFullscreenUi(false);
+  } finally {
+    fullscreenTransitionInFlight = false;
   }
-  setFullscreenUi(false);
 }
 
 async function toggleFullscreen(): Promise<void> {
   if (isTauri) {
+    fullscreenTransitionInFlight = true;
     try {
       const win = getCurrentWindow();
       const next = !(await win.isFullscreen());
-      await win.setFullscreen(next);
-      setFullscreenUi(next);
+      if (next) {
+        // 先隐藏边栏与标题栏并同步等比缩放画布，再触发系统全屏，
+        // 避免系统先带边栏扩到全屏、再隐藏边栏横向二次扩张的跳变。
+        setFullscreenUi(true);
+      }
+      try {
+        await win.setFullscreen(next);
+      } catch (err) {
+        if (next) {
+          setFullscreenUi(false);
+        }
+        throw err;
+      }
+      if (!next) {
+        setFullscreenUi(false);
+      }
       return;
     } catch {
       /* 回退到 DOM 全屏 */
+    } finally {
+      fullscreenTransitionInFlight = false;
     }
   }
 
@@ -2547,8 +2696,13 @@ async function toggleFullscreen(): Promise<void> {
       await document.exitFullscreen();
       setFullscreenUi(false);
     } else {
-      await dom.viewer.requestFullscreen();
       setFullscreenUi(true);
+      try {
+        await dom.viewer.requestFullscreen();
+      } catch (err) {
+        setFullscreenUi(false);
+        throw err;
+      }
     }
   } catch {
     toast("当前窗口不支持全屏切换", "error");
@@ -2582,15 +2736,22 @@ function bindWindowControls(): void {
   showWindowControls(initialOs);
 
   const win = getCurrentWindow();
-  const syncMaximized = async (): Promise<void> => {
+  const syncWindowChromeState = async (): Promise<void> => {
     try {
-      document.documentElement.classList.toggle("is-maximized", await win.isMaximized());
+      const [maximized, fullscreen] = await Promise.all([
+        win.isMaximized(),
+        win.isFullscreen(),
+      ]);
+      document.documentElement.classList.toggle("is-maximized", maximized);
+      if (!fullscreenTransitionInFlight && fullscreen !== isFullscreenActive) {
+        setFullscreenUi(fullscreen);
+      }
     } catch {
       /* 忽略状态查询异常 */
     }
   };
-  void syncMaximized();
-  void win.onResized(() => void syncMaximized());
+  void syncWindowChromeState();
+  void win.onResized(() => void syncWindowChromeState());
   const minimize = (): void => {
     void win.minimize();
   };
@@ -3062,15 +3223,11 @@ async function bootstrap(): Promise<void> {
   });
 
   const markCanvasDirty = (entries?: ResizeObserverEntry[]): void => {
-    if (entries && entries.length > 0) {
-      const rect = entries[0].contentRect;
-      canvasRectW = rect.width;
-      canvasRectH = rect.height;
-    } else {
-      canvasRectW = 0;
-      canvasRectH = 0;
-    }
+    const size = readCanvasCssSize(entries);
+    canvasRectW = size.width;
+    canvasRectH = size.height;
     canvasLayout.dirty = true;
+    redrawLastFrameIfReady();
     if (!stream || !isViewerActive()) return;
     if (resizeKeyframeTimer !== null) {
       window.clearTimeout(resizeKeyframeTimer);

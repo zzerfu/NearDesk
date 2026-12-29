@@ -1489,6 +1489,7 @@ select:not(.player-select):focus {
   width: 100%;
   height: 100%;
   display: block;
+  object-fit: contain;
   outline: none;
   cursor: default;
   background: #000;

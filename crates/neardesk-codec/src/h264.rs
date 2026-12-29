@@ -82,7 +82,7 @@ impl H264Backend {
         }
     }
 
-    fn low_latency_args(self, gop: u32) -> Vec<String> {
+    fn low_latency_args(self, gop: u32, bitrate_kbps: u32, fps: u32) -> Vec<String> {
         let gop_str = gop.to_string();
         match self {
             H264Backend::VideoToolbox => vec![
@@ -93,12 +93,19 @@ impl H264Backend {
                 "-profile:v".into(),
                 "high".into(),
             ],
-            // 使用 ultralowlatency + speed 并关闭 preanalysis / vbaq：
-            // 避免 AMF 额外启动 3D/Compute 预分析着色器与前台 3D 游戏争抢 GFX 管线，
-            // 让编码完全收敛在独立 VCN 硬件单元内，在高负载游戏下稳住 60fps。
+            // 使用 transcoding + -latency 1 + -async_depth 1 + -frame_skipping 0 + -max_au_size：
+            // 1. 显式关闭 -frame_skipping 0：AMF 在 ultralowlatency + cbr 下默认开启硬件跳帧，
+            //    4K 画面变化/关键帧触发小 VBV 溢出后会连续吐出 0.2KB P_SKIP 冻结画面（FPS 看似 60 实则一顿一顿）；
+            // 2. 使用 transcoding + -latency 1 而非 ultralowlatency：AMF 的 ultralowlatency 会忽略 -g 导致
+            //    永不周期性产出 IDR（每次客户端 PLI 都会杀进程重启 FFmpeg）；transcoding 配合 -latency 1 /
+            //    -bf 0 / -async_depth 1 保持同等超低延迟且严格遵守 -g 周期性 IDR；
+            // 3. 关闭 preanalysis / vbaq / filler_data，避免抢占前台 3D 游戏 GFX 管线；
+            // 4. 通过 -max_au_size 限制单帧突发上限，避免 4K 切屏或 IDR 爆出 1~2MB 单包卡死 Wi-Fi 发送队列。
             H264Backend::Amf => vec![
                 "-usage".into(),
-                "ultralowlatency".into(),
+                "transcoding".into(),
+                "-latency".into(),
+                "1".into(),
                 "-quality".into(),
                 "speed".into(),
                 "-rc".into(),
@@ -115,6 +122,12 @@ impl H264Backend {
                 "0".into(),
                 "-filler_data".into(),
                 "0".into(),
+                "-frame_skipping".into(),
+                "0".into(),
+                "-async_depth".into(),
+                "1".into(),
+                "-max_au_size".into(),
+                amf_max_au_size_bits(bitrate_kbps, fps).to_string(),
             ],
             H264Backend::Nvenc => vec![
                 "-preset".into(),
@@ -449,13 +462,40 @@ fn probe_single_backend(ffmpeg_path: &Path, backend: H264Backend) -> bool {
     ok
 }
 
-/// 计算低延迟串流 VBV 缓冲大小（约 200ms 码率窗口，且不低于单帧预算与 500 kbps 下限）。
+/// 计算低延迟串流 VBV 缓冲大小（约 400ms 码率窗口，且不低于单帧预算与 500 kbps 下限）。
 ///
-/// 相比 1 秒 VBV（`bufsize == bitrate`），200ms VBV 将关键帧与复杂画面突发峰值压缩 5 倍，
-/// 防止 NVENC / AMF / QSV 在 CBR 模式下瞬间吐出超大帧群打满发送队列和 TCP 缓冲。
+/// 400ms VBV 相比 1 秒 VBV 可压缩 2.5 倍突发峰值，同时给 4K 周期性 IDR 与切屏留出足够缓冲余量，
+/// 避免 200ms 过紧 VBV 诱发编码器激进降质、跳帧或码率抖动。
 pub fn low_latency_vbv_bufsize_kbps(bitrate_kbps: u32, fps: u32) -> u32 {
     let single_frame_kbps = bitrate_kbps.div_ceil(fps.clamp(1, 60));
-    (bitrate_kbps / 5).max(single_frame_kbps).max(500)
+    ((bitrate_kbps.saturating_mul(2)) / 5)
+        .max(single_frame_kbps)
+        .max(500)
+}
+
+/// 计算 AMD AMF 单帧最大比特数上限（`-max_au_size`，单位 bit）。
+///
+/// 约为平均单帧码率的 6 倍（下限 600 kbit ≈ 75 KB）：在 20 Mbps @ 60fps 下单帧上限约 250 KB，
+/// 仍远低于 512 KiB TCP 发送缓冲不致拖慢 Wi-Fi 队列，同时给 4K 周期性 IDR 留出更充裕的文字细节码率。
+pub fn amf_max_au_size_bits(bitrate_kbps: u32, fps: u32) -> u32 {
+    let avg_frame_bits = u64::from(bitrate_kbps)
+        .saturating_mul(1000)
+        .div_ceil(u64::from(fps.clamp(1, 60)));
+    avg_frame_bits
+        .saturating_mul(6)
+        .clamp(600_000, i32::MAX as u64) as u32
+}
+
+/// 计算 FFmpeg Windows 匿名管道 stdin 缓冲区大小：至少容纳 2 帧完整 NV12/YUV420P 原始画面，
+/// 防止 4K NV12 单帧（11.87 MiB）超过固定 8 MiB 管道导致 `stdin.write_all` 同步阻塞采集线程。
+pub fn ffmpeg_stdin_pipe_bytes(out_w: u32, out_h: u32) -> u32 {
+    let frame_bytes = u64::from(out_w)
+        .saturating_mul(u64::from(out_h))
+        .saturating_mul(3)
+        / 2;
+    frame_bytes
+        .saturating_mul(2)
+        .clamp(8 * 1024 * 1024, 32 * 1024 * 1024) as u32
 }
 
 fn build_ffmpeg_command(
@@ -518,7 +558,7 @@ fn build_ffmpeg_command(
         "tv",
     ]);
     cmd.args(["-c:v", backend.ffmpeg_name()]);
-    for arg in backend.low_latency_args(gop) {
+    for arg in backend.low_latency_args(gop, bitrate_kbps, fps) {
         cmd.arg(arg);
     }
     cmd.args([
@@ -741,6 +781,9 @@ struct EncoderProcess {
     emitted_frames: u64,
     last_keyframe_at: Option<Instant>,
     in_flight: u32,
+    /// 动态探测编码器内部固有管线帧延迟（如 AMF/QSV/MF 通常为 1 帧，NVENC/x264 通常为 0 帧）：
+    /// 只有当 `in_flight > pipeline_delay` 时编码器才可能产出新包，避免在固有延迟内无效空等。
+    pipeline_delay: u32,
     in_flight_pts: VecDeque<u64>,
     flush_budget: u8,
     last_pts_ms: u64,
@@ -766,10 +809,13 @@ impl EncoderProcess {
         );
 
         #[cfg(windows)]
-        let (stdin_cfg, custom_stdin) = match create_large_stdin_pipe(8 * 1024 * 1024) {
-            Some((read_stdio, write_file)) => (read_stdio, Some(PipeStdin::LargePipe(write_file))),
-            None => (Stdio::piped(), None),
-        };
+        let (stdin_cfg, custom_stdin) =
+            match create_large_stdin_pipe(ffmpeg_stdin_pipe_bytes(out_w, out_h)) {
+                Some((read_stdio, write_file)) => {
+                    (read_stdio, Some(PipeStdin::LargePipe(write_file)))
+                }
+                None => (Stdio::piped(), None),
+            };
         #[cfg(not(windows))]
         let (stdin_cfg, custom_stdin): (Stdio, Option<PipeStdin>) = (Stdio::piped(), None);
 
@@ -839,6 +885,7 @@ impl EncoderProcess {
             emitted_frames: 0,
             last_keyframe_at: None,
             in_flight: 0,
+            pipeline_delay: 0,
             in_flight_pts: VecDeque::with_capacity(4),
             flush_budget: 0,
             last_pts_ms: 0,
@@ -1164,24 +1211,40 @@ impl VideoEncoder for FfmpegH264Encoder {
         }
         proc.in_flight_pts.push_back(frame.pts_ms);
 
-        // 允许最多 3 帧异步在途重叠，让采集、YUV 打包与硬件编码并行跑满 60fps；
-        // 在途达到 4 帧及以上时施加短时 8ms 背压等待，防止游戏高负载时人为拖慢采集循环。
+        // 硬件编码器单帧耗时通常 2~10ms；与 macOS VideoToolbox 一致，短暂阻塞等待当前应产出的包，
+        // 避免写完立刻 try_recv() 落空导致已编码帧在 proc.rx 里空等一整个采集周期（16~33ms），
+        // 随后在下一帧与新包 0ms 成对突发、被主控端 queueDrawFrame 覆盖丢帧形成顿挫。
+        // - 首帧若为 1 帧管线延迟编码器（如 AMF/QSV/MF），120ms 未出包即记录 pipeline_delay=1，
+        //   交由紧随其后的第 2 帧立即推出首帧，避免启动/重连白等 500ms；
+        // - 稳态时只要 in_flight > pipeline_delay，等待最多 3/4 帧周期（60fps 下 12ms），
+        //   让后台 DXGI/WGC 采集与前端及时发包无顿挫并行。
+        let frame_budget_ms = (1_000u64 / u64::from(self.config.fps.clamp(1, 60))).max(16);
+        let steady_wait = Duration::from_millis(((frame_budget_ms * 3) / 4).clamp(8, 16));
+        let expect_packet = proc.in_flight > proc.pipeline_delay;
         let recv_result = if proc.emitted_frames == 0 {
-            proc.rx.recv_timeout(Duration::from_millis(500))
+            let startup_wait = match proc.in_flight {
+                1 => Duration::from_millis(120),
+                2 => Duration::from_millis(80),
+                _ => Duration::from_millis(500),
+            };
+            proc.rx.recv_timeout(startup_wait)
         } else if is_flush_write {
             proc.rx.recv_timeout(Duration::from_millis(16))
-        } else if proc.in_flight <= 3 {
+        } else if expect_packet {
+            proc.rx.recv_timeout(steady_wait)
+        } else {
             match proc.rx.try_recv() {
                 Ok(item) => Ok(item),
                 Err(mpsc::TryRecvError::Empty) => Err(mpsc::RecvTimeoutError::Timeout),
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
             }
-        } else {
-            proc.rx.recv_timeout(Duration::from_millis(8))
         };
 
         match recv_result {
             Ok(Ok(pkt)) => {
+                if proc.in_flight <= proc.pipeline_delay {
+                    proc.pipeline_delay = proc.in_flight.saturating_sub(1);
+                }
                 let encoded = proc.take_packet(pkt, frame.pts_ms, next_seq);
                 self.sequence = next_seq;
                 Ok(Some(encoded))
@@ -1192,6 +1255,9 @@ impl VideoEncoder for FfmpegH264Encoder {
                 anyhow::bail!("H.264 输出解析失败：{err:#}（{detail}）");
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if proc.emitted_frames == 0 && proc.in_flight <= 2 {
+                    proc.pipeline_delay = proc.in_flight;
+                }
                 // 在途帧仍在硬件编码管线中，留待下一帧或静止冲刷取回，不阻塞采集线程。
                 Ok(None)
             }
@@ -1251,7 +1317,7 @@ mod tests {
         assert!(hw.is_hardware());
         assert!(!sw.is_hardware(), "软件 MFT 不应被标记为硬件编码");
         assert_eq!(sw.pixel_format(), "nv12");
-        let args = sw.low_latency_args(60);
+        let args = sw.low_latency_args(60, 20_000, 60);
         assert!(
             !args.iter().any(|a| a == "-hw_encoding"),
             "软件 MFT 不能带 -hw_encoding，否则只枚举硬件 MFT"
@@ -1261,7 +1327,7 @@ mod tests {
 
     #[test]
     fn media_foundation_enables_hardware_encoding_mft() {
-        let args = H264Backend::MediaFoundation.low_latency_args(60);
+        let args = H264Backend::MediaFoundation.low_latency_args(60, 20_000, 60);
         let pos = args
             .iter()
             .position(|a| a == "-hw_encoding")
@@ -1271,7 +1337,7 @@ mod tests {
 
     #[test]
     fn nvenc_uses_cbr_and_qsv_uses_valid_cbr_compatible_flags() {
-        let nvenc_args = H264Backend::Nvenc.low_latency_args(60);
+        let nvenc_args = H264Backend::Nvenc.low_latency_args(60, 20_000, 60);
         let nvenc_rc = nvenc_args
             .windows(2)
             .find(|pair| pair[0] == "-rc")
@@ -1280,7 +1346,7 @@ mod tests {
 
         // FFmpeg `h264_qsv` 不支持 `-rc` 选项，传 `-rc` 会触发 Unrecognized option 错误；
         // 其 CBR 模式由 `-b:v == -maxrate` 配合 `-look_ahead 0` 自动激活。
-        let qsv_args = H264Backend::Qsv.low_latency_args(60);
+        let qsv_args = H264Backend::Qsv.low_latency_args(60, 20_000, 60);
         assert!(
             !qsv_args.iter().any(|a| a == "-rc"),
             "h264_qsv 不能传 FFmpeg 不存在的 -rc 选项：{qsv_args:?}"
@@ -1408,20 +1474,27 @@ mod tests {
             .expect("-bufsize");
         assert_eq!(
             scaled_args.get(buf_pos + 1).map(String::as_str),
-            Some("8000k"),
-            "40 Mbps @ 60fps 应使用 200ms 低延迟 VBV 缓冲（8000k）而非 1 秒缓冲"
+            Some("16000k"),
+            "40 Mbps @ 60fps 应使用 400ms 低延迟 VBV 缓冲（16000k）"
         );
     }
 
     #[test]
-    fn low_latency_vbv_bufsize_clamps_burst_to_200ms_and_single_frame_floor() {
-        assert_eq!(low_latency_vbv_bufsize_kbps(20_000, 60), 4_000);
-        assert_eq!(low_latency_vbv_bufsize_kbps(10_000, 60), 2_000);
-        assert_eq!(low_latency_vbv_bufsize_kbps(6_000, 30), 1_200);
-        assert_eq!(low_latency_vbv_bufsize_kbps(2_500, 30), 500);
+    fn low_latency_vbv_bufsize_clamps_burst_to_400ms_and_single_frame_floor() {
+        assert_eq!(low_latency_vbv_bufsize_kbps(20_000, 60), 8_000);
+        assert_eq!(low_latency_vbv_bufsize_kbps(10_000, 60), 4_000);
+        assert_eq!(low_latency_vbv_bufsize_kbps(6_000, 30), 2_400);
+        assert_eq!(low_latency_vbv_bufsize_kbps(2_500, 30), 1_000);
         assert_eq!(low_latency_vbv_bufsize_kbps(1_000, 30), 500);
         // 极低帧率下仍不能低于单帧预算
         assert_eq!(low_latency_vbv_bufsize_kbps(2_000, 1), 2_000);
+    }
+
+    #[test]
+    fn ffmpeg_stdin_pipe_holds_at_least_two_4k_nv12_frames() {
+        let frame_4k = 3840 * 2160 * 3 / 2;
+        assert!(ffmpeg_stdin_pipe_bytes(3840, 2160) >= frame_4k * 2);
+        assert_eq!(ffmpeg_stdin_pipe_bytes(1920, 1080), 8 * 1024 * 1024);
     }
 
     #[test]
@@ -1433,15 +1506,18 @@ mod tests {
     }
 
     #[test]
-    fn amf_uses_ultralowlatency_speed_without_gfx_competing_preanalysis() {
-        let args = H264Backend::Amf.low_latency_args(60);
+    fn amf_disables_frame_skipping_and_bounds_latency_and_au_size() {
+        let args = H264Backend::Amf.low_latency_args(60, 20_000, 60);
         for (flag, expected) in [
-            ("-usage", "ultralowlatency"),
+            ("-usage", "transcoding"),
+            ("-latency", "1"),
             ("-quality", "speed"),
             ("-rc", "cbr"),
             ("-preanalysis", "0"),
             ("-vbaq", "0"),
             ("-filler_data", "0"),
+            ("-frame_skipping", "0"),
+            ("-async_depth", "1"),
         ] {
             let val = args
                 .windows(2)
@@ -1449,5 +1525,12 @@ mod tests {
                 .map(|pair| pair[1].as_str());
             assert_eq!(val, Some(expected), "AMF 应设置 {flag} {expected}");
         }
+        let max_au = args
+            .windows(2)
+            .find(|pair| pair[0] == "-max_au_size")
+            .and_then(|pair| pair[1].parse::<u32>().ok())
+            .expect("AMF 应设置 -max_au_size");
+        assert_eq!(max_au, amf_max_au_size_bits(20_000, 60));
+        assert!(max_au >= 1_500_000 && max_au <= 2_500_000);
     }
 }

@@ -8,10 +8,11 @@
 //!    稳态零额外内存拷贝、零阻塞式 `Map`。
 
 use crate::dxgi_windows::{
-    advance_next_due, build_direct_staging_state, create_d3d_device_for_adapter,
-    drain_ready_readbacks, ensure_pipeline, find_matching_adapter_and_output, finish_capture,
-    is_frame_due, pending_poll_timeout_ms, wait_for_free_slot, wait_mailbox,
-    CaptureThreadPriorityGuard, DxgiMailbox, DxgiWaitResult, PipelineState, IDLE_POLL_TIMEOUT_MS,
+    advance_next_due, build_direct_staging_state, clear_mailbox_recycle_pool,
+    create_d3d_device_for_adapter, drain_ready_readbacks, ensure_pipeline,
+    find_matching_adapter_and_output, finish_capture, is_frame_due, pending_poll_timeout_ms,
+    recycle_mailbox_buffer, wait_for_free_slot, wait_mailbox, CaptureThreadPriorityGuard,
+    DxgiMailbox, DxgiWaitResult, PipelineState, IDLE_POLL_TIMEOUT_MS,
 };
 use crate::DisplayInfo;
 use anyhow::{anyhow, Context, Result};
@@ -128,6 +129,7 @@ impl WgcRecorder {
                 latest: None,
                 seq: 0,
                 closed: false,
+                recycle_pool: Vec::with_capacity(4),
             }),
             Condvar::new(),
         ));
@@ -185,6 +187,10 @@ impl WgcRecorder {
 
     pub fn wait_next(&self, last_seq: u64, wait: Duration) -> Result<DxgiWaitResult> {
         wait_mailbox(&self.mailbox, last_seq, wait)
+    }
+
+    pub fn recycle_buffer(&self, buf: Vec<u8>) {
+        recycle_mailbox_buffer(&self.mailbox, buf);
     }
 }
 
@@ -438,6 +444,7 @@ fn wgc_worker(
                     pool_size = content_size;
                     pipeline_state = None;
                     cpu_bufs.clear();
+                    clear_mailbox_recycle_pool(&mailbox);
                     tracing::info!(
                         width = pool_size.Width,
                         height = pool_size.Height,
@@ -530,6 +537,7 @@ fn wgc_worker(
             Ok(rebuilt) => {
                 if rebuilt {
                     cpu_bufs.clear();
+                    clear_mailbox_recycle_pool(&mailbox);
                 }
             }
             Err(_) => {
@@ -575,6 +583,7 @@ fn wgc_worker(
                 Ok(fallback) => {
                     tracing::warn!(src_w, src_h, "WGC GPU 缩放连续失败，暂时回退 DirectStaging");
                     cpu_bufs.clear();
+                    clear_mailbox_recycle_pool(&mailbox);
                     pipeline_state = Some(fallback);
                     direct_staging_downgraded_at = Some(Instant::now());
                 }

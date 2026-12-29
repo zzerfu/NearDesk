@@ -64,10 +64,11 @@ const AUTH_LOCKOUT: Duration = Duration::from_secs(60);
 const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(250);
 /// WebSocket 单次发送超时，防止半开链路永久阻塞发送任务。
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 局域网低延迟推流 TCP 发送缓冲区大小（192 KiB）：
-/// 20 Mbps 下约对应 75ms 缓冲上限（兼顾单个 IDR 突发与局域网 BDP），相比 512 KiB（~205ms）
-/// 大幅压低内核 socket 队列积压与 Wi-Fi 重传引发的顿挫感。
-const TCP_SEND_BUFFER_BYTES: usize = 192 * 1024;
+/// 局域网低延迟推流 TCP 发送缓冲区大小（512 KiB）：
+/// 拥塞排队由基于 `FrameAck` 的 `FlowControl`（最多 8 帧在途）与编码器单帧上限控制；
+/// 512 KiB 可确保 4K 周期性 IDR / 切屏帧（150~300 KiB）一次写入内核发送窗口，
+/// 避免 192 KiB 过小缓冲在 Wi-Fi（10~40ms RTT）下把单个关键帧拆成多轮 RTT 停顿。
+const TCP_SEND_BUFFER_BYTES: usize = 512 * 1024;
 /// 接收缓冲区保持 512 KiB，确保控制信令与文件上传接收窗口充足且不引入发送侧膨胀。
 const TCP_RECV_BUFFER_BYTES: usize = 512 * 1024;
 /// H.264 信用流控最大在途帧数。
@@ -2018,6 +2019,44 @@ fn spawn_capture(
                                 codec: config.codec,
                             }
                             .sanitized();
+                            let prev_fps = config.fps;
+                            let prev_max_width = config.max_width;
+                            let needs_source_rebuild =
+                                next.fps != prev_fps || next.max_width != prev_max_width;
+                            last_frame = None;
+                            if needs_source_rebuild {
+                                let active_display_id = source.as_ref().map(|s| s.display().id);
+                                // 先释放旧采集源，避免 Windows DXGI 重复占用输出或显存句柄；
+                                // 同步更新采集层的 fps 与 max_width，确保 GPU 直接按新分辨率输出 NV12，
+                                // 不落入单线程 CPU scale_nv12 缩放。
+                                drop(source.take());
+                                match factory(CaptureOptions {
+                                    display_id: active_display_id,
+                                    fps: next.fps,
+                                    max_width: next.max_width,
+                                }) {
+                                    Ok(next_source) => {
+                                        source = Some(next_source);
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            "画质切换重建采集源失败，尝试恢复原采集配置"
+                                        );
+                                        if let Ok(restored) = factory(CaptureOptions {
+                                            display_id: active_display_id,
+                                            fps: prev_fps,
+                                            max_width: prev_max_width,
+                                        }) {
+                                            source = Some(restored);
+                                        } else {
+                                            exit_guard.reason =
+                                                "切换画质后无法恢复采集源".into();
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                             let next_encoder = select_encoder(next.clone(), &client_codecs);
                             let format = next_encoder.format();
                             let encoder_name = next_encoder.backend_name().to_string();
@@ -2030,7 +2069,6 @@ fn spawn_capture(
                             } else {
                                 JPEG_MAX_IN_FLIGHT
                             };
-                            last_frame = None;
                             awaiting_idr = false;
                             keyframe_request.store(true, Ordering::SeqCst);
                             let screen = screen_snapshot(&shared_screen);
@@ -2159,7 +2197,9 @@ fn spawn_capture(
                         let encoded = if !frame.unchanged && frame.has_pixels() {
                             counters.captured.fetch_add(1, Ordering::Relaxed);
                             let res = encoder.encode(&frame, force_keyframe);
-                            last_frame = Some(frame);
+                            if let Some(old) = last_frame.replace(frame) {
+                                active_source.recycle_frame(old);
+                            }
                             res
                         } else if force_keyframe || encoder.needs_flush() {
                             if let Some(cached) = last_frame.as_mut() {

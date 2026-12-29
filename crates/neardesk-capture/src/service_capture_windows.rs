@@ -26,6 +26,7 @@ impl ServiceCaptureClient {
 
     pub fn disconnect(&mut self) {
         self.pipe = None;
+        self.last_connect_attempt = None;
     }
 
     fn ensure_connected(&mut self) -> Result<&mut File> {

@@ -215,9 +215,9 @@ export class H264WebCodecsDecoder {
       this.waitingForKeyFrame = false;
     }
 
-    // 队列积压过多时避免延迟膨胀：收到新关键帧优先在现有 VideoDecoder 实例上执行轻量 reset() +
-    // configure() 排空积压队列，避免销毁重建硬解会话（单次几十毫秒开销引发恶性积压循环）。
-    if (this.decoder.decodeQueueSize > 5) {
+    // 队列积压过多时避免延迟膨胀（阈值对齐发送端 H264_MAX_IN_FLIGHT = 8，避免 Wi-Fi 微突发误触发
+    // 丢弃 P 帧导致等待下一个 IDR 的 1 秒定格）：收到新关键帧优先轻量 reset() + configure() 排空积压。
+    if (this.decoder.decodeQueueSize > 8) {
       if (isKey && this.sps && this.pps) {
         if (!this.resetExistingDecoder()) {
           this.configure(this.sps, this.pps, this.configuredKey);
