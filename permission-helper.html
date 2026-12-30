@@ -7,7 +7,7 @@
     <script>
       (() => {
         try {
-          const pref = localStorage.getItem("neardesk.theme") || "system";
+          const pref = localStorage.getItem("neardesk.theme") || "light";
           const isLight =
             pref === "light" ||
             (pref !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);

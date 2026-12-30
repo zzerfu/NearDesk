@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -252,6 +252,7 @@ pub struct HostServer {
     stats: Arc<Mutex<StreamStats>>,
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+    receive_dir: Arc<RwLock<PathBuf>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -271,6 +272,7 @@ impl HostServer {
         let outbox = Arc::new(Mutex::new(None));
         let busy = Arc::new(AtomicBool::new(false));
         let active_session = Arc::new(Mutex::new(None));
+        let receive_dir = Arc::new(RwLock::new(opts.receive_dir.clone()));
         let server_started = Instant::now();
         let auth_limiter = Arc::new(AuthLimiter::default());
 
@@ -283,6 +285,7 @@ impl HostServer {
             outbox.clone(),
             busy,
             active_session.clone(),
+            receive_dir.clone(),
             server_started,
             auth_limiter,
         ));
@@ -293,8 +296,14 @@ impl HostServer {
             stats,
             outbox,
             active_session,
+            receive_dir,
             task: Some(task),
         })
+    }
+
+    /// 热更新被控端文件接收目录，无需重启监听服务或断开当前主控会话。
+    pub fn set_receive_dir(&self, dir: PathBuf) {
+        *self.receive_dir.write().unwrap_or_else(|p| p.into_inner()) = dir;
     }
 
     /// 主动断开当前已连接的主控端会话，但保持被控端监听服务继续运行。
@@ -543,6 +552,7 @@ async fn accept_loop(
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
     busy: Arc<AtomicBool>,
     active_session: Arc<Mutex<Option<ActiveSessionHandle>>>,
+    receive_dir: Arc<RwLock<PathBuf>>,
     server_started: Instant,
     auth_limiter: Arc<AuthLimiter>,
 ) {
@@ -623,6 +633,7 @@ async fn accept_loop(
         let outbox = outbox.clone();
         let busy = busy.clone();
         let active_session = active_session.clone();
+        let receive_dir = receive_dir.clone();
         let server_shutdown = shutdown.clone();
         let auth_limiter = auth_limiter.clone();
         tokio::spawn(async move {
@@ -633,6 +644,7 @@ async fn accept_loop(
                 events,
                 stats,
                 outbox,
+                receive_dir,
                 server_shutdown,
                 server_started,
                 last_activity_ms,
@@ -773,6 +785,7 @@ async fn handle_client(
     events: mpsc::UnboundedSender<SessionEvent>,
     stats: Arc<Mutex<StreamStats>>,
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
+    receive_dir: Arc<RwLock<PathBuf>>,
     server_shutdown: Arc<AtomicBool>,
     server_started: Instant,
     last_activity_ms: Arc<AtomicU64>,
@@ -787,6 +800,7 @@ async fn handle_client(
         events.clone(),
         stats,
         outbox,
+        receive_dir,
         server_shutdown,
         server_started,
         last_activity_ms,
@@ -816,6 +830,7 @@ async fn run_session(
     events: mpsc::UnboundedSender<SessionEvent>,
     stats: Arc<Mutex<StreamStats>>,
     outbox: Arc<Mutex<Option<ActiveOutbox>>>,
+    receive_dir: Arc<RwLock<PathBuf>>,
     server_shutdown: Arc<AtomicBool>,
     server_started: Instant,
     last_activity_ms: Arc<AtomicU64>,
@@ -1056,7 +1071,7 @@ async fn run_session(
         host_mute_guard.clone(),
         flow.clone(),
         events.clone(),
-        opts.receive_dir,
+        receive_dir,
         server_started,
         last_activity_ms,
         reconfig_tx,
@@ -1259,13 +1274,17 @@ async fn reader_loop(
     host_mute_guard: Arc<tokio::sync::Mutex<Option<neardesk_capture::HostAudioMuteGuard>>>,
     flow: Arc<FlowControl>,
     events: mpsc::UnboundedSender<SessionEvent>,
-    receive_dir: PathBuf,
+    receive_dir: Arc<RwLock<PathBuf>>,
     server_started: Instant,
     last_activity_ms: Arc<AtomicU64>,
     reconfig_tx: mpsc::Sender<CaptureCommand>,
 ) -> String {
     // 主控端每 3 秒发一次 Ping；12 秒收不到任何消息即判定掉线，避免长时间占死会话槽位。
-    let mut file_receiver = FileReceiver::new(receive_dir);
+    let initial_dir = receive_dir
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let mut file_receiver = FileReceiver::new(initial_dir);
     loop {
         let next = tokio::time::timeout(SESSION_IDLE_TIMEOUT, incoming.next()).await;
         let message = match next {
@@ -1367,6 +1386,11 @@ async fn reader_loop(
                         size,
                         is_dir,
                     } => {
+                        let current_dir = receive_dir
+                            .read()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        file_receiver.set_root(current_dir);
                         let _ = events.send(SessionEvent::FileIncoming {
                             transfer_id,
                             path: path.clone(),
@@ -2633,5 +2657,31 @@ mod session_tests {
             1,
             Duration::from_millis(10)
         ));
+    }
+
+    #[tokio::test]
+    async fn set_receive_dir_hot_updates_running_server() {
+        let mut opts = SessionOptions::default();
+        opts.port = 0;
+        let initial = std::env::temp_dir().join("neardesk_recv_initial");
+        let updated = std::env::temp_dir().join("neardesk_recv_updated");
+        opts.receive_dir = initial.clone();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let server = HostServer::start(opts, tx).await.unwrap();
+        assert_eq!(
+            *server.receive_dir.read().unwrap(),
+            initial
+        );
+
+        server.set_receive_dir(updated.clone());
+        assert_eq!(
+            *server.receive_dir.read().unwrap(),
+            updated
+        );
+        assert!(!server.is_stopped());
+
+        server.stop();
+        server.join().await;
     }
 }

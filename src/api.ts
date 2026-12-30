@@ -220,7 +220,7 @@ export const defaultSettings: Settings = {
   download_dir: "",
   auto_start_host: false,
   launch_on_startup: false,
-  theme: "system",
+  theme: "light",
   screensaver_enabled: false,
   screensaver_timeout_secs: 180,
   touch_mode: "trackpad",
@@ -600,4 +600,39 @@ export function toHostConfig(settings: Settings): HostConfig {
     mute_host_audio: settings.mute_host_audio,
     receive_dir: settings.download_dir.trim() || null,
   };
+}
+
+/**
+ * 返回本次设置变更中需要重启「被控服务」才能生效的项目名称列表。
+ *
+ * 外观主题、文件接收目录（已支持热更新）、开机自启、启动自动开启被控、
+ * 自动屏保及超时（保存时后端实时生效）、触控模式与灵敏度等修改后均无需重启被控服务。
+ */
+export function getHostRestartReasons(prev: Settings, next: Settings): string[] {
+  const reasons: string[] = [];
+  if (
+    prev.codec !== next.codec ||
+    prev.bitrate_kbps !== next.bitrate_kbps ||
+    prev.fps !== next.fps ||
+    prev.max_width !== next.max_width ||
+    prev.jpeg_quality !== next.jpeg_quality
+  ) {
+    reasons.push("画质与编码");
+  }
+  if (prev.display_id !== next.display_id) reasons.push("共享显示器");
+  if (prev.port !== next.port) reasons.push("控制端口");
+  if (prev.token.trim() !== next.token.trim()) reasons.push("连接密码");
+  if (
+    prev.swap_cmd_ctrl !== next.swap_cmd_ctrl ||
+    prev.allow_input !== next.allow_input ||
+    prev.enable_audio !== next.enable_audio ||
+    prev.mute_host_audio !== next.mute_host_audio
+  ) {
+    reasons.push("控制与音频选项");
+  }
+  return reasons;
+}
+
+export function hostConfigRequiresRestart(prev: Settings, next: Settings): boolean {
+  return getHostRestartReasons(prev, next).length > 0;
 }

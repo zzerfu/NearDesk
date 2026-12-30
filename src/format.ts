@@ -59,6 +59,29 @@ export function encoderLabel(encoder: string | null | undefined, format?: string
   }
 }
 
+export function shortEncoderLabel(encoder: string | null | undefined, format?: string): string {
+  switch (encoder) {
+    case "h264_videotoolbox":
+      return "VideoToolbox";
+    case "h264_amf":
+      return "AMD AMF";
+    case "h264_nvenc":
+      return "NVENC";
+    case "h264_qsv":
+      return "Intel QSV";
+    case "h264_mf":
+      return "MediaFound.";
+    case "libx264":
+      return "H.264 x264";
+    case "h264_auto":
+      return "H.264 自动";
+    case "jpeg":
+      return "JPEG 软编";
+    default:
+      return format === "h264" ? "H.264" : "JPEG 软编";
+  }
+}
+
 export function compactCodecLabel(
   encoder: string | null | undefined,
   format?: string,

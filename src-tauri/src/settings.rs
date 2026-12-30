@@ -8,8 +8,8 @@ use tauri::{AppHandle, Manager};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
-    #[default]
     System,
+    #[default]
     Light,
     Dark,
 }
@@ -36,7 +36,7 @@ pub struct Settings {
     pub auto_start_host: bool,
     /// 开机自动启动 NearDesk。
     pub launch_on_startup: bool,
-    /// 界面外观主题（默认跟随系统）。
+    /// 界面外观主题（默认浅色日间模式）。
     pub theme: ThemePreference,
     /// 是否开启被控端自动屏保（被控且超过设定时间无本地键鼠操作后自动开启黑底防烧屏屏保）。
     pub screensaver_enabled: bool,
@@ -66,7 +66,7 @@ impl Default for Settings {
             download_dir: String::new(),
             auto_start_host: false,
             launch_on_startup: false,
-            theme: ThemePreference::System,
+            theme: ThemePreference::Light,
             screensaver_enabled: false,
             screensaver_timeout_secs: 180,
             touch_mode: "trackpad".to_string(),

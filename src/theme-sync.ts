@@ -6,15 +6,15 @@ export const THEME_CACHE_KEY = "neardesk.theme";
 const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
 
 export function parseThemePreference(raw: string | null | undefined): ThemePreference {
-  if (raw === "light" || raw === "dark") return raw;
-  return "system";
+  if (raw === "system" || raw === "dark" || raw === "light") return raw;
+  return "light";
 }
 
 export function readCachedTheme(): ThemePreference {
   try {
     return parseThemePreference(localStorage.getItem(THEME_CACHE_KEY));
   } catch {
-    return "system";
+    return "light";
   }
 }
 

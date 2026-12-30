@@ -3,7 +3,6 @@ package com.zzerfu.neardesk
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.content.res.Configuration
 import android.graphics.Color
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -29,14 +28,13 @@ import androidx.core.view.WindowInsetsControllerCompat
 class MainActivity : TauriActivity() {
   private var activeWebView: WebView? = null
   private var multicastLock: WifiManager.MulticastLock? = null
-  private var isLightTheme: Boolean = false
+  private var isLightTheme: Boolean = true
   private var isImmersiveMode: Boolean = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
-    val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-    isLightTheme = nightMask != Configuration.UI_MODE_NIGHT_YES
+    isLightTheme = true
     applySystemBarsAppearance()
 
     onBackPressedDispatcher.addCallback(
@@ -103,13 +101,13 @@ class MainActivity : TauriActivity() {
     window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
     window.statusBarColor = when {
       isImmersiveMode -> Color.BLACK
-      useLightBars -> Color.parseColor("#F7F9FC")
-      else -> Color.parseColor("#10141D")
+      useLightBars -> Color.parseColor("#F5F6F8")
+      else -> Color.parseColor("#111318")
     }
     window.navigationBarColor = when {
       isImmersiveMode -> Color.BLACK
-      useLightBars -> Color.parseColor("#F1F5FA")
-      else -> Color.parseColor("#0B0E14")
+      useLightBars -> Color.parseColor("#F5F6F8")
+      else -> Color.parseColor("#111318")
     }
     val controller = WindowInsetsControllerCompat(window, window.decorView)
     controller.isAppearanceLightStatusBars = useLightBars

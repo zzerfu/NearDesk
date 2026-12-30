@@ -29,6 +29,7 @@ export interface SettingsPanelOptions {
   getSettings: () => Settings;
   onPreviewTheme: (pref: ThemePreference) => void;
   onRestoreTheme: () => void;
+  confirmBeforeSave: (prev: Settings, next: Settings) => Promise<boolean>;
   onSaved: (next: Settings) => Promise<void>;
   onClose: () => void;
   toast: (message: string, kind?: "info" | "error") => void;
@@ -41,6 +42,7 @@ export interface SettingsPanelController {
 
 export function createSettingsPanel(options: SettingsPanelOptions): SettingsPanelController {
   const dom = {
+    view: el<HTMLElement>("settingsView"),
     form: el<HTMLFormElement>("settingsForm"),
     btnCancel: el<HTMLButtonElement>("btnSettingsCancel"),
     btnSave: el<HTMLButtonElement>("btnSettingsSave"),
@@ -77,7 +79,6 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     settingsTitle: el<HTMLHeadingElement>("settingsTitle"),
     settingsNetGroupLabel: el<HTMLDivElement>("settingsNetGroupLabel"),
     settingsControlGroupLabel: el<HTMLDivElement>("settingsControlGroupLabel"),
-    settingsFooterHint: el<HTMLSpanElement>("settingsFooterHint"),
   };
 
   let displays: DisplayDto[] = [];
@@ -120,12 +121,11 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
   function syncControllerOnlyLabels(): void {
     const info = options.getAppInfo();
     const controllerOnly = info ? !info.host_supported || info.os === "android" : false;
-    dom.settingsTitle.textContent = controllerOnly ? "控制端设置" : "被控端设置";
+    const title = controllerOnly ? "控制端设置" : "被控端设置";
+    dom.settingsTitle.textContent = title;
+    dom.view.setAttribute("aria-label", title);
     dom.settingsNetGroupLabel.textContent = controllerOnly ? "文件接收" : "网络与显示";
     dom.settingsControlGroupLabel.textContent = controllerOnly ? "外观偏好" : "控制选项";
-    dom.settingsFooterHint.textContent = controllerOnly
-      ? "修改后保存立即生效"
-      : "修改后保存立即生效，若被控服务运行中将自动应用";
   }
 
   function renderWinServiceSetting(): void {
@@ -339,6 +339,8 @@ export function createSettingsPanel(options: SettingsPanelOptions): SettingsPane
     };
 
     try {
+      const confirmed = await options.confirmBeforeSave(savedSettings, next);
+      if (!confirmed) return;
       await saveSettings(next);
       themePreviewDirty = false;
       await options.onSaved(next);

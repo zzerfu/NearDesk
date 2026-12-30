@@ -10,7 +10,7 @@
     <script>
       (() => {
         try {
-          const pref = localStorage.getItem("neardesk.theme") || "system";
+          const pref = localStorage.getItem("neardesk.theme") || "light";
           const isLight =
             pref === "light" ||
             (pref !== "dark" && window.matchMedia("(prefers-color-scheme: light)").matches);
@@ -98,7 +98,9 @@
         <aside class="rail">
           <section id="hostSection" class="rail-section" data-host-only>
             <div class="section-head">
-              <h2>本机被控</h2>
+              <div class="section-head-copy">
+                <h2>本机被控</h2>
+              </div>
               <label class="switch" aria-label="开启或关闭本机被控服务">
                 <input id="toggleHost" type="checkbox" />
                 <span class="slider"></span>
@@ -110,62 +112,70 @@
             </div>
 
             <button id="hostAddressBtn" class="address-box" type="button" title="点击复制本机地址" disabled>
+              <span class="address-top">
+                <span class="address-label">本机连接地址</span>
+                <svg class="copy-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
+                  <path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"/>
+                </svg>
+              </span>
               <span id="hostAddress" class="address-text">—</span>
-              <svg class="copy-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
-                <path d="M3.5 10.5H3a1.5 1.5 0 0 1-1.5-1.5V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3v.5"/>
-              </svg>
             </button>
 
             <dl class="kv">
-              <div><dt>编码器</dt><dd id="hostEncoder">检测中…</dd></div>
+              <div><dt>服务端口</dt><dd id="hostPort" class="kv-metric-num">9527</dd></div>
               <div><dt>采集画面</dt><dd id="hostScreen">—</dd></div>
-              <div><dt>端口</dt><dd id="hostPort">9527</dd></div>
-              <div><dt>密码</dt><dd id="hostToken">未设置</dd></div>
+              <div><dt>视频编码</dt><dd id="hostEncoder">检测中…</dd></div>
+              <div><dt>连接密码</dt><dd id="hostToken">未设置</dd></div>
             </dl>
 
-            <button id="btnHostTransfers" class="rail-transfer-btn" type="button" title="切换至文件传输与收到文本">
-              <span class="rail-transfer-main">
-                <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.7l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5Z"/>
-                  <path d="M10 13V8.5M7.8 10.6L10 8.4l2.2 2.2"/>
-                </svg>
-                <span>文件传输</span>
-              </span>
-              <span class="rail-transfer-status">
-                <span id="hostTransferBadge" class="transfer-badge hidden">0</span>
-                <span id="hostTransferActiveDot" class="transfer-dot hidden"></span>
-                <svg class="chevron-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M6 3.5L10.5 8 6 12.5"/>
-                </svg>
-              </span>
-            </button>
+            <div class="rail-actions-group">
+              <button id="btnHostTransfers" class="rail-transfer-btn" type="button" title="切换至文件传输与收到文本">
+                <span class="rail-transfer-main">
+                  <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.7l1.6 1.8H16a1.5 1.5 0 0 1 1.5 1.5v7.2A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5V5.5Z"/>
+                    <path d="M10 13V8.5M7.8 10.6L10 8.4l2.2 2.2"/>
+                  </svg>
+                  <span>文件传输</span>
+                </span>
+                <span class="rail-transfer-status">
+                  <span id="hostTransferBadge" class="transfer-badge hidden">0</span>
+                  <span id="hostTransferActiveDot" class="transfer-dot hidden"></span>
+                  <svg class="chevron-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 3.5L10.5 8 6 12.5"/>
+                  </svg>
+                </span>
+              </button>
 
-            <button id="btnMacPermissions" class="rail-action-btn perm-entry hidden" type="button" title="切换至 macOS 系统权限管理">
-              <span class="rail-action-main">
-                <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M10 2.5L4 5v4.6c0 3.7 2.5 6.8 6 7.9 3.5-1.1 6-4.2 6-7.9V5l-6-2.5Z"/>
-                  <path d="M7.6 10.2l1.6 1.6 3.4-3.6"/>
-                </svg>
-                <span>系统权限管理</span>
-              </span>
-              <span class="rail-action-status">
-                <span id="macPermBadge" class="perm-entry-badge">检测中</span>
-                <svg class="chevron-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M6 3.5L10.5 8 6 12.5"/>
-                </svg>
-              </span>
-            </button>
+              <button id="btnMacPermissions" class="rail-action-btn perm-entry hidden" type="button" title="切换至 macOS 系统权限管理">
+                <span class="rail-action-main">
+                  <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 2.5L4 5v4.6c0 3.7 2.5 6.8 6 7.9 3.5-1.1 6-4.2 6-7.9V5l-6-2.5Z"/>
+                    <path d="M7.6 10.2l1.6 1.6 3.4-3.6"/>
+                  </svg>
+                  <span>系统权限管理</span>
+                </span>
+                <span class="rail-action-status">
+                  <span id="macPermBadge" class="perm-entry-badge">检测中</span>
+                  <svg class="chevron-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M6 3.5L10.5 8 6 12.5"/>
+                  </svg>
+                </span>
+              </button>
+            </div>
           </section>
 
           <section class="rail-section">
             <div class="section-head">
-              <h2>直连设备</h2>
+              <div class="section-head-copy">
+                <h2>直连设备</h2>
+                <p class="section-sub">输入局域网 IP 与端口发起连接</p>
+              </div>
             </div>
             <div class="connect-form">
               <input id="inputAddress" type="text" placeholder="192.168.1.20:9527" autocomplete="off" />
               <input id="inputToken" type="password" placeholder="连接密码（可选）" autocomplete="off" />
-              <button id="btnConnect" class="btn primary" type="button">连接</button>
+              <button id="btnConnect" class="btn primary" type="button">连接设备</button>
             </div>
           </section>
 
@@ -177,9 +187,12 @@
         <section class="workspace" id="workspace">
           <div id="welcome" class="workspace-view lobby is-active">
             <div class="lobby-head">
-              <div class="lobby-title">
-                <h1>局域网设备</h1>
-                <span id="peerCount" class="count-pill">0 台在线</span>
+              <div class="lobby-title-block">
+                <div class="lobby-title">
+                  <h1>局域网设备</h1>
+                  <span id="peerCount" class="count-pill is-empty">0 台在线</span>
+                </div>
+                <p class="lobby-subtitle">自动发现同一局域网内已开启 NearDesk 的设备，零云端中转直连</p>
               </div>
               <button id="btnScan" class="btn" type="button">
                 <svg class="btn-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -189,6 +202,46 @@
                 <span id="btnScanText">刷新列表</span>
               </button>
             </div>
+
+            <div class="kpi-strip" aria-label="局域网状态概览">
+              <div class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">在线可连设备</span>
+                  <span id="kpiOnlineDot" class="kpi-dot"></span>
+                </div>
+                <div class="kpi-value-row">
+                  <span id="kpiOnlinePeers" class="kpi-value">0</span>
+                  <span class="kpi-unit">台</span>
+                </div>
+                <span id="kpiOnlineSub" class="kpi-sub">已开启被控服务</span>
+              </div>
+
+              <div class="kpi-card">
+                <div class="kpi-head">
+                  <span class="kpi-label">局域网已发现</span>
+                  <span class="kpi-dot accent"></span>
+                </div>
+                <div class="kpi-value-row">
+                  <span id="kpiTotalPeers" class="kpi-value">0</span>
+                  <span class="kpi-unit">台</span>
+                </div>
+                <span id="kpiLockedSub" class="kpi-sub">其中 0 台需要密码</span>
+              </div>
+
+              <div class="kpi-card" data-host-only>
+                <div class="kpi-head">
+                  <span class="kpi-label">本机被控状态</span>
+                  <span id="kpiHostDot" class="kpi-dot"></span>
+                </div>
+                <div class="kpi-value-row">
+                  <span id="kpiHostMetric" class="kpi-value compact">未运行</span>
+                  <span id="kpiHostUnit" class="kpi-unit hidden"></span>
+                </div>
+                <span id="kpiHostSub" class="kpi-sub">开启左侧开关即可接受连接</span>
+              </div>
+            </div>
+
+            <div class="peer-section-label">设备列表</div>
             <div id="peerList" class="peer-grid">
               <div class="empty">点击「刷新列表」发现同网段内开启了 NearDesk 的设备，或在左侧通过 IP 直连。</div>
             </div>
@@ -218,18 +271,56 @@
 
             <div id="hostFileBox" class="page-body transfers-page-body">
               <div class="page-content transfers-content">
-                <div class="transfers-toolbar">
-                  <div class="transfers-toolbar-actions">
-                    <button id="btnHostPickFiles" class="btn mini primary hidden" type="button">发送文件</button>
-                    <button id="btnHostPickDir" class="btn mini hidden" type="button">发送文件夹</button>
-                    <button id="btnHostOpenDir" class="btn mini" type="button">打开接收目录</button>
+                <div class="kpi-strip" aria-label="文件传输统计">
+                  <div class="kpi-card">
+                    <div class="kpi-head">
+                      <span class="kpi-label">文件传输记录</span>
+                      <span id="kpiTransferDot" class="kpi-dot"></span>
+                    </div>
+                    <div class="kpi-value-row">
+                      <span id="kpiTransferFiles" class="kpi-value">0</span>
+                      <span class="kpi-unit">项</span>
+                    </div>
+                    <span id="kpiTransferActiveSub" class="kpi-sub">当前无进行中任务</span>
                   </div>
-                  <span id="transferConnHint" class="transfers-conn-hint">等待主控端连接</span>
+
+                  <div class="kpi-card">
+                    <div class="kpi-head">
+                      <span class="kpi-label">收到文本消息</span>
+                      <span class="kpi-dot accent"></span>
+                    </div>
+                    <div class="kpi-value-row">
+                      <span id="kpiTransferTexts" class="kpi-value">0</span>
+                      <span class="kpi-unit">条</span>
+                    </div>
+                    <span class="kpi-sub">点击任意条目即可复制</span>
+                  </div>
+
+                  <div class="kpi-card">
+                    <div class="kpi-head">
+                      <span class="kpi-label">主控连接状态</span>
+                      <span id="kpiTransferConnDot" class="kpi-dot"></span>
+                    </div>
+                    <div class="kpi-value-row">
+                      <span id="kpiTransferConnState" class="kpi-value compact">未连接</span>
+                    </div>
+                    <span id="transferConnHint" class="kpi-sub">等待主控端连接</span>
+                  </div>
                 </div>
 
-                <div class="perm-path-bar">
-                  <span class="perm-path-label">接收目录</span>
-                  <code id="hostReceiveDir" class="perm-path-value">下载/NearDesk</code>
+                <div class="transfers-action-card">
+                  <div class="transfers-toolbar">
+                    <div class="transfers-toolbar-actions">
+                      <button id="btnHostPickFiles" class="btn mini primary hidden" type="button">发送文件</button>
+                      <button id="btnHostPickDir" class="btn mini hidden" type="button">发送文件夹</button>
+                      <button id="btnHostOpenDir" class="btn mini" type="button">打开接收目录</button>
+                    </div>
+                  </div>
+
+                  <div class="perm-path-bar">
+                    <span class="perm-path-label">接收目录</span>
+                    <code id="hostReceiveDir" class="perm-path-value">下载/NearDesk</code>
+                  </div>
                 </div>
 
                 <div id="hostTransferEmpty" class="transfer-empty transfers-empty-card">
@@ -291,9 +382,15 @@
 
             <div class="page-body">
               <div class="page-content perm-content">
-                <p class="perm-lead">
-                  macOS 开启本机被控需分别授予以下两项权限。点击「前往授权」时，系统设置下方会自动弹出可拖动浮窗，方便直接把 <strong>NearDesk</strong> 拖入列表。
-                </p>
+                <div class="perm-summary-card">
+                  <div class="perm-summary-metric">
+                    <span class="kpi-label">已授权项</span>
+                    <span id="permKpiRatio" class="perm-kpi-ratio">— / 2</span>
+                  </div>
+                  <p class="perm-lead">
+                    macOS 开启本机被控需分别授予以下两项权限。点击「前往授权」时，系统设置下方会自动弹出可拖动浮窗，方便直接把 <strong>NearDesk</strong> 拖入列表。
+                  </p>
+                </div>
 
                 <div class="perm-cards">
                   <article id="cardScreen" class="perm-card">
@@ -498,8 +595,8 @@
                     <label class="field">
                       <span class="field-label">外观主题</span>
                       <select id="setTheme">
-                        <option value="system">跟随系统</option>
                         <option value="light">日间模式</option>
+                        <option value="system">跟随系统</option>
                         <option value="dark">夜间模式</option>
                       </select>
                     </label>
@@ -531,8 +628,7 @@
                 </div>
               </div>
 
-              <footer class="page-foot">
-                <span id="settingsFooterHint" class="aux-footer-hint">修改后保存立即生效，若被控服务运行中将自动应用</span>
+              <footer class="page-foot align-end">
                 <div class="perm-footer-right">
                   <button id="btnSettingsCancel" class="btn mini ghost" type="button">取消</button>
                   <button id="btnSettingsSave" class="btn mini primary" type="submit">保存设置</button>
@@ -795,6 +891,17 @@
         </section>
       </main>
     </div>
+
+    <dialog id="restartConfirmDialog" class="dialog confirm-dialog" aria-labelledby="restartConfirmTitle">
+      <div class="confirm-dialog-body">
+        <h2 id="restartConfirmTitle" class="confirm-dialog-title">需要重启被控服务</h2>
+        <p id="restartConfirmDesc" class="confirm-dialog-desc"></p>
+      </div>
+      <div class="confirm-dialog-actions">
+        <button id="btnRestartCancel" class="btn mini ghost" type="button">取消</button>
+        <button id="btnRestartConfirm" class="btn mini primary" type="button">保存并重启</button>
+      </div>
+    </dialog>
 
     <script type="module" src="/src/main.ts"></script>
   </body>

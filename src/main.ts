@@ -21,7 +21,9 @@ import {
   disconnectHostClient,
   getAndroidBridge,
   getAppInfo,
+  getHostRestartReasons,
   getMacosPermissions,
+  hostConfigRequiresRestart,
   hostStatus,
   hostSendFileChunk,
   hostSendFileControl,
@@ -65,6 +67,7 @@ import {
   osLabel,
   parseAddress,
   resolveQualityPreset,
+  shortEncoderLabel,
 } from "./format";
 import { StreamClient, StreamRejectError, type WelcomeInfo } from "./stream";
 import {
@@ -110,6 +113,15 @@ const dom = {
   btnMacPermissions: el<HTMLButtonElement>("btnMacPermissions"),
   macPermBadge: el<HTMLSpanElement>("macPermBadge"),
   peerCount: el<HTMLSpanElement>("peerCount"),
+  kpiOnlineDot: el<HTMLSpanElement>("kpiOnlineDot"),
+  kpiOnlinePeers: el<HTMLSpanElement>("kpiOnlinePeers"),
+  kpiOnlineSub: el<HTMLSpanElement>("kpiOnlineSub"),
+  kpiTotalPeers: el<HTMLSpanElement>("kpiTotalPeers"),
+  kpiLockedSub: el<HTMLSpanElement>("kpiLockedSub"),
+  kpiHostDot: el<HTMLSpanElement>("kpiHostDot"),
+  kpiHostMetric: el<HTMLSpanElement>("kpiHostMetric"),
+  kpiHostUnit: el<HTMLSpanElement>("kpiHostUnit"),
+  kpiHostSub: el<HTMLSpanElement>("kpiHostSub"),
   peerList: el<HTMLDivElement>("peerList"),
   btnScan: el<HTMLButtonElement>("btnScan"),
   btnScanText: el<HTMLSpanElement>("btnScanText"),
@@ -177,6 +189,10 @@ const dom = {
   overlay: el<HTMLDivElement>("overlay"),
   overlayText: el<HTMLParagraphElement>("overlayText"),
   btnSettings: el<HTMLButtonElement>("btnSettings"),
+  restartConfirmDialog: el<HTMLDialogElement>("restartConfirmDialog"),
+  restartConfirmDesc: el<HTMLParagraphElement>("restartConfirmDesc"),
+  btnRestartCancel: el<HTMLButtonElement>("btnRestartCancel"),
+  btnRestartConfirm: el<HTMLButtonElement>("btnRestartConfirm"),
 };
 
 let settings: Settings = { ...defaultSettings };
@@ -504,12 +520,19 @@ function renderHost(): void {
   dom.hostAddress.textContent = running && address ? `${address}:${port}` : "—";
   dom.hostAddressBtn.disabled = !(running && address);
   dom.hostPort.textContent = String(port);
-  dom.hostEncoder.textContent =
+  const fullEncoderText =
     settings.codec === "jpeg"
-      ? "JPEG（已强制）"
+      ? "JPEG（已强制软件编码）"
       : appInfo?.hw_encoder
         ? encoderLabel(appInfo.hw_encoder, "h264")
-        : "JPEG（未检测到 H.264）";
+        : "JPEG（未检测到 H.264 硬件编码器）";
+  dom.hostEncoder.textContent =
+    settings.codec === "jpeg"
+      ? "JPEG 软编"
+      : appInfo?.hw_encoder
+        ? shortEncoderLabel(appInfo.hw_encoder, "h264")
+        : "JPEG 软编";
+  dom.hostEncoder.title = fullEncoderText;
   dom.hostToken.textContent = settings.token ? "已设置" : "未设置";
   const stats = snapshot?.stats;
   dom.hostScreen.textContent =
@@ -523,6 +546,38 @@ function renderHost(): void {
   const showHostSend = Boolean(isTauri && running && snapshot?.connected);
   dom.btnHostDisconnect.classList.toggle("hidden", !showHostSend);
   dom.btnHostDisconnect.disabled = hostDisconnecting;
+
+  if (running && snapshot?.connected) {
+    const fps = Math.round(stats?.fps ?? 0);
+    dom.kpiHostDot.className = "kpi-dot accent";
+    if (fps > 0) {
+      dom.kpiHostMetric.textContent = String(fps);
+      dom.kpiHostMetric.classList.remove("compact");
+      dom.kpiHostUnit.textContent = "fps";
+      dom.kpiHostUnit.classList.remove("hidden");
+    } else {
+      dom.kpiHostMetric.textContent = "被控中";
+      dom.kpiHostMetric.classList.add("compact");
+      dom.kpiHostUnit.classList.add("hidden");
+    }
+    dom.kpiHostSub.textContent = `已连接：${snapshot.client ?? "主控端"}`;
+  } else if (running) {
+    dom.kpiHostDot.className = "kpi-dot ok";
+    dom.kpiHostMetric.textContent = String(port);
+    dom.kpiHostMetric.classList.remove("compact");
+    dom.kpiHostUnit.textContent = "端口监听";
+    dom.kpiHostUnit.classList.remove("hidden");
+    dom.kpiHostSub.textContent = address ? `${address} · 等待连接` : "被控服务运行中";
+  } else {
+    dom.kpiHostDot.className = "kpi-dot";
+    dom.kpiHostMetric.textContent = "未运行";
+    dom.kpiHostMetric.classList.add("compact");
+    dom.kpiHostUnit.classList.add("hidden");
+    dom.kpiHostSub.textContent = isTauri
+      ? "开启左侧开关即可接受连接"
+      : "浏览器预览模式";
+  }
+
   transfersPanel?.render();
 }
 
@@ -530,10 +585,54 @@ function peerCardKey(peer: PeerView): string {
   return `${peer.address}:${peer.port}:${peer.name}`;
 }
 
+function createPeerDeviceSvg(os: string): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 20 20");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  if (os === "macos") {
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", "3");
+    rect.setAttribute("y", "4");
+    rect.setAttribute("width", "14");
+    rect.setAttribute("height", "9.5");
+    rect.setAttribute("rx", "1.8");
+    const base = document.createElementNS(ns, "path");
+    base.setAttribute("d", "M1.8 16h16.4");
+    svg.append(rect, base);
+  } else {
+    const rect = document.createElementNS(ns, "rect");
+    rect.setAttribute("x", "2.5");
+    rect.setAttribute("y", "3.5");
+    rect.setAttribute("width", "15");
+    rect.setAttribute("height", "10.5");
+    rect.setAttribute("rx", "2");
+    const stand = document.createElementNS(ns, "path");
+    stand.setAttribute("d", "M7 16.5h6M10 14v2.5");
+    svg.append(rect, stand);
+  }
+  return svg;
+}
+
 function renderPeers(): void {
   dom.peerList.replaceChildren();
   const onlineCount = peers.filter((p) => p.serving).length;
+  const lockedCount = peers.filter((p) => p.serving && p.requires_token).length;
   dom.peerCount.textContent = `${onlineCount} 台在线`;
+  dom.peerCount.classList.toggle("is-empty", onlineCount === 0);
+  dom.kpiOnlinePeers.textContent = String(onlineCount);
+  dom.kpiOnlineDot.className = `kpi-dot ${onlineCount > 0 ? "ok" : ""}`;
+  dom.kpiOnlineSub.textContent =
+    onlineCount > 0 ? "可立即发起低延迟直连" : "等待局域网设备开启被控";
+  dom.kpiTotalPeers.textContent = String(peers.length);
+  dom.kpiLockedSub.textContent =
+    lockedCount > 0 ? `其中 ${lockedCount} 台已设连接密码` : "当前无密码保护设备";
 
   if (peers.length === 0) {
     const empty = document.createElement("div");
@@ -542,15 +641,27 @@ function renderPeers(): void {
       ? isControllerOnly()
         ? "没有发现可控制的电脑。确认对方已开启 NearDesk 被控服务，并与手机连接同一 Wi-Fi。"
         : "没有发现设备。确认对方已开启被控，并与本机在同一局域网。"
-      : "浏览器预览模式不支持 UDP 发现，可在左侧通过 IP 直连测试。";
+      : isControllerOnly()
+        ? "浏览器预览模式不支持 UDP 发现，可在上方通过 IP 直连测试。"
+        : "浏览器预览模式不支持 UDP 发现，可在左侧通过 IP 直连测试。";
     dom.peerList.appendChild(empty);
     return;
   }
 
   for (const peer of peers) {
-    const card = document.createElement("div");
+    const card = document.createElement("article");
     card.className = "peer";
     card.dataset.peerKey = peerCardKey(peer);
+
+    const head = document.createElement("div");
+    head.className = "peer-head";
+
+    const identity = document.createElement("div");
+    identity.className = "peer-identity";
+
+    const avatar = document.createElement("span");
+    avatar.className = `peer-avatar${peer.serving ? "" : " is-offline"}`;
+    avatar.appendChild(createPeerDeviceSvg(peer.os));
 
     const info = document.createElement("div");
     info.className = "peer-info";
@@ -559,17 +670,59 @@ function renderPeers(): void {
     name.className = "peer-name";
     name.textContent = peer.name;
 
+    const osSub = document.createElement("div");
+    osSub.className = "peer-os";
+    osSub.textContent = peer.version ? `${osLabel(peer.os)} · v${peer.version}` : osLabel(peer.os);
+
+    info.append(name, osSub);
+    identity.append(avatar, info);
+
+    const statusPill = document.createElement("span");
+    statusPill.className = `peer-status-pill${peer.serving ? " is-online" : ""}`;
+    statusPill.textContent = peer.serving ? "在线" : "未运行";
+
+    head.append(identity, statusPill);
+
+    const foot = document.createElement("div");
+    foot.className = "peer-foot";
+
     const meta = document.createElement("div");
     meta.className = "peer-meta";
-    const badges = [`${osLabel(peer.os)}`, `${peer.address}:${peer.port}`];
-    if (!peer.serving) badges.push("未开启被控");
-    if (peer.requires_token) badges.push("需要密码");
-    meta.textContent = badges.join(" · ");
 
-    info.append(name, meta);
+    const addr = document.createElement("div");
+    addr.className = "peer-addr";
+    addr.textContent = `${peer.address}:${peer.port}`;
+
+    const tags = document.createElement("div");
+    tags.className = "peer-tags";
+    if (peer.screen && peer.screen.width > 0 && peer.screen.height > 0) {
+      const resTag = document.createElement("span");
+      resTag.className = "peer-tag";
+      resTag.textContent = `${peer.screen.width} × ${peer.screen.height}`;
+      tags.appendChild(resTag);
+    }
+    if (peer.requires_token) {
+      const lockTag = document.createElement("span");
+      lockTag.className = "peer-tag is-lock";
+      lockTag.textContent = "需要密码";
+      tags.appendChild(lockTag);
+    }
+    if (!peer.serving) {
+      const offTag = document.createElement("span");
+      offTag.className = "peer-tag";
+      offTag.textContent = "未开启被控服务";
+      tags.appendChild(offTag);
+    } else if (tags.childElementCount === 0) {
+      const readyTag = document.createElement("span");
+      readyTag.className = "peer-tag";
+      readyTag.textContent = "免密直连";
+      tags.appendChild(readyTag);
+    }
+
+    meta.append(addr, tags);
 
     const action = document.createElement("button");
-    action.className = "btn mini primary";
+    action.className = "btn mini primary peer-action-btn";
     action.type = "button";
     action.textContent = "连接";
     action.disabled = !peer.serving;
@@ -581,7 +734,8 @@ function renderPeers(): void {
       void connectTo(connectionAddresses(peer), peer.port, "", peer.name, peer);
     });
 
-    card.append(info, action);
+    foot.append(meta, action);
+    card.append(head, foot);
     dom.peerList.appendChild(card);
   }
 }
@@ -603,7 +757,7 @@ function showTokenPrompt(card: HTMLElement, peer: PeerView): void {
   input.autocomplete = "off";
 
   const confirm = document.createElement("button");
-  confirm.className = "btn mini";
+  confirm.className = "btn mini primary";
   confirm.type = "button";
   confirm.textContent = "确认";
 
@@ -996,6 +1150,7 @@ function switchWorkspaceView(next: WorkspaceView, animate = true): void {
   }
 
   activeWorkspaceView = next;
+  dom.app.classList.toggle("is-subpage", next !== "welcome" && next !== "viewer");
   updateNavActiveStates();
   updateBackButtonLabels();
 
@@ -2957,14 +3112,58 @@ function applyTheme(pref: ThemePreference, persistCache = true, emitBroadcast = 
   }
 }
 
+function confirmHostRestart(reasons: string[]): Promise<boolean> {
+  const dialog = dom.restartConfirmDialog;
+  const changed = reasons.join("、");
+  const connectedClient = snapshot?.connected ? snapshot.client ?? "当前主控端" : null;
+  dom.restartConfirmDesc.textContent = connectedClient
+    ? `修改的「${changed}」不支持热更新，需要重启运行中的被控服务才能生效，将会断开「${connectedClient}」的当前连接。是否继续保存并重启？`
+    : `修改的「${changed}」不支持热更新，需要重启运行中的被控服务才能生效。是否继续保存并重启？`;
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (accepted: boolean): void => {
+      if (settled) return;
+      settled = true;
+      dom.btnRestartCancel.removeEventListener("click", onCancel);
+      dom.btnRestartConfirm.removeEventListener("click", onConfirm);
+      dialog.removeEventListener("cancel", onNativeCancel);
+      dialog.removeEventListener("click", onBackdropClick);
+      if (dialog.open) {
+        dialog.close();
+      }
+      resolve(accepted);
+    };
+    const onCancel = (): void => finish(false);
+    const onConfirm = (): void => finish(true);
+    const onNativeCancel = (event: Event): void => {
+      event.preventDefault();
+      finish(false);
+    };
+    const onBackdropClick = (event: MouseEvent): void => {
+      if (event.target === dialog) {
+        finish(false);
+      }
+    };
+
+    dom.btnRestartCancel.addEventListener("click", onCancel);
+    dom.btnRestartConfirm.addEventListener("click", onConfirm);
+    dialog.addEventListener("cancel", onNativeCancel);
+    dialog.addEventListener("click", onBackdropClick);
+    dialog.showModal();
+    dom.btnRestartConfirm.focus();
+  });
+}
+
 async function applySavedSettings(next: Settings): Promise<void> {
+  const prev = settings;
   const wasRunning = snapshot?.running ?? false;
   settings = { ...defaultSettings, ...next };
   previewThemePref = null;
   applyTheme(settings.theme, true, true);
   syncTouchModeUi();
   renderHost();
-  if (wasRunning && !isControllerOnly()) {
+  if (wasRunning && !isControllerOnly() && hostConfigRequiresRestart(prev, settings)) {
     try {
       snapshot = await stopHost();
       snapshot = await startHost(toHostConfig(settings));
@@ -2979,7 +3178,6 @@ async function applySavedSettings(next: Settings): Promise<void> {
       return;
     }
   }
-  toast("设置已保存");
 }
 
 /* -------------------------------------------------------------- 启动 */
@@ -3402,6 +3600,16 @@ async function bootstrap(): Promise<void> {
     onRestoreTheme: () => {
       previewThemePref = null;
       applyTheme(settings.theme, false, true);
+    },
+    confirmBeforeSave: async (prev, next) => {
+      if (!(snapshot?.running ?? false) || isControllerOnly()) {
+        return true;
+      }
+      const reasons = getHostRestartReasons(prev, next);
+      if (reasons.length === 0) {
+        return true;
+      }
+      return confirmHostRestart(reasons);
     },
     onSaved: async (next) => {
       await applySavedSettings(next);

@@ -32,6 +32,7 @@ export function createPermissionsPanel(
 ): PermissionsPanelController {
   const dom = {
     summaryBadge: el<HTMLSpanElement>("permSummaryBadge"),
+    kpiRatio: el<HTMLSpanElement>("permKpiRatio"),
     cardScreen: el<HTMLElement>("cardScreen"),
     statusScreen: el<HTMLSpanElement>("statusScreen"),
     noteScreen: el<HTMLSpanElement>("noteScreen"),
@@ -60,12 +61,13 @@ export function createPermissionsPanel(
     currentStatus = status;
 
     const grantedCount = Number(status.screen_recording) + Number(status.accessibility);
+    dom.kpiRatio.textContent = `${grantedCount} / 2`;
     if (grantedCount === 2) {
       dom.summaryBadge.textContent = "已全部授权";
       dom.summaryBadge.className = "badge on";
     } else {
       dom.summaryBadge.textContent = `已授权 ${grantedCount}/2`;
-      dom.summaryBadge.className = "badge busy";
+      dom.summaryBadge.className = "badge error";
     }
 
     dom.cardScreen.classList.toggle("is-granted", status.screen_recording);

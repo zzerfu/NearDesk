@@ -276,7 +276,7 @@ pub fn load_settings(app: AppHandle) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
@@ -285,14 +285,19 @@ pub fn save_settings(
         neardesk_core::autostart::set_enabled(settings.launch_on_startup).map_err(to_error)?;
     }
     settings.save(&app)?;
+    let receive_dir = resolve_receive_dir(&app, Some(settings.download_dir.as_str()));
+    if let Ok(mut rx) = state.viewer_receiver.lock() {
+        rx.set_root(receive_dir.clone());
+    }
     #[cfg(not(target_os = "android"))]
-    state.screensaver.update_config(
-        &app,
-        settings.screensaver_enabled,
-        settings.screensaver_timeout_secs,
-    );
-    #[cfg(target_os = "android")]
-    let _ = state;
+    {
+        state.engine.set_receive_dir(receive_dir).await;
+        state.screensaver.update_config(
+            &app,
+            settings.screensaver_enabled,
+            settings.screensaver_timeout_secs,
+        );
+    }
     Ok(())
 }
 

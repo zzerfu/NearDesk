@@ -39,6 +39,12 @@ export interface TransfersPanelController {
 export function createTransfersPanel(options: TransfersPanelOptions): TransfersPanelController {
   const dom = {
     summaryBadge: el<HTMLSpanElement>("transferSummaryBadge"),
+    kpiTransferDot: el<HTMLSpanElement>("kpiTransferDot"),
+    kpiTransferFiles: el<HTMLSpanElement>("kpiTransferFiles"),
+    kpiTransferActiveSub: el<HTMLSpanElement>("kpiTransferActiveSub"),
+    kpiTransferTexts: el<HTMLSpanElement>("kpiTransferTexts"),
+    kpiTransferConnDot: el<HTMLSpanElement>("kpiTransferConnDot"),
+    kpiTransferConnState: el<HTMLSpanElement>("kpiTransferConnState"),
     hostFileBox: el<HTMLElement>("hostFileBox"),
     btnHostOpenDir: el<HTMLButtonElement>("btnHostOpenDir"),
     btnHostPickFiles: el<HTMLButtonElement>("btnHostPickFiles"),
@@ -92,8 +98,10 @@ export function createTransfersPanel(options: TransfersPanelOptions): TransfersP
 
     dom.btnHostPickFiles.classList.toggle("hidden", !connected);
     dom.btnHostPickDir.classList.toggle("hidden", !connected);
+    dom.kpiTransferConnState.textContent = connected ? "已连接" : "未连接";
+    dom.kpiTransferConnDot.className = `kpi-dot ${connected ? "ok" : ""}`;
     dom.transferConnHint.textContent = connected
-      ? `已连接：${snapshot?.client ?? "主控端"}`
+      ? `主控端：${snapshot?.client ?? "已接入"}`
       : "等待主控端连接";
     dom.transferFooterHint.textContent = connected
       ? "可将文件或文件夹直接拖入此区域发送给主控端"
@@ -113,9 +121,13 @@ export function createTransfersPanel(options: TransfersPanelOptions): TransfersP
     dom.hostTransferList.replaceChildren();
 
     let hasActive = false;
+    let activeCount = 0;
 
     const appendRow = (item: TransferBatchItem, onCancel?: () => void): void => {
-      if (item.status === "active") hasActive = true;
+      if (item.status === "active") {
+        hasActive = true;
+        activeCount += 1;
+      }
 
       const row = document.createElement("div");
       row.className = "transfer-item";
@@ -187,7 +199,17 @@ export function createTransfersPanel(options: TransfersPanelOptions): TransfersP
 
     renderReceivedTexts();
 
-    const allCount = totalCount + options.getReceivedTexts().length;
+    const textCount = options.getReceivedTexts().length;
+    dom.kpiTransferFiles.textContent = String(totalCount);
+    dom.kpiTransferTexts.textContent = String(textCount);
+    dom.kpiTransferDot.className = `kpi-dot ${hasActive ? "accent" : totalCount > 0 ? "ok" : ""}`;
+    dom.kpiTransferActiveSub.textContent = hasActive
+      ? `正在传输 ${activeCount} 项任务`
+      : totalCount > 0
+        ? "历史收发记录已完成"
+        : "当前无进行中任务";
+
+    const allCount = totalCount + textCount;
     if (hasActive) {
       dom.summaryBadge.textContent = "传输中";
       dom.summaryBadge.className = "badge busy";

@@ -417,6 +417,15 @@ impl Engine {
         }
     }
 
+    /// 热更新运行中被控端的文件接收目录，无需重启监听服务或中断当前会话。
+    #[cfg(feature = "host")]
+    pub async fn set_receive_dir(&self, dir: PathBuf) {
+        let slot = self.host.lock().await;
+        if let Some(server) = slot.as_ref() {
+            server.set_receive_dir(dir);
+        }
+    }
+
     /// 通过当前运行中的被控端向主控端发送一条控制消息（例如文件传输信令）。
     #[cfg(feature = "host")]
     pub async fn send_control(&self, msg: ControlMessage) -> Result<()> {
